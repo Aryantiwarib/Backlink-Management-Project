@@ -16,8 +16,6 @@ import {
   Check,
   Sparkles
 } from 'lucide-react';
-import { FloatingGenerateMailButton } from '../outreach/FloatingGenerateMailButton';
-import { GenerateMailModal } from '../outreach/GenerateMailModal';
 
 export const SavedProspectsTable = ({
   prospects = [],
@@ -39,8 +37,6 @@ export const SavedProspectsTable = ({
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [bulkStatusOpen, setBulkStatusOpen] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
-  const [generateMailOpen, setGenerateMailOpen] = useState(false);
-  const [modalProspects, setModalProspects] = useState([]);
 
   const getProspectId = (p) => String(p?._id || p?.id || p || '');
 
@@ -510,36 +506,6 @@ export const SavedProspectsTable = ({
             </button>
           </div>
         </div>
-      )}
-      {/* Floating Action Button when 1+ prospects are selected */}
-      <FloatingGenerateMailButton
-        selectedCount={selectedIds.size}
-        onClick={() => {
-          const selected = prospects.filter((p) => selectedIds.has(getProspectId(p)));
-          setModalProspects(selected);
-          setGenerateMailOpen(true);
-        }}
-      />
-
-      {/* Generate Mail Modal */}
-      {generateMailOpen && (
-        <GenerateMailModal
-          isOpen={generateMailOpen}
-          onClose={() => {
-            setGenerateMailOpen(false);
-            setModalProspects([]);
-          }}
-          selectedProspects={
-            modalProspects.length > 0
-              ? modalProspects
-              : prospects.filter((p) => selectedIds.has(getProspectId(p)))
-          }
-          websiteId={websiteId}
-          onEmailsSent={() => {
-            setSelectedIds(new Set());
-            if (onSelectionChange) onSelectionChange(new Set(), []);
-          }}
-        />
       )}
     </div>
   );

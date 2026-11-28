@@ -12,7 +12,6 @@ import {
   Mail,
   AlertCircle,
   Plus,
-  Send,
   Sparkles
 } from 'lucide-react';
 import { FloatingGenerateMailButton } from '../outreach/FloatingGenerateMailButton';
@@ -46,7 +45,6 @@ export const CampaignProspectTable = ({
   onBulkUpdateStatus,
   onOpenProspectSelector,
   onOpenContactManager,
-  onSendOutreach,
   onEmailsSent,
   onRerunDiscovery,
   onEditCriteria
@@ -225,27 +223,11 @@ export const CampaignProspectTable = ({
             <button
               type="button"
               onClick={() => setGenerateMailOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs shadow-md shadow-emerald-500/20 transition-all cursor-pointer"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 text-black font-bold text-xs shadow-md shadow-emerald-500/20 transition-all cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>Generate Mail ({selectedIds.size})</span>
             </button>
-
-            {onSendOutreach && (
-              <button
-                type="button"
-                onClick={() => {
-                  const selectedList = assignments.filter((a) =>
-                    selectedIds.has(getAssignmentId(a))
-                  );
-                  onSendOutreach(selectedList);
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white font-semibold text-xs shadow-md shadow-emerald-500/20 transition-all"
-              >
-                <Mail className="w-3.5 h-3.5" />
-                <span>Send Outreach via Gmail</span>
-              </button>
-            )}
 
             <div className="relative">
               <button
