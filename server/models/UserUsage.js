@@ -1,0 +1,61 @@
+import mongoose from 'mongoose';
+
+const userUsageSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: [true, 'User ID is required for usage tracking'],
+      index: true
+    },
+    periodStart: {
+      type: Date,
+      required: [true, 'Usage period start date is required'],
+      index: true
+    },
+    periodEnd: {
+      type: Date,
+      required: [true, 'Usage period end date is required'],
+      index: true
+    },
+    // Consumable Monthly Metrics
+    seoAnalyses: {
+      type: Number,
+      default: 0,
+      min: [0, 'Usage counter cannot be negative']
+    },
+    backlinkRows: {
+      type: Number,
+      default: 0,
+      min: [0, 'Usage counter cannot be negative']
+    },
+    competitorAnalyses: {
+      type: Number,
+      default: 0,
+      min: [0, 'Usage counter cannot be negative']
+    },
+    aiEmailGenerations: {
+      type: Number,
+      default: 0,
+      min: [0, 'Usage counter cannot be negative']
+    },
+    bulkEmailRecipients: {
+      type: Number,
+      default: 0,
+      min: [0, 'Usage counter cannot be negative']
+    }
+  },
+  {
+    timestamps: true
+  }
+);
+
+// Compound unique index guaranteeing exactly one usage document per user per billing window
+userUsageSchema.index({ userId: 1, periodStart: 1, periodEnd: 1 }, { unique: true });
+
+// Query index for ordering by current/historical periods
+userUsageSchema.index({ userId: 1, periodStart: -1 });
+
+const UserUsage = mongoose.model('UserUsage', userUsageSchema);
+
+export default UserUsage;

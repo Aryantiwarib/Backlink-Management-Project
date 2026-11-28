@@ -1,0 +1,217 @@
+import Subscription from '../models/Subscription.js';
+import User from '../models/User.js';
+import {
+  PLAN_KEYS,
+  SUBSCRIPTION_STATUSES,
+  BILLING_CYCLES,
+  GATEWAYS,
+  getPlan
+} from '../config/plans.js';
+
+/**
+ * Calculates deterministic UTC monthly usage window [periodStart, periodEnd]
+ * based on the subscription's anchor currentPeriodStart timestamp.
+ * Prevents month-drift on 28-31 day boundaries.
+ * Handles both monthly and annual subscriptions (annual subscriptions still get monthly quotas).
+ *
+ * @param {Object} subscription - Subscription document or object with currentPeriodStart
+ * @param {Date} [targetDate=new Date()] - Reference date (defaults to now)
+ * @returns {{ periodStart: Date, periodEnd: Date }}
+ */
+export function calculateCurrentUsagePeriod(subscription, targetDate = new Date()) {
+  const now = targetDate instanceof Date ? targetDate : new Date(targetDate);
+  const anchor = subscription && subscription.currentPeriodStart
+    ? new Date(subscription.currentPeriodStart)
+    : new Date();
+
+  if (isNaN(anchor.getTime())) {
+    throw new Error('Invalid subscription currentPeriodStart date.');
+  }
+
+  const anchorDay = anchor.getUTCDate();
+  const anchorH = anchor.getUTCHours();
+  const anchorM = anchor.getUTCMinutes();
+  const anchorS = anchor.getUTCSeconds();
+  const anchorMs = anchor.getUTCMilliseconds();
+
+  // Helper to build UTC boundary for month offset from anchor
+  function getBoundary(monthOffset) {
+    const rawTarget = new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth() + monthOffset, 1));
+    const targetY = rawTarget.getUTCFullYear();
+    const targetM = rawTarget.getUTCMonth();
+    const maxDays = new Date(Date.UTC(targetY, targetM + 1, 0)).getUTCDate();
+    const clampedDay = Math.min(anchorDay, maxDays);
+    return new Date(Date.UTC(targetY, targetM, clampedDay, anchorH, anchorM, anchorS, anchorMs));
+  }
+
+  // Calculate approximate month difference between now and anchor
+  const monthDiff = (now.getUTCFullYear() - anchor.getUTCFullYear()) * 12 + (now.getUTCMonth() - anchor.getUTCMonth());
+
+  // Check candidate periodStart
+  const candidateStart = getBoundary(monthDiff);
+
+  let periodStart;
+  let periodEnd;
+
+  if (now.getTime() < candidateStart.getTime()) {
+    periodStart = getBoundary(monthDiff - 1);
+    periodEnd = candidateStart;
+  } else {
+    periodStart = candidateStart;
+    periodEnd = getBoundary(monthDiff + 1);
+  }
+
+  return { periodStart, periodEnd };
+}
+
+/**
+ * Service to manage user subscriptions, plan resolutions, and safe migrations.
+ */
+export class SubscriptionService {
+  /**
+   * Lazily retrieve or atomically create a default Free subscription for a user.
+   * Completely idempotent and safe against race conditions.
+   *
+   * @param {string|mongoose.Types.ObjectId} userId
+   * @returns {Promise<Subscription>}
+   */
+  async getOrCreateUserSubscription(userId) {
+    if (!userId) {
+      throw new Error('User ID is required to get or create a subscription.');
+    }
+
+    let subscription = await Subscription.findOne({ userId });
+    if (subscription) {
+      return subscription;
+    }
+
+    const now = new Date();
+    const defaultPeriodEnd = new Date(now);
+    defaultPeriodEnd.setUTCDate(defaultPeriodEnd.getUTCDate() + 30);
+
+    try {
+      subscription = await Subscription.findOneAndUpdate(
+        { userId },
+        {
+          $setOnInsert: {
+            userId,
+            plan: PLAN_KEYS.FREE,
+            status: SUBSCRIPTION_STATUSES.ACTIVE,
+            billingCycle: BILLING_CYCLES.MONTHLY,
+            currentPeriodStart: now,
+            currentPeriodEnd: defaultPeriodEnd,
+            cancelAtPeriodEnd: false,
+            gateway: GATEWAYS.NONE,
+            gatewayCustomerId: null,
+            gatewaySubscriptionId: null
+          }
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      );
+    } catch (err) {
+      // Handle MongoDB E11000 duplicate key race condition gracefully
+      if (err.code === 11000) {
+        subscription = await Subscription.findOne({ userId });
+      } else {
+        throw err;
+      }
+    }
+
+    return subscription;
+  }
+
+  /**
+   * Get user's current subscription record by userId.
+   */
+  async getUserSubscription(userId) {
+    if (!userId) return null;
+    return Subscription.findOne({ userId });
+  }
+
+  /**
+   * Resolve user's effective plan, status, and active configuration.
+   * If user has no subscription, or subscription is expired/past_due/cancelled,
+   * safely falls back to the Free plan.
+   *
+   * @param {string|mongoose.Types.ObjectId} userId
+   * @returns {Promise<{ plan: Object, subscription: Subscription, isFreeFallback: boolean, status: string }>}
+   */
+  async getUserPlan(userId) {
+    const subscription = await this.getOrCreateUserSubscription(userId);
+
+    const now = new Date();
+    const isExpired = subscription.currentPeriodEnd && new Date(subscription.currentPeriodEnd) <= now;
+    const isPastDueOrCancelled = [
+      SUBSCRIPTION_STATUSES.EXPIRED,
+      SUBSCRIPTION_STATUSES.CANCELLED,
+      SUBSCRIPTION_STATUSES.PAST_DUE
+    ].includes(subscription.status);
+
+    if (subscription.plan !== PLAN_KEYS.FREE && (isExpired || isPastDueOrCancelled)) {
+      return {
+        plan: getPlan(PLAN_KEYS.FREE),
+        subscription,
+        isFreeFallback: true,
+        status: subscription.status
+      };
+    }
+
+    const plan = getPlan(subscription.plan);
+    return {
+      plan,
+      subscription,
+      isFreeFallback: false,
+      status: subscription.status
+    };
+  }
+
+  /**
+   * Safe, idempotent migration to initialize all existing users without subscriptions to Free.
+   * Does NOT touch, delete, archive or alter any existing user data (websites, campaigns, prospects).
+   *
+   * @returns {Promise<{ totalUsers: number, initializedCount: number, alreadyHadCount: number }>}
+   */
+  async initializeAllUsersToFree() {
+    const users = await User.find({}, '_id').lean();
+    let initializedCount = 0;
+    let alreadyHadCount = 0;
+
+    const now = new Date();
+    const end = new Date(now);
+    end.setUTCDate(end.getUTCDate() + 30);
+
+    for (const user of users) {
+      const existing = await Subscription.findOne({ userId: user._id });
+      if (existing) {
+        alreadyHadCount++;
+      } else {
+        await Subscription.findOneAndUpdate(
+          { userId: user._id },
+          {
+            $setOnInsert: {
+              userId: user._id,
+              plan: PLAN_KEYS.FREE,
+              status: SUBSCRIPTION_STATUSES.ACTIVE,
+              billingCycle: BILLING_CYCLES.MONTHLY,
+              currentPeriodStart: now,
+              currentPeriodEnd: end,
+              cancelAtPeriodEnd: false,
+              gateway: GATEWAYS.NONE
+            }
+          },
+          { upsert: true, new: true }
+        );
+        initializedCount++;
+      }
+    }
+
+    return {
+      totalUsers: users.length,
+      initializedCount,
+      alreadyHadCount
+    };
+  }
+}
+
+export const subscriptionService = new SubscriptionService();
+export default subscriptionService;

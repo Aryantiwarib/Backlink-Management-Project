@@ -1,0 +1,122 @@
+import mongoose from 'mongoose';
+import {
+  PLAN_KEYS,
+  SUBSCRIPTION_STATUSES,
+  BILLING_CYCLES,
+  GATEWAYS
+} from '../config/plans.js';
+
+const subscriptionSchema = new mongoose.Schema(
+  {
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: [true, 'User ID is required for a subscription'],
+      unique: true,
+      index: true
+    },
+    plan: {
+      type: String,
+      enum: {
+        values: Object.values(PLAN_KEYS),
+        message: 'Invalid plan: {VALUE}. Must be one of free, starter, growth, agency.'
+      },
+      default: PLAN_KEYS.FREE,
+      required: true,
+      lowercase: true,
+      trim: true
+    },
+    status: {
+      type: String,
+      enum: {
+        values: Object.values(SUBSCRIPTION_STATUSES),
+        message: 'Invalid subscription status: {VALUE}. Must be one of active, pending, past_due, cancelled, expired.'
+      },
+      default: SUBSCRIPTION_STATUSES.ACTIVE,
+      required: true,
+      lowercase: true,
+      trim: true,
+      index: true
+    },
+    billingCycle: {
+      type: String,
+      enum: {
+        values: Object.values(BILLING_CYCLES),
+        message: 'Invalid billing cycle: {VALUE}. Must be monthly or annual.'
+      },
+      default: BILLING_CYCLES.MONTHLY,
+      required: true,
+      lowercase: true,
+      trim: true
+    },
+    currentPeriodStart: {
+      type: Date,
+      default: Date.now,
+      required: true
+    },
+    currentPeriodEnd: {
+      type: Date,
+      required: true,
+      index: true
+    },
+    cancelAtPeriodEnd: {
+      type: Boolean,
+      default: false
+    },
+    gateway: {
+      type: String,
+      enum: {
+        values: Object.values(GATEWAYS),
+        message: 'Invalid payment gateway: {VALUE}.'
+      },
+      default: GATEWAYS.NONE,
+      lowercase: true,
+      trim: true
+    },
+    gatewayCustomerId: {
+      type: String,
+      default: null,
+      trim: true
+    },
+    gatewaySubscriptionId: {
+      type: String,
+      default: null,
+      trim: true
+    }
+  },
+  {
+    timestamps: true
+  }
+);
+
+// Pre-validation default for currentPeriodEnd if not explicitly provided
+subscriptionSchema.pre('validate', function (next) {
+  if (!this.currentPeriodStart) {
+    this.currentPeriodStart = new Date();
+  }
+
+  if (!this.currentPeriodEnd) {
+    const end = new Date(this.currentPeriodStart);
+    if (this.billingCycle === BILLING_CYCLES.ANNUAL) {
+      end.setUTCFullYear(end.getUTCFullYear() + 1);
+    } else {
+      end.setUTCDate(end.getUTCDate() + 30);
+    }
+    this.currentPeriodEnd = end;
+  }
+  next();
+});
+
+// Check if subscription is actively valid
+subscriptionSchema.methods.isActive = function () {
+  return this.status === SUBSCRIPTION_STATUSES.ACTIVE && (!this.currentPeriodEnd || new Date(this.currentPeriodEnd) > new Date());
+};
+
+// Check if subscription is an active paid plan
+subscriptionSchema.methods.isPaid = function () {
+  return this.plan !== PLAN_KEYS.FREE && this.isActive();
+};
+
+const Subscription = mongoose.model('Subscription', subscriptionSchema);
+
+export default Subscription;

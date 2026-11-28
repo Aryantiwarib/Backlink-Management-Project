@@ -18,6 +18,7 @@ import outreachRoutes from './routes/outreachRoutes.js';
 import assistantRoutes from './routes/assistantRoutes.js';
 import analyticsRoutes from './routes/analyticsRoutes.js';
 import aiEmailRoutes from './routes/aiEmailRoutes.js';
+import subscriptionRoutes from './routes/subscriptionRoutes.js';
 import { ensureAuthenticated } from './middleware/authMiddleware.js';
 
 const app = express();
@@ -125,6 +126,7 @@ app.use('/api/analytics', ensureAuthenticated, analyticsRoutes);
 app.use('/api/reports', ensureAuthenticated, analyticsRoutes);
 app.use('/api/ai-email', ensureAuthenticated, aiEmailRoutes);
 app.use('/api/outreach/ai', ensureAuthenticated, aiEmailRoutes);
+app.use('/api/subscription', ensureAuthenticated, subscriptionRoutes);
 
 // 404 Handler for undefined API routes
 app.use('/api/*', (req, res) => {
