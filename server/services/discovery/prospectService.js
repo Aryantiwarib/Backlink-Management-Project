@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import Prospect, { normalizeDomain } from '../../models/Prospect.js';
 import { calculateOpportunityScore } from './opportunityScorer.js';
+import { usageService } from '../usageService.js';
 
 // Regex escape helper for safe searches
 function escapeRegex(text) {
@@ -325,6 +326,10 @@ export class ProspectService {
       throw err;
     }
 
+    try {
+      await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
+    } catch (_) {}
+
     return {
       success: true,
       message: 'Prospect deleted successfully.',
@@ -373,6 +378,12 @@ export class ProspectService {
       userId,
       websiteId
     });
+
+    if (result.deletedCount > 0) {
+      try {
+        await usageService.releaseCumulativeSlot(userId, 'savedProspects', result.deletedCount);
+      } catch (_) {}
+    }
 
     return {
       success: true,

@@ -1,4 +1,5 @@
 import UserUsage from '../models/UserUsage.js';
+import Subscription from '../models/Subscription.js';
 import Website from '../models/Website.js';
 import Campaign from '../models/Campaign.js';
 import Prospect from '../models/Prospect.js';
@@ -221,7 +222,41 @@ export class UsageService {
   }
 
   /**
-   * Acquire a slot for a cumulative resource (websites, campaigns, savedProspects).
+   * Ensure the database-backed cumulative counter on Subscription is initialized
+   * from existing records without overwriting concurrent in-flight increments.
+   */
+  async ensureCumulativeCounterInitialized(userId, resourceKey, subscription, actualCount) {
+    const counterField = `cumulativeUsage.${resourceKey}`;
+    const existingVal = subscription?.cumulativeUsage?.[resourceKey];
+
+    if (existingVal == null) {
+      await Subscription.findOneAndUpdate(
+        {
+          userId,
+          $or: [
+            { [counterField]: { $exists: false } },
+            { [counterField]: null }
+          ]
+        },
+        { $set: { [counterField]: actualCount } },
+        { new: true }
+      );
+    } else if (existingVal < actualCount) {
+      // Safely raise counter if external/legacy data increased actual DB count
+      await Subscription.findOneAndUpdate(
+        {
+          userId,
+          [counterField]: { $lt: actualCount }
+        },
+        { $set: { [counterField]: actualCount } },
+        { new: true }
+      );
+    }
+  }
+
+  /**
+   * Acquire a slot atomically across server instances for a cumulative resource
+   * (websites, campaigns, savedProspects) via MongoDB conditional $inc on Subscription.
    * Returns structured quota/limit check with RESOURCE_LIMIT_EXCEEDED code if full.
    *
    * @param {string|mongoose.Types.ObjectId} userId
@@ -229,15 +264,177 @@ export class UsageService {
    * @param {number} [amount=1]
    */
   async acquireCumulativeSlot(userId, resourceKey, amount = 1) {
-    const res = await this.checkQuota(userId, resourceKey, amount);
-    if (!res.allowed) {
+    if (!isCumulativeMetric(resourceKey)) {
       return {
-        ...res,
-        error: 'RESOURCE_LIMIT_EXCEEDED',
-        code: 'RESOURCE_LIMIT_EXCEEDED'
+        allowed: false,
+        code: 'INVALID_METRIC',
+        metric: resourceKey,
+        plan: null,
+        limit: 0,
+        used: 0,
+        requested: amount,
+        remaining: 0,
+        message: `Metric '${resourceKey}' is not a cumulative resource metric.`
       };
     }
-    return res;
+
+    const parsedAmount = parseInt(amount, 10);
+    if (isNaN(parsedAmount) || parsedAmount <= 0) {
+      return {
+        allowed: false,
+        code: 'INVALID_AMOUNT',
+        metric: resourceKey,
+        plan: null,
+        limit: 0,
+        used: 0,
+        requested: amount,
+        remaining: 0,
+        message: `Requested amount must be a positive integer, received: ${amount}`
+      };
+    }
+
+    const { plan, subscription } = await subscriptionService.getUserPlan(userId);
+    const limit = getPlanLimit(plan.id, resourceKey);
+    const actualCount = await this.getCurrentUsage(userId, resourceKey);
+    const counterField = `cumulativeUsage.${resourceKey}`;
+
+    await this.ensureCumulativeCounterInitialized(userId, resourceKey, subscription, actualCount);
+
+    if (isUnlimited(limit)) {
+      const updated = await Subscription.findOneAndUpdate(
+        { userId },
+        { $inc: { [counterField]: parsedAmount } },
+        { new: true }
+      );
+      const afterVal = updated?.cumulativeUsage?.[resourceKey] ?? actualCount + parsedAmount;
+      const beforeVal = Math.max(0, afterVal - parsedAmount);
+      return {
+        allowed: true,
+        code: 'SUCCESS',
+        metric: resourceKey,
+        resource: resourceKey,
+        current: beforeVal,
+        plan: plan.id,
+        limit,
+        used: beforeVal,
+        requested: parsedAmount,
+        remaining: Infinity,
+        message: 'Quota check passed (unlimited quota).'
+      };
+    }
+
+    if (actualCount + parsedAmount > limit) {
+      return {
+        allowed: false,
+        error: 'RESOURCE_LIMIT_EXCEEDED',
+        code: 'RESOURCE_LIMIT_EXCEEDED',
+        resourceErrorCode: 'RESOURCE_LIMIT_EXCEEDED',
+        metric: resourceKey,
+        resource: resourceKey,
+        current: actualCount,
+        plan: plan.id,
+        limit,
+        used: actualCount,
+        requested: parsedAmount,
+        remaining: Math.max(0, limit - actualCount),
+        message: `You have reached the limit of ${limit} ${resourceKey} allowed on the ${plan.name} plan. Upgrade to add more.`
+      };
+    }
+
+    const updated = await Subscription.findOneAndUpdate(
+      {
+        userId,
+        [counterField]: { $lte: limit - parsedAmount }
+      },
+      {
+        $inc: { [counterField]: parsedAmount }
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      const freshSub = await Subscription.findOne({ userId });
+      const counterVal = freshSub?.cumulativeUsage?.[resourceKey];
+      const currentUsed = Math.max(actualCount, counterVal ?? actualCount);
+      const remaining = Math.max(0, limit - currentUsed);
+      return {
+        allowed: false,
+        error: 'RESOURCE_LIMIT_EXCEEDED',
+        code: 'RESOURCE_LIMIT_EXCEEDED',
+        resourceErrorCode: 'RESOURCE_LIMIT_EXCEEDED',
+        metric: resourceKey,
+        resource: resourceKey,
+        current: currentUsed,
+        plan: plan.id,
+        limit,
+        used: currentUsed,
+        requested: parsedAmount,
+        remaining,
+        message: `You have reached the limit of ${limit} ${resourceKey} allowed on the ${plan.name} plan. Upgrade to add more.`
+      };
+    }
+
+    const afterVal = updated?.cumulativeUsage?.[resourceKey] ?? actualCount + parsedAmount;
+    const beforeVal = Math.max(0, afterVal - parsedAmount);
+    return {
+      allowed: true,
+      code: 'SUCCESS',
+      metric: resourceKey,
+      resource: resourceKey,
+      current: beforeVal,
+      plan: plan.id,
+      limit,
+      used: beforeVal,
+      requested: parsedAmount,
+      remaining: Math.max(0, limit - afterVal),
+      message: 'Quota check passed.'
+    };
+  }
+
+  /**
+   * Release previously acquired cumulative resource slot(s) on failed creation or entity deletion.
+   * Ensures counters never fall below 0 and ignores uninitialized null counters.
+   */
+  async releaseCumulativeSlot(userId, resourceKey, amount = 1) {
+    if (!isCumulativeMetric(resourceKey)) {
+      throw new Error(`Cannot release non-cumulative metric: ${resourceKey}`);
+    }
+    const releaseAmount = parseInt(amount, 10);
+    if (isNaN(releaseAmount) || releaseAmount <= 0 || !userId) {
+      return { success: false, metric: resourceKey, released: 0, currentUsed: 0 };
+    }
+
+    const counterField = `cumulativeUsage.${resourceKey}`;
+    let updated = await Subscription.findOneAndUpdate(
+      {
+        userId,
+        [counterField]: { $gte: releaseAmount }
+      },
+      {
+        $inc: { [counterField]: -releaseAmount }
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      updated = await Subscription.findOneAndUpdate(
+        {
+          userId,
+          [counterField]: { $gt: 0, $lt: releaseAmount }
+        },
+        {
+          $set: { [counterField]: 0 }
+        },
+        { new: true }
+      );
+    }
+
+    return {
+      success: true,
+      metric: resourceKey,
+      released: releaseAmount,
+      currentUsed: updated?.cumulativeUsage?.[resourceKey] ?? 0
+    };
   }
 
   /**
@@ -378,6 +575,116 @@ export class UsageService {
       requested: amount,
       remaining,
       message: `Successfully reserved ${amount} unit(s) of ${metric}.`
+    };
+  }
+
+  /**
+   * Atomically reserve up to `maxRequested` units of a consumable metric within remaining quota.
+   * Safe under concurrent sync requests: uses atomic conditional $inc in a bounded retry loop.
+   *
+   * @param {string|mongoose.Types.ObjectId} userId
+   * @param {string} metric
+   * @param {number} maxRequested
+   */
+  async reserveUpToQuota(userId, metric, maxRequested) {
+    if (!isConsumableMetric(metric)) {
+      throw new Error(`Metric '${metric}' is not a consumable metric.`);
+    }
+
+    const desired = parseInt(maxRequested, 10);
+    if (isNaN(desired) || desired <= 0) {
+      return {
+        allowed: true,
+        code: 'SUCCESS',
+        metric,
+        reserved: 0,
+        requested: 0,
+        remaining: await this.getRemainingUsage(userId, metric)
+      };
+    }
+
+    const { period, plan } = await this.getOrCreateCurrentUsage(userId);
+    const limit = getPlanLimit(plan.id, metric);
+
+    if (isUnlimited(limit)) {
+      const res = await this.reserveUsage(userId, metric, desired);
+      return {
+        ...res,
+        reserved: res.allowed ? desired : 0
+      };
+    }
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const freshDoc = await UserUsage.findOne({
+        userId,
+        periodStart: period.start,
+        periodEnd: period.end
+      });
+      const used = freshDoc ? freshDoc[metric] || 0 : 0;
+      const available = Math.max(0, limit - used);
+      const toReserve = Math.min(desired, available);
+
+      if (toReserve <= 0) {
+        return {
+          allowed: false,
+          error: 'QUOTA_EXCEEDED',
+          code: 'QUOTA_EXCEEDED',
+          metric,
+          plan: plan.id,
+          limit,
+          used,
+          requested: desired,
+          reserved: 0,
+          remaining: 0,
+          message: `Monthly limit of ${limit} reached for ${metric}.`
+        };
+      }
+
+      const updated = await UserUsage.findOneAndUpdate(
+        {
+          userId,
+          periodStart: period.start,
+          periodEnd: period.end,
+          [metric]: { $lte: limit - toReserve }
+        },
+        { $inc: { [metric]: toReserve } },
+        { new: true }
+      );
+
+      if (updated) {
+        return {
+          allowed: true,
+          code: 'SUCCESS',
+          metric,
+          plan: plan.id,
+          limit,
+          used: updated[metric],
+          requested: desired,
+          reserved: toReserve,
+          remaining: Math.max(0, limit - updated[metric]),
+          message: `Successfully reserved ${toReserve} unit(s) of ${metric}.`
+        };
+      }
+    }
+
+    const finalDoc = await UserUsage.findOne({
+      userId,
+      periodStart: period.start,
+      periodEnd: period.end
+    });
+    const finalUsed = finalDoc ? finalDoc[metric] || 0 : 0;
+    return {
+      allowed: false,
+      error: 'QUOTA_EXCEEDED',
+      code: 'QUOTA_EXCEEDED',
+      metric,
+      plan: plan.id,
+      limit,
+      used: finalUsed,
+      requested: desired,
+      reserved: 0,
+      remaining: Math.max(0, limit - finalUsed),
+      message: `Quota contention or limit reached for ${metric}.`
     };
   }
 

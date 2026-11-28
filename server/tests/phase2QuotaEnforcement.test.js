@@ -108,6 +108,37 @@ describe('LINKORA — Phase 2: Quota Enforcement & Feature Gating Test Suite', (
       return Promise.resolve(record);
     };
 
+    const getNested = (obj, path) => path.split('.').reduce((acc, part) => (acc == null ? undefined : acc[part]), obj);
+    const setNested = (obj, path, val) => {
+      const parts = path.split('.');
+      let cur = obj;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      cur[parts[parts.length - 1]] = val;
+    };
+    const matchesCond = (doc, condObj) => {
+      for (const [k, cond] of Object.entries(condObj)) {
+        if (k === 'userId') continue;
+        if (k === '$or' && Array.isArray(cond)) {
+          if (!cond.some((branch) => matchesCond(doc, branch))) return false;
+          continue;
+        }
+        const val = getNested(doc, k);
+        if (cond && typeof cond === 'object' && !Array.isArray(cond)) {
+          if ('$exists' in cond && Boolean(val !== undefined) !== cond.$exists) return false;
+          if ('$lte' in cond && (val == null || val > cond.$lte)) return false;
+          if ('$lt' in cond && (val == null || val >= cond.$lt)) return false;
+          if ('$gte' in cond && (val == null || val < cond.$gte)) return false;
+          if ('$gt' in cond && (val == null || val <= cond.$gt)) return false;
+        } else if (val !== cond) {
+          return false;
+        }
+      }
+      return true;
+    };
+
     Subscription.findOneAndUpdate = (query, update, options = {}) => {
       const userIdStr = toIdStr(query.userId);
       let sub = store.subscriptions.get(userIdStr);
@@ -117,11 +148,22 @@ describe('LINKORA — Phase 2: Quota Enforcement & Feature Gating Test Suite', (
         store.subscriptions.set(userIdStr, sub);
         return Promise.resolve({ ...sub });
       }
-      if (sub && update.$set) {
-        sub = { ...sub, ...update.$set };
-        store.subscriptions.set(userIdStr, sub);
+      if (!sub || !matchesCond(sub, query)) {
+        return Promise.resolve(null);
       }
-      return Promise.resolve(sub ? { ...sub } : null);
+      if (update.$set) {
+        for (const [k, v] of Object.entries(update.$set)) {
+          setNested(sub, k, v);
+        }
+      }
+      if (update.$inc) {
+        for (const [k, delta] of Object.entries(update.$inc)) {
+          const cur = getNested(sub, k) || 0;
+          setNested(sub, k, cur + delta);
+        }
+      }
+      store.subscriptions.set(userIdStr, sub);
+      return Promise.resolve(JSON.parse(JSON.stringify(sub)));
     };
 
     // UserUsage Stub

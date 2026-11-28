@@ -1,5 +1,8 @@
+import mongoose from 'mongoose';
 import Website from '../models/Website.js';
 import Campaign from '../models/Campaign.js';
+import OutreachEmail from '../models/OutreachEmail.js';
+import { emailQueueService } from '../services/email/emailQueueService.js';
 import {
   generateCommonTemplate,
   modifyCommonTemplate,
@@ -348,6 +351,8 @@ export async function sendBulk(req, res, next) {
  */
 export async function retrySingle(req, res, next) {
   let reserved = false;
+  let existingEmail = null;
+  let alreadyHoldsReservedSlot = false;
   try {
     const userId = req.user._id;
     const {
@@ -361,12 +366,31 @@ export async function retrySingle(req, res, next) {
       senderName
     } = req.body;
 
-    // Reserve 1 recipient quota for retry
-    const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', 1);
-    if (!reservation.allowed) {
-      return res.status(403).json(reservation);
+    if (emailId && mongoose.Types.ObjectId.isValid(emailId)) {
+      existingEmail = await OutreachEmail.findOne({ _id: emailId, userId });
+      if (existingEmail?.status === 'sent') {
+        return res.status(400).json({
+          success: false,
+          message: 'This email has already been sent and cannot be retried.'
+        });
+      }
+      if (existingEmail?.status === 'processing') {
+        return res.status(409).json({
+          success: false,
+          message: 'This email is currently being processed.'
+        });
+      }
+      alreadyHoldsReservedSlot = existingEmail?.quotaStatus === 'reserved';
     }
-    reserved = true;
+
+    // Reserve 1 recipient quota only if this email record is not already holding a reserved slot
+    if (!alreadyHoldsReservedSlot) {
+      const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', 1);
+      if (!reservation.allowed) {
+        return res.status(403).json(reservation);
+      }
+      reserved = true;
+    }
 
     const result = await retrySingleEmail({
       userId,
@@ -381,8 +405,23 @@ export async function retrySingle(req, res, next) {
     });
 
     if (!result.success) {
-      await usageService.releaseUsage(userId, 'bulkEmailRecipients', 1);
-      reserved = false;
+      if (reserved) {
+        await usageService.releaseUsage(userId, 'bulkEmailRecipients', 1);
+        reserved = false;
+        if (result.emailId) {
+          await OutreachEmail.findOneAndUpdate(
+            { _id: result.emailId, userId },
+            { $set: { quotaStatus: 'refunded', quotaRefundedAt: new Date() } }
+          );
+        }
+      } else if (alreadyHoldsReservedSlot && existingEmail) {
+        await emailQueueService.refundReservedQuotaOnce(existingEmail);
+      }
+    } else if (result.emailId) {
+      await OutreachEmail.findOneAndUpdate(
+        { _id: result.emailId, userId },
+        { $set: { quotaStatus: 'consumed', quotaRefundedAt: null } }
+      );
     }
 
     return res.status(200).json({
@@ -393,6 +432,10 @@ export async function retrySingle(req, res, next) {
     if (reserved) {
       try {
         await usageService.releaseUsage(req.user._id, 'bulkEmailRecipients', 1);
+      } catch (_) {}
+    } else if (alreadyHoldsReservedSlot && existingEmail) {
+      try {
+        await emailQueueService.refundReservedQuotaOnce(existingEmail);
       } catch (_) {}
     }
     next(err);

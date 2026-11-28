@@ -6,6 +6,7 @@ import Prospect from '../models/Prospect.js';
 import Website from '../models/Website.js';
 import { campaignDiscoveryService } from './discovery/campaignDiscoveryService.js';
 import { contactDiscoveryService } from './discovery/contactDiscoveryService.js';
+import { usageService } from './usageService.js';
 
 // Regex escape helper
 function escapeRegex(text) {
@@ -570,11 +571,17 @@ export class CampaignService {
     }
 
     // Delete assignments and activities for this campaign
-    await Promise.all([
+    const [, , deleteRes] = await Promise.all([
       CampaignProspectAssignment.deleteMany({ campaignId, userId, websiteId }),
       CampaignActivity.deleteMany({ campaignId, userId, websiteId }),
       Campaign.deleteOne({ _id: campaignId })
     ]);
+
+    if (deleteRes?.deletedCount > 0) {
+      try {
+        await usageService.releaseCumulativeSlot(userId, 'campaigns', 1);
+      } catch (_) {}
+    }
 
     return {
       success: true,

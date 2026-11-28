@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import Backlink, { extractDomainFromUrl } from '../models/Backlink.js';
 import SeoSnapshot from '../models/SeoSnapshot.js';
+import { usageService } from './usageService.js';
 
 // Regex escape helper
 function escapeRegex(text) {
@@ -105,36 +106,92 @@ export class BacklinkStorageService {
   }
 
   /**
-   * Save or upsert a list of backlinks in MongoDB
-   * Guaranteed duplicate prevention via unique index { websiteId: 1, sourceUrl: 1, targetUrl: 1 }
+   * Deduplicate an incoming backlinks batch by normalized (sourceUrl, targetUrl).
+   */
+  deduplicateBacklinks(backlinksList = []) {
+    if (!Array.isArray(backlinksList) || backlinksList.length === 0) return [];
+    const seen = new Map();
+    for (const item of backlinksList) {
+      if (!item?.sourceUrl || !item?.targetUrl) continue;
+      const sourceUrl = String(item.sourceUrl).trim();
+      const targetUrl = String(item.targetUrl).trim();
+      if (!sourceUrl || !targetUrl) continue;
+      const key = `${sourceUrl}|||${targetUrl}`;
+      seen.set(key, {
+        ...item,
+        sourceUrl,
+        targetUrl
+      });
+    }
+    return Array.from(seen.values());
+  }
+
+  /**
+   * Partition deduplicated incoming backlinks into existing records (updates) vs new records (insertions).
+   */
+  async partitionExistingAndNewBacklinks({ websiteId, backlinksList = [] }) {
+    const uniqueItems = this.deduplicateBacklinks(backlinksList);
+    if (uniqueItems.length === 0) {
+      return { uniqueItems: [], existingItems: [], newItems: [] };
+    }
+
+    const sourceUrls = Array.from(new Set(uniqueItems.map((item) => item.sourceUrl)));
+    const existingDocs = await Backlink.find(
+      {
+        websiteId,
+        sourceUrl: { $in: sourceUrls }
+      },
+      'sourceUrl targetUrl'
+    ).lean();
+
+    const existingKeys = new Set(existingDocs.map((doc) => `${doc.sourceUrl}|||${doc.targetUrl}`));
+    const existingItems = [];
+    const newItems = [];
+
+    for (const item of uniqueItems) {
+      const key = `${item.sourceUrl}|||${item.targetUrl}`;
+      if (existingKeys.has(key)) {
+        existingItems.push(item);
+      } else {
+        newItems.push(item);
+      }
+    }
+
+    return { uniqueItems, existingItems, newItems };
+  }
+
+  /**
+   * Save or upsert a list of backlinks in MongoDB.
+   * Accurately counts ONLY genuinely newly inserted records via MongoDB write metadata.
    *
    * @param {Object} params
    * @param {string|ObjectId} params.userId
    * @param {string|ObjectId} params.websiteId
    * @param {Array<Object>} params.backlinksList
-   * @param {string} params.provider
-   * @returns {Promise<Object>} { totalProcessed, upsertedCount }
+   * @param {string} [params.provider='moz']
+   * @param {boolean} [params.allowInsert=true]
+   * @returns {Promise<Object>} { totalProcessed, upsertedCount, insertedCount, updatedCount }
    */
-  async saveBacklinks({ userId, websiteId, backlinksList = [], provider = 'moz' }) {
+  async saveBacklinks({ userId, websiteId, backlinksList = [], provider = 'moz', allowInsert = true }) {
     if (!userId || !websiteId) {
       throw new Error('userId and websiteId are required to persist backlinks.');
     }
 
-    if (!Array.isArray(backlinksList) || backlinksList.length === 0) {
-      return { totalProcessed: 0, upsertedCount: 0 };
+    const uniqueItems = this.deduplicateBacklinks(backlinksList);
+    if (uniqueItems.length === 0) {
+      return { totalProcessed: 0, upsertedCount: 0, insertedCount: 0, updatedCount: 0 };
     }
 
-    let upsertedCount = 0;
+    let insertedCount = 0;
+    let updatedCount = 0;
 
-    for (const item of backlinksList) {
-      if (!item.sourceUrl || !item.targetUrl) continue;
-
+    for (const item of uniqueItems) {
       const sourceDomain = item.sourceDomain || extractDomainFromUrl(item.sourceUrl);
 
       const filter = {
         websiteId,
-        sourceUrl: item.sourceUrl.trim(),
-        targetUrl: item.targetUrl.trim()
+        sourceUrl: item.sourceUrl,
+        targetUrl: item.targetUrl
       };
 
       const update = {
@@ -156,18 +213,155 @@ export class BacklinkStorageService {
         }
       };
 
-      await Backlink.findOneAndUpdate(filter, update, {
-        upsert: true,
-        returnDocument: 'after',
-        setDefaultsOnInsert: true
-      });
+      try {
+        const rawResult = await Backlink.findOneAndUpdate(filter, update, {
+          upsert: allowInsert,
+          returnDocument: 'after',
+          setDefaultsOnInsert: true,
+          includeResultMetadata: true
+        });
 
-      upsertedCount++;
+        const leo = rawResult?.lastErrorObject;
+        if (leo) {
+          const isNewInsert = leo.updatedExisting === false || Boolean(leo.upserted);
+          if (isNewInsert) {
+            insertedCount++;
+          } else if (rawResult?.value) {
+            updatedCount++;
+          }
+        } else if (rawResult && allowInsert) {
+          // Fallback only if a mocked test method returned a plain doc without metadata
+          updatedCount++;
+        }
+      } catch (err) {
+        // Under concurrent upserts of the same new (websiteId, sourceUrl, targetUrl),
+        // retry strictly as an update without counting a second insertion.
+        if (err.code === 11000) {
+          const retryUpdate = await Backlink.findOneAndUpdate(filter, update, {
+            upsert: false,
+            returnDocument: 'after',
+            includeResultMetadata: true
+          });
+          if (retryUpdate?.value) {
+            updatedCount++;
+          }
+        } else {
+          throw err;
+        }
+      }
     }
 
     return {
-      totalProcessed: backlinksList.length,
-      upsertedCount
+      totalProcessed: uniqueItems.length,
+      upsertedCount: insertedCount,
+      insertedCount,
+      updatedCount
+    };
+  }
+
+  /**
+   * Persist backlinks with strict atomic quota reservation and reconciliation.
+   * - Existing backlinks are always updated without consuming quota.
+   * - New backlinks reserve quota atomically upfront via reserveUpToQuota.
+   * - Unused reservations (e.g. concurrent insert collision) or save errors are released cleanly.
+   */
+  async persistBacklinksWithQuota({ userId, websiteId, backlinksList = [], provider = 'moz' }) {
+    if (!userId || !websiteId) {
+      throw new Error('userId and websiteId are required to persist backlinks.');
+    }
+
+    const { uniqueItems, existingItems, newItems } = await this.partitionExistingAndNewBacklinks({
+      websiteId,
+      backlinksList
+    });
+
+    if (uniqueItems.length === 0) {
+      return {
+        totalProcessed: 0,
+        upsertedCount: 0,
+        insertedCount: 0,
+        updatedCount: 0,
+        skippedDueToQuota: 0,
+        backlinkWarning: null
+      };
+    }
+
+    let updatedCount = 0;
+    if (existingItems.length > 0) {
+      const existingRes = await this.saveBacklinks({
+        userId,
+        websiteId,
+        backlinksList: existingItems,
+        provider,
+        allowInsert: false
+      });
+      updatedCount += existingRes.updatedCount || 0;
+    }
+
+    if (newItems.length === 0) {
+      return {
+        totalProcessed: uniqueItems.length,
+        upsertedCount: 0,
+        insertedCount: 0,
+        updatedCount,
+        skippedDueToQuota: 0,
+        backlinkWarning: null
+      };
+    }
+
+    const reservation = await usageService.reserveUpToQuota(userId, 'backlinkRows', newItems.length);
+    const reservedCount = reservation.reserved || 0;
+
+    if (reservedCount <= 0) {
+      return {
+        totalProcessed: uniqueItems.length,
+        upsertedCount: 0,
+        insertedCount: 0,
+        updatedCount,
+        skippedDueToQuota: newItems.length,
+        backlinkWarning: 'Monthly backlink row quota reached. New row insertion skipped.'
+      };
+    }
+
+    const rowsToInsert = newItems.slice(0, reservedCount);
+    let insertRes;
+    try {
+      insertRes = await this.saveBacklinks({
+        userId,
+        websiteId,
+        backlinksList: rowsToInsert,
+        provider,
+        allowInsert: true
+      });
+    } catch (saveErr) {
+      try {
+        await usageService.releaseUsage(userId, 'backlinkRows', reservedCount);
+      } catch (_) {}
+      throw saveErr;
+    }
+
+    const actualInserted = insertRes.upsertedCount || 0;
+    updatedCount += insertRes.updatedCount || 0;
+
+    if (actualInserted < reservedCount) {
+      try {
+        await usageService.releaseUsage(userId, 'backlinkRows', reservedCount - actualInserted);
+      } catch (_) {}
+    }
+
+    const skippedDueToQuota = newItems.length - reservedCount;
+    const backlinkWarning =
+      skippedDueToQuota > 0
+        ? `Monthly backlink row quota reached. Saved ${actualInserted} of ${newItems.length} new backlinks.`
+        : null;
+
+    return {
+      totalProcessed: uniqueItems.length,
+      upsertedCount: actualInserted,
+      insertedCount: actualInserted,
+      updatedCount,
+      skippedDueToQuota,
+      backlinkWarning
     };
   }
 

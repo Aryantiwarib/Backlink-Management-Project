@@ -42,15 +42,7 @@ export const createWebsite = async (req, res) => {
 
     // Enforce cumulative website plan limit atomically
     const responsePayload = await withUserResourceLock(req.user._id, 'websites', async () => {
-      const slot = await usageService.acquireCumulativeSlot(req.user._id, 'websites', 1);
-      if (!slot.allowed) {
-        return {
-          status: 403,
-          body: slot
-        };
-      }
-
-      // Check for duplicate domain under the same user
+      // Check for duplicate domain under the same user before acquiring a slot
       const existing = await Website.findOne({
         userId: req.user._id,
         domain
@@ -66,36 +58,61 @@ export const createWebsite = async (req, res) => {
         };
       }
 
-      // Generate unique verification token
-      const token = `linkora_${crypto.randomBytes(16).toString('hex')}`;
+      const slot = await usageService.acquireCumulativeSlot(req.user._id, 'websites', 1);
+      if (!slot.allowed) {
+        return {
+          status: 403,
+          body: slot
+        };
+      }
 
-      // If user has no existing websites, make this one active by default
-      const existingCount = slot.used;
-      const isActive = existingCount === 0;
+      try {
+        // Generate unique verification token
+        const token = `linkora_${crypto.randomBytes(16).toString('hex')}`;
 
-      const website = new Website({
-        userId: req.user._id,
-        name: name.trim(),
-        domain,
-        url: cleanUrl,
-        description: description ? description.trim() : '',
-        verificationStatus: 'pending',
-        verificationToken: token,
-        verificationMethod: 'DNS TXT',
-        verifiedAt: null,
-        isActive
-      });
+        // If user has no existing websites, make this one active by default
+        const existingCount = slot.used;
+        const isActive = existingCount === 0;
 
-      await website.save();
+        const website = new Website({
+          userId: req.user._id,
+          name: name.trim(),
+          domain,
+          url: cleanUrl,
+          description: description ? description.trim() : '',
+          verificationStatus: 'pending',
+          verificationToken: token,
+          verificationMethod: 'DNS TXT',
+          verifiedAt: null,
+          isActive
+        });
 
-      return {
-        status: 201,
-        body: {
-          success: true,
-          message: 'Website added successfully. Please verify your domain ownership.',
-          data: website.toSafeObject ? website.toSafeObject(true) : website
+        await website.save();
+
+        return {
+          status: 201,
+          body: {
+            success: true,
+            message: 'Website added successfully. Please verify your domain ownership.',
+            data: website.toSafeObject ? website.toSafeObject(true) : website
+          }
+        };
+      } catch (saveErr) {
+        try {
+          await usageService.releaseCumulativeSlot(req.user._id, 'websites', 1);
+        } catch (_) {}
+
+        if (saveErr.code === 11000) {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              message: `The domain "${domain}" is already registered in your account.`
+            }
+          };
         }
-      };
+        throw saveErr;
+      }
     });
 
     return res.status(responsePayload.status).json(responsePayload.body);
@@ -321,6 +338,10 @@ export const deleteWebsite = async (req, res) => {
 
     const wasActive = website.isActive;
     await website.deleteOne();
+
+    try {
+      await usageService.releaseCumulativeSlot(req.user._id, 'websites', 1);
+    } catch (_) {}
 
     // If deleted website was active, select the next available one
     let nextActive = null;

@@ -161,7 +161,50 @@ export const createBacklink = async (req, res) => {
       });
     }
 
-    // Reserve 1 backlink row quota
+    const cleanSourceUrl = String(sourceUrl).trim();
+    const cleanTargetUrl = String(targetUrl).trim();
+    const backlinkPayload = {
+      sourceUrl: cleanSourceUrl,
+      targetUrl: cleanTargetUrl,
+      anchorText,
+      linkType: linkType || 'unknown',
+      sourceDomainAuthority,
+      sourcePageAuthority,
+      firstSeen: new Date(),
+      lastSeen: new Date(),
+      provider: 'manual'
+    };
+
+    // If this exact backlink already exists for this website, update it with zero quota charge
+    const existing = await Backlink.findOne({
+      websiteId: website._id,
+      sourceUrl: cleanSourceUrl,
+      targetUrl: cleanTargetUrl
+    });
+
+    if (existing) {
+      const updateResult = await backlinkStorageService.saveBacklinks({
+        userId: req.user._id,
+        websiteId: website._id,
+        backlinksList: [backlinkPayload],
+        provider: 'manual',
+        allowInsert: false
+      });
+
+      if ((updateResult.updatedCount || 0) > 0) {
+        return res.status(201).json({
+          success: true,
+          message: 'Existing backlink record updated without consuming additional quota.',
+          website: {
+            id: website._id.toString(),
+            domain: website.domain
+          },
+          result: updateResult
+        });
+      }
+    }
+
+    // Reserve 1 backlink row quota for genuinely new backlink insertion
     const reservation = await usageService.reserveUsage(req.user._id, 'backlinkRows', 1);
     if (!reservation.allowed) {
       return res.status(403).json(reservation);
@@ -171,21 +214,16 @@ export const createBacklink = async (req, res) => {
     const result = await backlinkStorageService.saveBacklinks({
       userId: req.user._id,
       websiteId: website._id,
-      backlinksList: [
-        {
-          sourceUrl,
-          targetUrl,
-          anchorText,
-          linkType: linkType || 'unknown',
-          sourceDomainAuthority,
-          sourcePageAuthority,
-          firstSeen: new Date(),
-          lastSeen: new Date(),
-          provider: 'manual'
-        }
-      ],
-      provider: 'manual'
+      backlinksList: [backlinkPayload],
+      provider: 'manual',
+      allowInsert: true
     });
+
+    // If a concurrent request inserted this exact URL pair first, refund our reservation
+    if ((result.upsertedCount || 0) === 0 && reserved) {
+      await usageService.releaseUsage(req.user._id, 'backlinkRows', 1);
+      reserved = false;
+    }
 
     return res.status(201).json({
       success: true,

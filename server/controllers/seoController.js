@@ -79,9 +79,14 @@ export const getOverview = async (req, res) => {
         console.warn(`[SEO Overview] Row-level link fetch warning: ${linkErr.message}`);
       }
 
-      let backlinkSaveResult = { upsertedCount: 0, totalProcessed: 0 };
+      let backlinkSaveResult = {
+        upsertedCount: 0,
+        updatedCount: 0,
+        totalProcessed: 0,
+        backlinkWarning: null
+      };
       if (Array.isArray(backlinkRows) && backlinkRows.length > 0) {
-        backlinkSaveResult = await backlinkStorageService.saveBacklinks({
+        backlinkSaveResult = await backlinkStorageService.persistBacklinksWithQuota({
           userId: req.user._id,
           websiteId: website._id,
           backlinksList: backlinkRows,
@@ -96,7 +101,9 @@ export const getOverview = async (req, res) => {
         isNewSnapshot: snapshotResult.isNew,
         updatedExistingSnapshot: snapshotResult.updatedExisting,
         backlinksSaved: backlinkSaveResult.upsertedCount,
-        totalProcessedBacklinks: backlinkSaveResult.totalProcessed
+        backlinksUpdated: backlinkSaveResult.updatedCount || 0,
+        totalProcessedBacklinks: backlinkSaveResult.totalProcessed,
+        backlinkWarning: backlinkSaveResult.backlinkWarning || null
       };
     } catch (storageError) {
       // Log DB failure without failing the user's data presentation
@@ -271,34 +278,27 @@ export const syncSeoData = async (req, res) => {
       provider: overview.providerId || 'moz'
     });
 
-    // Fetch and save backlinks within remaining backlink quota
+    // Fetch backlinks and persist strictly within atomic backlinkRows quota
+    // Existing backlinks always update without consuming quota; new rows reserve quota upfront.
     let backlinkRows = [];
     let backlinkWarning = null;
-    const remainingRows = await usageService.getRemainingUsage(req.user._id, 'backlinkRows');
 
-    if (remainingRows > 0) {
-      try {
-        const fetchLimit = Math.min(50, remainingRows);
-        backlinkRows = await seoService.fetchBacklinks(website.domain, { limit: fetchLimit });
-      } catch (e) {
-        console.warn(`[Sync SEO] Backlink row fetch note: ${e.message}`);
-        backlinkWarning = e.message;
-      }
-    } else {
-      backlinkWarning = 'Monthly backlink row quota reached. Row-level synchronization skipped.';
+    try {
+      backlinkRows = await seoService.fetchBacklinks(website.domain, { limit: 50 });
+    } catch (e) {
+      console.warn(`[Sync SEO] Backlink row fetch note: ${e.message}`);
+      backlinkWarning = e.message;
     }
 
-    const backlinkSaveResult = await backlinkStorageService.saveBacklinks({
+    const backlinkSaveResult = await backlinkStorageService.persistBacklinksWithQuota({
       userId: req.user._id,
       websiteId: website._id,
       backlinksList: backlinkRows,
       provider: overview.providerId || 'moz'
     });
 
-    // Charge only for successfully processed unique backlink rows
-    const savedRowCount = backlinkSaveResult.upsertedCount || 0;
-    if (savedRowCount > 0) {
-      await usageService.reserveUsage(req.user._id, 'backlinkRows', savedRowCount);
+    if (backlinkSaveResult.backlinkWarning && !backlinkWarning) {
+      backlinkWarning = backlinkSaveResult.backlinkWarning;
     }
 
     return res.status(200).json({
@@ -311,6 +311,7 @@ export const syncSeoData = async (req, res) => {
       },
       snapshot: snapshotResult.snapshot,
       backlinksSaved: backlinkSaveResult.upsertedCount,
+      backlinksUpdated: backlinkSaveResult.updatedCount || 0,
       totalProcessedBacklinks: backlinkSaveResult.totalProcessed,
       backlinkWarning,
       overview

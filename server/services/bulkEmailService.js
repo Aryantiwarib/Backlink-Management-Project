@@ -818,6 +818,8 @@ export async function sendBulkEmails({
       outreachRecord.gmailMessageId = sendResult.messageId;
       outreachRecord.gmailThreadId = sendResult.threadId;
       outreachRecord.sentAt = new Date();
+      outreachRecord.quotaStatus = 'consumed';
+      outreachRecord.quotaRefundedAt = null;
       await outreachRecord.save();
 
       // Update CampaignProspectAssignment to contacted if assignment exists
@@ -879,6 +881,8 @@ export async function sendBulkEmails({
         outreachRecord.status = 'failed';
         outreachRecord.errorMessage = sendErr.message || 'Send failed';
         outreachRecord.failedAt = new Date();
+        outreachRecord.quotaStatus = 'refunded';
+        outreachRecord.quotaRefundedAt = new Date();
         await outreachRecord.save();
 
         try {
@@ -954,6 +958,16 @@ export async function retrySingleEmail({
   let outreachRecord = null;
   if (emailId && mongoose.Types.ObjectId.isValid(emailId)) {
     outreachRecord = await OutreachEmail.findOne({ _id: emailId, userId });
+    if (outreachRecord?.status === 'sent') {
+      const err = new Error('This email has already been sent and cannot be retried.');
+      err.status = 400;
+      throw err;
+    }
+    if (outreachRecord?.status === 'processing') {
+      const err = new Error('This email is currently being processed.');
+      err.status = 409;
+      throw err;
+    }
   }
 
   const effectiveEmail = (
@@ -1009,6 +1023,8 @@ export async function retrySingleEmail({
     outreachRecord.gmailThreadId = sendResult.threadId;
     outreachRecord.sentAt = new Date();
     outreachRecord.errorMessage = '';
+    outreachRecord.quotaStatus = 'consumed';
+    outreachRecord.quotaRefundedAt = null;
     await outreachRecord.save();
 
     // Update assignment if linked

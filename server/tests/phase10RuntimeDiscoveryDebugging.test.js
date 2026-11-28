@@ -7,6 +7,7 @@ import Website from '../models/Website.js';
 import Campaign from '../models/Campaign.js';
 import Prospect from '../models/Prospect.js';
 import CampaignProspectAssignment from '../models/CampaignProspectAssignment.js';
+import Subscription from '../models/Subscription.js';
 
 import { calculateOpportunityScore } from '../services/discovery/opportunityScorer.js';
 import { campaignDiscoveryService } from '../services/discovery/campaignDiscoveryService.js';
@@ -29,6 +30,15 @@ async function setup() {
     email: 'debugger@linkora.com',
     authProvider: 'local',
     passwordHash: 'dummyhash123'
+  });
+
+  await Subscription.create({
+    userId: testUser._id,
+    plan: 'starter',
+    status: 'active',
+    billingCycle: 'monthly',
+    currentPeriodStart: new Date(),
+    currentPeriodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
   });
 
   testWebsite = await Website.create({

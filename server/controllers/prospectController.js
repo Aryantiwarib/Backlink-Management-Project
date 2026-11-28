@@ -157,27 +157,45 @@ export async function saveProspect(req, res, next) {
 
     const responsePayload = await withUserResourceLock(userId, 'savedProspects', async () => {
       const existing = await Prospect.findOne({ userId, websiteId, prospectDomain: domain });
+      let slotAcquired = false;
       if (!existing) {
         const slot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', 1);
         if (!slot.allowed) {
           return { status: 403, body: slot };
         }
+        slotAcquired = true;
       }
 
-      const result = await prospectService.saveProspect({
-        userId,
-        websiteId,
-        prospectData: req.body
-      });
+      try {
+        const result = await prospectService.saveProspect({
+          userId,
+          websiteId,
+          prospectData: req.body
+        });
 
-      return {
-        status: 200,
-        body: {
-          success: true,
-          message: result.isNew ? 'Prospect saved successfully.' : 'Prospect updated.',
-          ...result
+        // If a concurrent request inserted this domain first, release our extra slot
+        if (slotAcquired && !result.isNew) {
+          try {
+            await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
+          } catch (_) {}
         }
-      };
+
+        return {
+          status: 200,
+          body: {
+            success: true,
+            message: result.isNew ? 'Prospect saved successfully.' : 'Prospect updated.',
+            ...result
+          }
+        };
+      } catch (saveErr) {
+        if (slotAcquired) {
+          try {
+            await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
+          } catch (_) {}
+        }
+        throw saveErr;
+      }
     });
 
     return res.status(responsePayload.status).json(responsePayload.body);
@@ -203,12 +221,6 @@ export async function bulkSaveProspects(req, res, next) {
     }
 
     const responsePayload = await withUserResourceLock(userId, 'savedProspects', async () => {
-      // First check if user has capacity to save any prospect
-      const slot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', 1);
-      if (!slot.allowed) {
-        return { status: 403, body: slot };
-      }
-
       // Check how many of incoming prospects are truly new vs already existing
       const candidateDomains = list
         .map(p => normalizeDomain(p.prospectDomain || p.prospectUrl))
@@ -227,23 +239,41 @@ export async function bulkSaveProspects(req, res, next) {
       });
 
       const newCount = newDomains.size;
+      let reservedSlots = 0;
       if (newCount > 0) {
         const batchSlot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', newCount);
         if (!batchSlot.allowed) {
           return { status: 403, body: batchSlot };
         }
+        reservedSlots = newCount;
       }
 
-      const result = await prospectService.bulkSave({
-        userId,
-        websiteId,
-        prospectsList: list
-      });
+      try {
+        const result = await prospectService.bulkSave({
+          userId,
+          websiteId,
+          prospectsList: list
+        });
 
-      return {
-        status: 200,
-        body: result
-      };
+        const actualCreated = result.savedCount || 0;
+        if (reservedSlots > actualCreated) {
+          try {
+            await usageService.releaseCumulativeSlot(userId, 'savedProspects', reservedSlots - actualCreated);
+          } catch (_) {}
+        }
+
+        return {
+          status: 200,
+          body: result
+        };
+      } catch (saveErr) {
+        if (reservedSlots > 0) {
+          try {
+            await usageService.releaseCumulativeSlot(userId, 'savedProspects', reservedSlots);
+          } catch (_) {}
+        }
+        throw saveErr;
+      }
     });
 
     return res.status(responsePayload.status).json(responsePayload.body);

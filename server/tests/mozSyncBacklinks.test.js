@@ -266,7 +266,9 @@ async function runTests() {
       provider: 'moz'
     });
 
-    assert(reSyncRes.upsertedCount === 2, 'Re-sync processed 2 records');
+    assert(reSyncRes.totalProcessed === 2, 'Re-sync processed 2 records');
+    assert(reSyncRes.upsertedCount === 0, 'Re-sync inserted 0 new duplicate records');
+    assert(reSyncRes.updatedCount === 2, 'Re-sync updated 2 existing records');
     const totalAfterReSync = await Backlink.countDocuments({ websiteId: website._id });
     assert(totalAfterReSync === 2, 'Duplicate prevention: count in DB remains 2 (no duplicate rows)');
 

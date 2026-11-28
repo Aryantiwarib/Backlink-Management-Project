@@ -16,6 +16,8 @@ import {
   exportCsv
 } from '../controllers/prospectController.js';
 
+import { checkFeature } from '../middleware/subscriptionMiddleware.js';
+
 const router = express.Router();
 
 // Discovery provider status
@@ -28,7 +30,7 @@ router.post('/:websiteId/enrich', enrichDomain);
 
 // Stats & CSV Export
 router.get('/:websiteId/stats', getStats);
-router.get('/:websiteId/export/csv', exportCsv);
+router.get('/:websiteId/export/csv', checkFeature('exportCsv'), exportCsv);
 
 // Bulk operations
 router.post('/:websiteId/bulk-save', bulkSaveProspects);

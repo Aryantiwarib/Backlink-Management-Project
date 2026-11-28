@@ -42,11 +42,19 @@ export async function createCampaign(req, res, next) {
         };
       }
 
-      const campaign = await campaignService.createCampaign({
-        userId,
-        websiteId,
-        campaignData: req.body
-      });
+      let campaign;
+      try {
+        campaign = await campaignService.createCampaign({
+          userId,
+          websiteId,
+          campaignData: req.body
+        });
+      } catch (createErr) {
+        try {
+          await usageService.releaseCumulativeSlot(userId, 'campaigns', 1);
+        } catch (_) {}
+        throw createErr;
+      }
 
       return {
         status: 201,

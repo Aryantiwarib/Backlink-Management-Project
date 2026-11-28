@@ -150,6 +150,16 @@ const outreachEmailSchema = new mongoose.Schema(
       default: Date.now,
       index: true
     },
+    quotaStatus: {
+      type: String,
+      enum: ['none', 'reserved', 'consumed', 'refunded'],
+      default: 'none',
+      index: true
+    },
+    quotaRefundedAt: {
+      type: Date,
+      default: null
+    },
     metadata: {
       type: mongoose.Schema.Types.Mixed,
       default: () => ({})

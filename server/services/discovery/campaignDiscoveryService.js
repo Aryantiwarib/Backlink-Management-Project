@@ -9,6 +9,7 @@ import { seoService } from '../seo/seoService.js';
 import { calculateOpportunityScore } from './opportunityScorer.js';
 import { contactDiscoveryService } from './contactDiscoveryService.js';
 import { campaignService } from '../campaignService.js';
+import { usageService } from '../usageService.js';
 
 // Social, tech directory, and non-target utility domains
 const IRRELEVANT_DOMAINS = new Set([
@@ -580,6 +581,18 @@ export class CampaignDiscoveryService {
 
     const prospectIdList = [];
     const prospectCandidateMap = new Map();
+    let prospectLimitReached = false;
+    let skippedDueToProspectLimit = 0;
+
+    const recordProspectLimitWarning = (msg) => {
+      if (!campaign.discoverySummary.warnings.some((w) => w.source === 'quota')) {
+        campaign.discoverySummary.warnings.push({
+          source: 'quota',
+          message: msg || 'Saved prospects plan limit reached. Additional newly discovered prospects were skipped.',
+          timestamp: new Date()
+        });
+      }
+    };
 
     // Save and link all qualified candidates
     for (const candidate of selectedProspects) {
@@ -590,7 +603,7 @@ export class CampaignDiscoveryService {
       });
 
       if (prospectDoc) {
-        // Reuse existing record, merge new signals
+        // Reuse existing record, merge new signals (0 cumulative slots consumed)
         if (candidate.domainAuthority !== null && prospectDoc.domainAuthority === null) {
           prospectDoc.domainAuthority = candidate.domainAuthority;
         }
@@ -614,25 +627,55 @@ export class CampaignDiscoveryService {
         prospectDoc.qualificationStatus = candidate.qualificationStatus || 'unassessed';
         await prospectDoc.save();
       } else {
-        // Create new global prospect
-        prospectDoc = await Prospect.create({
-          userId,
-          websiteId,
-          prospectDomain: candidate.prospectDomain,
-          prospectUrl: candidate.prospectUrl,
-          source: candidate.source,
-          discoveredFrom: candidate.discoveredFrom,
-          discoveryKeyword: candidate.discoveryKeyword,
-          competitorDomains: candidate.competitorDomains || [],
-          domainAuthority: candidate.domainAuthority,
-          pageAuthority: candidate.pageAuthority,
-          spamScore: candidate.spamScore,
-          opportunityScore: candidate.opportunityScore,
-          opportunityFactors: candidate.opportunityFactors,
-          status: 'saved',
-          qualificationStatus: candidate.qualificationStatus || 'unassessed',
-          discoveredCampaigns: [campaign._id]
-        });
+        if (prospectLimitReached) {
+          skippedDueToProspectLimit++;
+          continue;
+        }
+
+        const slot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', 1);
+        if (!slot.allowed) {
+          prospectLimitReached = true;
+          skippedDueToProspectLimit++;
+          recordProspectLimitWarning(slot.message);
+          continue;
+        }
+
+        try {
+          // Create new global prospect
+          prospectDoc = await Prospect.create({
+            userId,
+            websiteId,
+            prospectDomain: candidate.prospectDomain,
+            prospectUrl: candidate.prospectUrl,
+            source: candidate.source,
+            discoveredFrom: candidate.discoveredFrom,
+            discoveryKeyword: candidate.discoveryKeyword,
+            competitorDomains: candidate.competitorDomains || [],
+            domainAuthority: candidate.domainAuthority,
+            pageAuthority: candidate.pageAuthority,
+            spamScore: candidate.spamScore,
+            opportunityScore: candidate.opportunityScore,
+            opportunityFactors: candidate.opportunityFactors,
+            status: 'saved',
+            qualificationStatus: candidate.qualificationStatus || 'unassessed',
+            discoveredCampaigns: [campaign._id]
+          });
+        } catch (createErr) {
+          try {
+            await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
+          } catch (_) {}
+
+          if (createErr.code === 11000) {
+            prospectDoc = await Prospect.findOne({
+              userId,
+              websiteId,
+              prospectDomain: candidate.prospectDomain
+            });
+            if (!prospectDoc) throw createErr;
+          } else {
+            throw createErr;
+          }
+        }
       }
 
       const pIdStr = prospectDoc._id.toString();
@@ -640,7 +683,7 @@ export class CampaignDiscoveryService {
       prospectCandidateMap.set(pIdStr, candidate);
     }
 
-    // Also persist/update rejected candidates so every discovered prospect is saved & inspectable in DB
+    // Also persist/update rejected candidates within remaining savedProspects capacity
     for (const rejected of rejectedCandidates) {
       try {
         let prospectDoc = await Prospect.findOne({
@@ -660,25 +703,45 @@ export class CampaignDiscoveryService {
           prospectDoc.qualificationStatus = 'rejected';
           await prospectDoc.save();
         } else {
-          await Prospect.create({
-            userId,
-            websiteId,
-            prospectDomain: rejected.prospectDomain,
-            prospectUrl: rejected.prospectUrl,
-            source: rejected.source,
-            discoveredFrom: rejected.discoveredFrom,
-            discoveryKeyword: rejected.discoveryKeyword,
-            competitorDomains: rejected.competitorDomains || [],
-            domainAuthority: rejected.domainAuthority,
-            pageAuthority: rejected.pageAuthority,
-            spamScore: rejected.spamScore,
-            opportunityScore: rejected.opportunityScore,
-            opportunityFactors: rejected.opportunityFactors,
-            status: 'new',
-            qualificationStatus: 'rejected',
-            notes: `Disqualified during campaign discovery: ${rejected.rejectionReason}`,
-            discoveredCampaigns: [campaign._id]
-          });
+          if (prospectLimitReached) {
+            skippedDueToProspectLimit++;
+            continue;
+          }
+
+          const slot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', 1);
+          if (!slot.allowed) {
+            prospectLimitReached = true;
+            skippedDueToProspectLimit++;
+            recordProspectLimitWarning(slot.message);
+            continue;
+          }
+
+          try {
+            await Prospect.create({
+              userId,
+              websiteId,
+              prospectDomain: rejected.prospectDomain,
+              prospectUrl: rejected.prospectUrl,
+              source: rejected.source,
+              discoveredFrom: rejected.discoveredFrom,
+              discoveryKeyword: rejected.discoveryKeyword,
+              competitorDomains: rejected.competitorDomains || [],
+              domainAuthority: rejected.domainAuthority,
+              pageAuthority: rejected.pageAuthority,
+              spamScore: rejected.spamScore,
+              opportunityScore: rejected.opportunityScore,
+              opportunityFactors: rejected.opportunityFactors,
+              status: 'new',
+              qualificationStatus: 'rejected',
+              notes: `Disqualified during campaign discovery: ${rejected.rejectionReason}`,
+              discoveredCampaigns: [campaign._id]
+            });
+          } catch (rejCreateErr) {
+            try {
+              await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
+            } catch (_) {}
+            throw rejCreateErr;
+          }
         }
       } catch (err) {
         console.warn(`[CampaignDiscovery] Could not persist rejected prospect ${rejected.prospectDomain}:`, err.message);
@@ -763,6 +826,8 @@ export class CampaignDiscoveryService {
         uniqueDomainsCount,
         qualifiedCount: qualifiedCandidates.length,
         assignedCount,
+        prospectLimitReached,
+        skippedDueToProspectLimit,
         discoveryStatus: campaign.discoveryStatus
       }
     });
@@ -782,7 +847,9 @@ export class CampaignDiscoveryService {
       success: true,
       discoveryStatus: campaign.discoveryStatus,
       summary: campaign.discoverySummary,
-      assignedCount
+      assignedCount,
+      prospectLimitReached,
+      skippedDueToProspectLimit
     };
   }
 }

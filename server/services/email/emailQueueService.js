@@ -9,6 +9,7 @@ import Campaign from '../../models/Campaign.js';
 import ConnectedEmailAccount from '../../models/ConnectedEmailAccount.js';
 import { gmailService } from './gmailService.js';
 import { renderOutreachContent } from './templateEngine.js';
+import { usageService } from '../usageService.js';
 
 class EmailQueueService {
   constructor() {
@@ -120,7 +121,8 @@ class EmailQueueService {
         bodyText: body.replace(/<[^>]+>/g, ' '),
         status: 'pending',
         scheduledFor: effectiveSendDate,
-        attempts: 0
+        attempts: 0,
+        quotaStatus: 'reserved'
       });
 
       await outreachDoc.save();
@@ -149,6 +151,40 @@ class EmailQueueService {
       totalQueued: queuedEmails.length,
       emails: queuedEmails.map((e) => e.toSafeObject())
     };
+  }
+
+  /**
+   * Atomically refund 1 bulkEmailRecipients unit at most once for a queued OutreachEmail.
+   * Conditional transition from quotaStatus: 'reserved' -> 'refunded' guarantees
+   * duplicate refunds cannot occur even if a queue job or handler runs more than once.
+   */
+  async refundReservedQuotaOnce(emailItem) {
+    if (!emailItem || !emailItem._id || !emailItem.userId) return false;
+    try {
+      const transitioned = await OutreachEmail.findOneAndUpdate(
+        {
+          _id: emailItem._id,
+          quotaStatus: 'reserved'
+        },
+        {
+          $set: {
+            quotaStatus: 'refunded',
+            quotaRefundedAt: new Date()
+          }
+        },
+        { new: true }
+      );
+      if (!transitioned) {
+        return false;
+      }
+      await usageService.releaseUsage(emailItem.userId, 'bulkEmailRecipients', 1);
+      emailItem.quotaStatus = 'refunded';
+      emailItem.quotaRefundedAt = transitioned.quotaRefundedAt;
+      return true;
+    } catch (refundErr) {
+      console.error('[EmailQueueService] Quota refund error:', refundErr.message);
+      return false;
+    }
   }
 
   /**
@@ -199,6 +235,7 @@ class EmailQueueService {
             emailItem.status = 'cancelled';
             emailItem.errorMessage = `Campaign was ${camp.status}`;
             await emailItem.save();
+            await this.refundReservedQuotaOnce(emailItem);
             this.isProcessing = false;
             return;
           }
@@ -222,6 +259,9 @@ class EmailQueueService {
         emailItem.gmailMessageId = sendResult.messageId;
         emailItem.gmailThreadId = sendResult.threadId;
         emailItem.errorMessage = '';
+        if (emailItem.quotaStatus === 'reserved') {
+          emailItem.quotaStatus = 'consumed';
+        }
         await emailItem.save();
 
         // 2. Phase 10 Integration: Update CampaignProspectAssignment to "contacted"
@@ -275,6 +315,8 @@ class EmailQueueService {
           sendErr.status === 401 ||
           sendErr.code === 'GMAIL_REVOKED' ||
           sendErr.code === 'GMAIL_NOT_CONNECTED' ||
+          sendErr.code === 'EMAIL_NOT_CONNECTED' ||
+          sendErr.code === 'TOKEN_EXPIRED' ||
           emailItem.attempts >= emailItem.maxAttempts;
 
         if (isTerminal) {
@@ -282,6 +324,7 @@ class EmailQueueService {
           emailItem.failedAt = new Date();
           emailItem.errorMessage = sendErr.message || 'Email sending failed.';
           await emailItem.save();
+          await this.refundReservedQuotaOnce(emailItem);
 
           await EmailActivity.create({
             userId: emailItem.userId,

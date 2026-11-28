@@ -82,6 +82,23 @@ const subscriptionSchema = new mongoose.Schema(
       type: String,
       default: null,
       trim: true
+    },
+    cumulativeUsage: {
+      websites: {
+        type: Number,
+        default: null,
+        min: 0
+      },
+      campaigns: {
+        type: Number,
+        default: null,
+        min: 0
+      },
+      savedProspects: {
+        type: Number,
+        default: null,
+        min: 0
+      }
     }
   },
   {
@@ -90,7 +107,7 @@ const subscriptionSchema = new mongoose.Schema(
 );
 
 // Pre-validation default for currentPeriodEnd if not explicitly provided
-subscriptionSchema.pre('validate', function (next) {
+subscriptionSchema.pre('validate', function () {
   if (!this.currentPeriodStart) {
     this.currentPeriodStart = new Date();
   }
@@ -104,7 +121,6 @@ subscriptionSchema.pre('validate', function (next) {
     }
     this.currentPeriodEnd = end;
   }
-  next();
 });
 
 // Check if subscription is actively valid
