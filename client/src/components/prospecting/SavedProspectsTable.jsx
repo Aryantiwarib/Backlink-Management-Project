@@ -30,7 +30,6 @@ export const SavedProspectsTable = ({
   onBulkDelete,
   onExportCsv,
   onViewDetails,
-  onDraftEmail = null,
   websiteId = null,
   onSelectionChange = null
 }) => {
@@ -447,17 +446,6 @@ export const SavedProspectsTable = ({
                     {/* Action buttons */}
                     <td className="py-3.5 px-4 text-right whitespace-nowrap">
                       <div className="flex items-center justify-end gap-1.5">
-                        {onDraftEmail && (
-                          <button
-                            type="button"
-                            onClick={() => onDraftEmail(prospect)}
-                            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/25 text-[11px] font-medium transition-colors"
-                            title="Generate personalized outreach email"
-                          >
-                            <Sparkles className="w-3 h-3" />
-                            <span>Pitch</span>
-                          </button>
-                        )}
                         <button
                           type="button"
                           onClick={() => onViewDetails(prospect)}

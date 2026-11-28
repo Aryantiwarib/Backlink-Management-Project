@@ -23,6 +23,7 @@ import {
   Search,
   Filter,
   Mail,
+  Send,
   Sparkles,
   AlertCircle
 } from 'lucide-react';
@@ -37,7 +38,7 @@ import { CampaignActivityTimeline } from '../components/campaigns/CampaignActivi
 import { CampaignProspectSelectorModal } from '../components/campaigns/CampaignProspectSelectorModal';
 import { EditCampaignModal } from '../components/campaigns/EditCampaignModal';
 import { ContactManagerModal } from '../components/campaigns/ContactManagerModal';
-import { GenerateMailModal } from '../components/outreach/GenerateMailModal';
+import { EmailComposerModal } from '../components/outreach/EmailComposerModal';
 import { OutreachQueueTable } from '../components/outreach/OutreachQueueTable';
 import { FollowUpList } from '../components/outreach/FollowUpList';
 import { FollowUpScheduleModal } from '../components/outreach/FollowUpScheduleModal';
@@ -67,9 +68,11 @@ export const CampaignDetailsPage = () => {
   const [selectorModalOpen, setSelectorModalOpen] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
 
-  // Outreach & Follow-up State
+  // Outreach Filter & Composer State
   const [outreachFilter, setOutreachFilter] = useState('all');
-  const [followUpGenerateMailProspect, setFollowUpGenerateMailProspect] = useState(null);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [composerPreselectedProspects, setComposerPreselectedProspects] = useState([]);
+  const [composerInitialData, setComposerInitialData] = useState(null);
   const [followUpModalOpen, setFollowUpModalOpen] = useState(false);
   const [selectedAssignmentForFollowUp, setSelectedAssignmentForFollowUp] = useState(null);
   const [followUpRefreshTrigger, setFollowUpRefreshTrigger] = useState(0);
@@ -210,6 +213,26 @@ export const CampaignDetailsPage = () => {
     ]);
   }, [queryClient, siteId, campaignId]);
 
+  // Handle Send Outreach via Gmail
+  const handleSendOutreach = async (payload) => {
+    try {
+      const res = await outreachApi.sendOutreach(activeWebsite._id, campaignId, payload);
+      addToast(res.message || 'Outreach emails queued successfully!', 'success');
+      await Promise.all([
+        invalidateOutreachData(),
+        invalidateCampaignData()
+      ]);
+    } catch (err) {
+      addToast(err?.message || 'Failed to queue outreach', 'error');
+      throw err;
+    }
+  };
+
+  // Handle Preview Outreach
+  const handlePreviewOutreach = async (payload) => {
+    return outreachApi.previewOutreach(activeWebsite._id, campaignId, payload);
+  };
+
   // Polling for active discovery / contact discovery progress
   useEffect(() => {
     const isDiscoveryActive =
@@ -293,6 +316,33 @@ export const CampaignDetailsPage = () => {
     }
   };
 
+  // Send Outreach from Selected Prospects in Table
+  const handleSendOutreachFromTable = (selectedList) => {
+    if (!selectedList || selectedList.length === 0) {
+      addToast('Please select at least one prospect to send outreach.', 'warning');
+      return;
+    }
+
+    const eligible = selectedList.filter((a) => {
+      const p = a.prospect || a.prospectId || a;
+      return Boolean(p.contactEmail || (Array.isArray(p.contactEmails) && p.contactEmails.length > 0));
+    });
+
+    if (eligible.length === 0) {
+      addToast('None of the selected prospects have a discovered contact email address.', 'warning');
+      return;
+    }
+
+    if (eligible.length < selectedList.length) {
+      addToast(
+        `Selected ${eligible.length} prospects with valid contact emails (${selectedList.length - eligible.length} without emails skipped).`,
+        'info'
+      );
+    }
+
+    setComposerPreselectedProspects(eligible);
+    setComposerOpen(true);
+  };
 
   // Status transition (active, paused, completed, archived)
   const handleStatusChange = async (newStatus) => {
@@ -889,10 +939,21 @@ export const CampaignDetailsPage = () => {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={() => {
+              setComposerPreselectedProspects([]);
+              setComposerOpen(true);
+            }}
+            className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-text-secondary hover:text-white border border-white/[0.08] text-xs font-medium transition-colors cursor-pointer"
+          >
+            <Send className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Send Outreach</span>
+          </button>
+
           {/* Assign Prospects Action Button */}
           <button
             onClick={() => setSelectorModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-medium text-xs transition-all shadow-lg shadow-emerald-500/20 shrink-0"
+            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-medium text-xs transition-all shadow-lg shadow-emerald-500/20 shrink-0 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Assign Prospects</span>
@@ -977,7 +1038,7 @@ export const CampaignDetailsPage = () => {
                     {contactStats.emailAvailable} Eligible Prospects with Valid Contact Emails
                   </span>
                   <span className="text-[11px] text-text-muted">
-                    Select eligible prospects below to activate <strong>Generate Mail</strong> for automated bulk outreach.
+                    Select eligible prospects below to activate <strong>Send Outreach</strong> for bulk campaign emails.
                   </span>
                 </div>
               </div>
@@ -996,6 +1057,7 @@ export const CampaignDetailsPage = () => {
               setSelectedAssignmentForContact(assignment);
               setContactModalOpen(true);
             }}
+            onSendOutreach={handleSendOutreachFromTable}
             onEmailsSent={async () => {
               addToast('Bulk outreach dispatched successfully!', 'success');
               await Promise.all([
@@ -1104,7 +1166,7 @@ export const CampaignDetailsPage = () => {
             websiteId={activeWebsite?._id}
             campaignId={campaignId}
             templates={templates}
-            onOpenComposer={(item) => setFollowUpGenerateMailProspect([item])}
+            onOpenComposer={() => setComposerOpen(true)}
             refreshTrigger={followUpRefreshTrigger}
           />
         </div>
@@ -1130,25 +1192,27 @@ export const CampaignDetailsPage = () => {
         onUpdate={handleCampaignUpdate}
       />
 
-      {/* Modal: AI Email Generation for Scheduled Follow-up */}
-      {followUpGenerateMailProspect && (
-        <GenerateMailModal
-          isOpen={Boolean(followUpGenerateMailProspect)}
-          onClose={() => setFollowUpGenerateMailProspect(null)}
-          selectedProspects={followUpGenerateMailProspect}
-          campaignId={campaignId}
-          campaignName={campaign?.name}
-          campaignType="Follow-up"
-          campaignNiche={campaign?.niche}
-          campaignKeywords={campaign?.primaryKeywords || campaign?.targetKeywords}
-          campaignDescription={campaign?.description || campaign?.objective}
-          defaultSenderName={accountStatus?.name || ''}
-          websiteId={siteId}
-          onEmailsSent={() => {
-            setFollowUpGenerateMailProspect(null);
-            setFollowUpRefreshTrigger((prev) => prev + 1);
-            invalidateOutreachData();
+      {/* Modal: Email Composer with AI Email Generation */}
+      {composerOpen && (
+        <EmailComposerModal
+          isOpen={composerOpen}
+          onClose={() => {
+            setComposerOpen(false);
+            setComposerPreselectedProspects([]);
+            setComposerInitialData(null);
           }}
+          campaign={campaign}
+          prospects={
+            composerPreselectedProspects.length > 0
+              ? composerPreselectedProspects
+              : assignments
+          }
+          templates={templates}
+          connectedAccount={accountStatus}
+          onSend={handleSendOutreach}
+          onPreview={handlePreviewOutreach}
+          initialSubject={composerInitialData?.subject || ''}
+          initialBody={composerInitialData?.body || ''}
         />
       )}
 

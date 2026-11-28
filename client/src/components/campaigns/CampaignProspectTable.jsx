@@ -12,10 +12,9 @@ import {
   Mail,
   AlertCircle,
   Plus,
+  Send,
   Sparkles
 } from 'lucide-react';
-import { FloatingGenerateMailButton } from '../outreach/FloatingGenerateMailButton';
-import { GenerateMailModal } from '../outreach/GenerateMailModal';
 
 const OUTREACH_OPTIONS = [
   { id: 'uncontacted', label: 'Uncontacted' },
@@ -45,12 +44,12 @@ export const CampaignProspectTable = ({
   onBulkUpdateStatus,
   onOpenProspectSelector,
   onOpenContactManager,
+  onSendOutreach,
   onEmailsSent,
   onRerunDiscovery,
   onEditCriteria
 }) => {
   const [selectedIds, setSelectedIds] = useState(new Set());
-  const [generateMailOpen, setGenerateMailOpen] = useState(false);
   const [editingAssignment, setEditingAssignment] = useState(null);
   const [editNotes, setEditNotes] = useState('');
   const [editProspectNotes, setEditProspectNotes] = useState('');
@@ -222,11 +221,18 @@ export const CampaignProspectTable = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setGenerateMailOpen(true)}
+              onClick={() => {
+                const selectedList = assignments.filter((a) =>
+                  selectedIds.has(getAssignmentId(a))
+                );
+                if (onSendOutreach) {
+                  onSendOutreach(selectedList);
+                }
+              }}
               className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 text-black font-bold text-xs shadow-md shadow-emerald-500/20 transition-all cursor-pointer"
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Generate Mail ({selectedIds.size})</span>
+              <Send className="w-3.5 h-3.5 text-black" />
+              <span>Send Outreach ({selectedIds.size})</span>
             </button>
 
             <div className="relative">
@@ -541,33 +547,6 @@ export const CampaignProspectTable = ({
             </div>
           </div>
         </div>
-      )}
-
-      {/* Floating Action Button when 1+ prospects are selected */}
-      <FloatingGenerateMailButton
-        selectedCount={selectedIds.size}
-        onClick={() => setGenerateMailOpen(true)}
-      />
-
-      {/* Generate Mail Modal */}
-      {generateMailOpen && (
-        <GenerateMailModal
-          isOpen={generateMailOpen}
-          onClose={() => setGenerateMailOpen(false)}
-          selectedProspects={assignments.filter((a) => selectedIds.has(getAssignmentId(a)))}
-          campaignId={campaignId || assignments[0]?.campaignId || null}
-          campaignName={campaignName}
-          campaignType={campaignType}
-          campaignNiche={campaignNiche}
-          campaignKeywords={campaignKeywords}
-          campaignDescription={campaignDescription}
-          defaultSenderName={defaultSenderName}
-          websiteId={websiteId}
-          onEmailsSent={(res) => {
-            setSelectedIds(new Set());
-            if (onEmailsSent) onEmailsSent(res);
-          }}
-        />
       )}
     </div>
   );

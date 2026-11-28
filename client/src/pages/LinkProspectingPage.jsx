@@ -23,7 +23,6 @@ import { DiscoveredProspectsTable } from '../components/prospecting/DiscoveredPr
 import { SavedProspectsTable } from '../components/prospecting/SavedProspectsTable';
 import { ProspectDetailModal } from '../components/prospecting/ProspectDetailModal';
 import { ProviderSetupGuideModal } from '../components/prospecting/ProviderSetupGuideModal';
-import { GenerateMailModal } from '../components/outreach/GenerateMailModal';
 
 export const LinkProspectingPage = () => {
   const { activeWebsite, websites, loading: websitesLoading } = useWebsite();
@@ -51,8 +50,6 @@ export const LinkProspectingPage = () => {
   const [detailModalOpen, setDetailModalOpen] = useState(false);
   const [selectedProspect, setSelectedProspect] = useState(null);
   const [setupGuideOpen, setSetupGuideOpen] = useState(false);
-  const [mailModalOpen, setMailModalOpen] = useState(false);
-  const [mailProspect, setMailProspect] = useState(null);
 
   // React Query: Prospect Stats (cached across navigations)
   const {
@@ -238,11 +235,6 @@ export const LinkProspectingPage = () => {
   const handleViewDetails = (prospect) => {
     setSelectedProspect(prospect);
     setDetailModalOpen(true);
-  };
-
-  const handleDraftEmail = (prospect) => {
-    setMailProspect(prospect);
-    setMailModalOpen(true);
   };
 
   // Handle modal update
@@ -452,7 +444,6 @@ export const LinkProspectingPage = () => {
           onBulkDelete={handleBulkDelete}
           onExportCsv={handleExportCsv}
           onViewDetails={handleViewDetails}
-          onDraftEmail={handleDraftEmail}
           websiteId={siteId}
         />
       )}
@@ -464,7 +455,6 @@ export const LinkProspectingPage = () => {
         onClose={() => setDetailModalOpen(false)}
         onUpdate={handleModalUpdate}
         onDelete={handleDeleteProspect}
-        onDraftEmail={handleDraftEmail}
       />
 
       {/* Provider Setup Guide Modal */}
@@ -472,19 +462,6 @@ export const LinkProspectingPage = () => {
         isOpen={setupGuideOpen}
         onClose={() => setSetupGuideOpen(false)}
       />
-
-      {/* Bulk / Individual Outreach Email Generator Modal */}
-      {mailModalOpen && (
-        <GenerateMailModal
-          isOpen={mailModalOpen}
-          onClose={() => {
-            setMailModalOpen(false);
-            setMailProspect(null);
-          }}
-          selectedProspects={mailProspect ? [mailProspect] : []}
-          websiteId={siteId}
-        />
-      )}
     </div>
   );
 };

@@ -20,8 +20,7 @@ export const ProspectDetailModal = ({
   isOpen,
   onClose,
   onUpdate,
-  onDelete,
-  onDraftEmail = null
+  onDelete
 }) => {
   const [status, setStatus] = useState('saved');
   const [notes, setNotes] = useState('');
@@ -283,19 +282,6 @@ export const ProspectDetailModal = ({
           )}
 
           <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                if (onDraftEmail) onDraftEmail(prospect);
-              }}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-semibold text-xs transition-colors shadow-glow-brand"
-              title="Draft personalized outreach email with AI"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Draft AI Email</span>
-            </button>
-
             {savedSuccess && (
               <span className="text-xs text-emerald-400 flex items-center gap-1">
                 <CheckCircle2 className="w-3.5 h-3.5" />

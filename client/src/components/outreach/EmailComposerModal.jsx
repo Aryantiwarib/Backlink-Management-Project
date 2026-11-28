@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { SUPPORTED_PLACEHOLDERS } from './placeholderConstants';
 import { outreachApi } from '../../api/outreachService';
+import { bulkEmailApi } from '../../api/bulkEmailService';
 
 export const EmailComposerModal = ({
   isOpen,
@@ -51,6 +52,8 @@ export const EmailComposerModal = ({
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiSuccessMessage, setAiSuccessMessage] = useState('');
 
   // Normalize connected account details
   const account = accountStatusState?.account || accountStatusState;
@@ -65,6 +68,7 @@ export const EmailComposerModal = ({
   useEffect(() => {
     if (isOpen) {
       setError('');
+      setAiSuccessMessage('');
       setViewMode('compose');
       setPreviews([]);
       setPreviewIdx(0);
@@ -125,6 +129,7 @@ export const EmailComposerModal = ({
   // Template chosen
   const handleTemplateChange = (templateId) => {
     setSelectedTemplateId(templateId);
+    setAiSuccessMessage('');
     const chosen = templates.find((t) => t.id === templateId);
     if (chosen) {
       setSubject(chosen.subject);
@@ -134,6 +139,55 @@ export const EmailComposerModal = ({
 
   const insertPlaceholder = (ph) => {
     setBody((prev) => prev + (prev.endsWith(' ') || prev.endsWith('\n') ? '' : ' ') + ph + ' ');
+  };
+
+  // Generate Email with AI using campaign context
+  const handleGenerateAiEmail = async () => {
+    setAiGenerating(true);
+    setError('');
+    setAiSuccessMessage('');
+    try {
+      const res = await bulkEmailApi.generateTemplate({
+        campaignId: campaign?._id || campaign?.id,
+        campaignName: campaign?.name || '',
+        campaignType: campaign?.campaignType || '',
+        purpose: campaign?.campaignType || campaign?.purpose || 'Backlink Request',
+        campaignDescription: campaign?.description || campaign?.objective || '',
+        niche: campaign?.niche || '',
+        targetKeywords: campaign?.primaryKeywords || campaign?.targetKeywords || [],
+        senderName: (senderName && senderName.trim()) || account?.metadata?.name || account?.name || '',
+        websiteId: campaign?.websiteId
+      });
+
+      if (res?.template) {
+        let genSubject = res.template.subject || '';
+        let genBody = res.template.body || '';
+
+        // Normalize token synonyms to standard supported placeholders
+        genSubject = genSubject
+          .replace(/\{\{\s*recipient_name\s*\}\}/gi, '{{contactName}}')
+          .replace(/\{\{\s*company_name\s*\}\}/gi, '{{prospectDomain}}')
+          .replace(/\{\{\s*website_domain\s*\}\}/gi, '{{prospectDomain}}')
+          .replace(/\{\{\s*your_website\s*\}\}/gi, '{{websiteName}}')
+          .replace(/\{\{\s*sender_name\s*\}\}/gi, '{{senderName}}');
+
+        genBody = genBody
+          .replace(/\{\{\s*recipient_name\s*\}\}/gi, '{{contactName}}')
+          .replace(/\{\{\s*company_name\s*\}\}/gi, '{{prospectDomain}}')
+          .replace(/\{\{\s*website_domain\s*\}\}/gi, '{{prospectDomain}}')
+          .replace(/\{\{\s*your_website\s*\}\}/gi, '{{websiteName}}')
+          .replace(/\{\{\s*sender_name\s*\}\}/gi, '{{senderName}}');
+
+        setSubject(genSubject);
+        setBody(genBody);
+        setSelectedTemplateId('');
+        setAiSuccessMessage('Email generated with AI using campaign criteria! You can review and edit below.');
+      }
+    } catch (err) {
+      setError(err?.message || 'Failed to generate email with AI');
+    } finally {
+      setAiGenerating(false);
+    }
   };
 
   // Preview generation
@@ -404,6 +458,50 @@ export const EmailComposerModal = ({
                     />
                   </div>
                 </div>
+
+                {/* AI Email Generation Action Card */}
+                <div className="p-3.5 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-emerald-500/5 to-transparent border border-emerald-500/20 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="p-2 rounded-xl bg-emerald-500/20 text-emerald-400">
+                      <Sparkles className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <span className="text-xs font-bold text-white block">
+                        AI Email Generation
+                      </span>
+                      <span className="text-[11px] text-text-muted">
+                        Automatically write subject and body tailored to {campaign?.campaignType ? `"${campaign.campaignType}"` : 'this campaign'}.
+                      </span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleGenerateAiEmail}
+                    disabled={aiGenerating}
+                    className="flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 disabled:opacity-50 text-black font-bold text-xs shadow-md shadow-emerald-500/20 transition-all cursor-pointer"
+                  >
+                    <Sparkles className={`w-3.5 h-3.5 ${aiGenerating ? 'animate-spin' : ''}`} />
+                    <span>{aiGenerating ? 'Generating...' : 'Generate Email with AI'}</span>
+                  </button>
+                </div>
+
+                {/* AI Success Notification */}
+                {aiSuccessMessage && (
+                  <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-xs flex items-center justify-between">
+                    <span className="flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      {aiSuccessMessage}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setAiSuccessMessage('')}
+                      className="text-text-muted hover:text-white text-xs ml-2 cursor-pointer"
+                    >
+                      &times;
+                    </button>
+                  </div>
+                )}
 
                 {/* Subject */}
                 <div>
