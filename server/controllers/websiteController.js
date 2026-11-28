@@ -3,6 +3,7 @@ import dns from 'dns/promises';
 import mongoose from 'mongoose';
 import Website from '../models/Website.js';
 import { normalizeWebsiteInput } from '../utils/domainHelper.js';
+import { usageService, withUserResourceLock } from '../services/usageService.js';
 
 /**
  * Add a new website
@@ -39,46 +40,65 @@ export const createWebsite = async (req, res) => {
 
     const { domain, url: cleanUrl } = normalized;
 
-    // Check for duplicate domain under the same user
-    const existing = await Website.findOne({
-      userId: req.user._id,
-      domain
-    });
+    // Enforce cumulative website plan limit atomically
+    const responsePayload = await withUserResourceLock(req.user._id, 'websites', async () => {
+      const slot = await usageService.acquireCumulativeSlot(req.user._id, 'websites', 1);
+      if (!slot.allowed) {
+        return {
+          status: 403,
+          body: slot
+        };
+      }
 
-    if (existing) {
-      return res.status(409).json({
-        success: false,
-        message: `The domain "${domain}" is already registered in your account.`
+      // Check for duplicate domain under the same user
+      const existing = await Website.findOne({
+        userId: req.user._id,
+        domain
       });
-    }
 
-    // Generate unique verification token
-    const token = `linkora_${crypto.randomBytes(16).toString('hex')}`;
+      if (existing) {
+        return {
+          status: 409,
+          body: {
+            success: false,
+            message: `The domain "${domain}" is already registered in your account.`
+          }
+        };
+      }
 
-    // If user has no existing websites, make this one active by default
-    const existingCount = await Website.countDocuments({ userId: req.user._id });
-    const isActive = existingCount === 0;
+      // Generate unique verification token
+      const token = `linkora_${crypto.randomBytes(16).toString('hex')}`;
 
-    const website = new Website({
-      userId: req.user._id,
-      name: name.trim(),
-      domain,
-      url: cleanUrl,
-      description: description ? description.trim() : '',
-      verificationStatus: 'pending',
-      verificationToken: token,
-      verificationMethod: 'DNS TXT',
-      verifiedAt: null,
-      isActive
+      // If user has no existing websites, make this one active by default
+      const existingCount = slot.used;
+      const isActive = existingCount === 0;
+
+      const website = new Website({
+        userId: req.user._id,
+        name: name.trim(),
+        domain,
+        url: cleanUrl,
+        description: description ? description.trim() : '',
+        verificationStatus: 'pending',
+        verificationToken: token,
+        verificationMethod: 'DNS TXT',
+        verifiedAt: null,
+        isActive
+      });
+
+      await website.save();
+
+      return {
+        status: 201,
+        body: {
+          success: true,
+          message: 'Website added successfully. Please verify your domain ownership.',
+          data: website.toSafeObject ? website.toSafeObject(true) : website
+        }
+      };
     });
 
-    await website.save();
-
-    return res.status(201).json({
-      success: true,
-      message: 'Website added successfully. Please verify your domain ownership.',
-      data: website.toSafeObject(true)
-    });
+    return res.status(responsePayload.status).json(responsePayload.body);
   } catch (error) {
     console.error('Error creating website:', error);
     return res.status(500).json({

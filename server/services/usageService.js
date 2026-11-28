@@ -13,6 +13,34 @@ import {
   isUnlimited
 } from '../config/plans.js';
 
+// In-memory per-user resource mutex to serialize concurrent creation operations
+const userResourceLocks = new Map();
+
+/**
+ * Execute an async operation with per-user, per-resource mutex lock.
+ * Serializes concurrent creation requests so two parallel calls cannot race past cumulative limits.
+ */
+export async function withUserResourceLock(userId, resourceKey, fn) {
+  const lockKey = `${userId?.toString() || 'global'}__${resourceKey}`;
+  const prevLock = userResourceLocks.get(lockKey) || Promise.resolve();
+
+  let release;
+  const currentLock = new Promise((resolve) => {
+    release = resolve;
+  });
+  userResourceLocks.set(lockKey, currentLock);
+
+  try {
+    await prevLock;
+    return await fn();
+  } finally {
+    release();
+    if (userResourceLocks.get(lockKey) === currentLock) {
+      userResourceLocks.delete(lockKey);
+    }
+  }
+}
+
 /**
  * Service for monthly usage tracking, atomic quota reservations, and rollbacks.
  */
@@ -102,6 +130,18 @@ export class UsageService {
    * @param {number} [requestedAmount=1]
    * @returns {Promise<{ allowed: boolean, code: string, metric: string, plan: string, limit: number, used: number, requested: number, remaining: number, message: string }>}
    */
+  async getCurrentUsage(userId, metric) {
+    if (!isMetricAllowed(metric)) return 0;
+    if (isCumulativeMetric(metric)) {
+      if (metric === 'websites') return await Website.countDocuments({ userId });
+      if (metric === 'campaigns') return await Campaign.countDocuments({ userId });
+      if (metric === 'savedProspects') return await Prospect.countDocuments({ userId });
+      return 0;
+    }
+    const { usageDoc } = await this.getOrCreateCurrentUsage(userId);
+    return usageDoc ? usageDoc[metric] || 0 : 0;
+  }
+
   async checkQuota(userId, metric, requestedAmount = 1) {
     if (!isMetricAllowed(metric)) {
       return {
@@ -132,23 +172,9 @@ export class UsageService {
       };
     }
 
-    const { plan } = await subscriptionService.getUserPlan(userId);
+    const { plan, subscription } = await subscriptionService.getUserPlan(userId);
     const limit = getPlanLimit(plan.id, metric);
-
-    let used = 0;
-
-    if (isCumulativeMetric(metric)) {
-      if (metric === 'websites') {
-        used = await Website.countDocuments({ userId });
-      } else if (metric === 'campaigns') {
-        used = await Campaign.countDocuments({ userId });
-      } else if (metric === 'savedProspects') {
-        used = await Prospect.countDocuments({ userId });
-      }
-    } else {
-      const { usageDoc } = await this.getOrCreateCurrentUsage(userId);
-      used = usageDoc[metric] || 0;
-    }
+    const used = await this.getCurrentUsage(userId, metric);
 
     if (isUnlimited(limit)) {
       return {
@@ -166,20 +192,52 @@ export class UsageService {
 
     const remaining = Math.max(0, limit - used);
     const allowed = used + parsedAmount <= limit;
+    const isCumulative = isCumulativeMetric(metric);
+    const errorCode = isCumulative ? 'RESOURCE_LIMIT_EXCEEDED' : 'QUOTA_EXCEEDED';
+    const period = !isCumulative ? subscriptionService.getCurrentBillingPeriod(subscription) : null;
+    const resetDate = !isCumulative && period?.end ? (period.end.toISOString ? period.end.toISOString() : period.end) : undefined;
+    const message = allowed
+      ? 'Quota check passed.'
+      : isCumulative
+        ? `You have reached the limit of ${limit} ${metric} allowed on the ${plan.name} plan. Upgrade to add more.`
+        : `Monthly limit of ${limit} reached for ${metric}. Currently used: ${used}, requested: ${parsedAmount}, remaining: ${remaining}.`;
 
     return {
       allowed,
+      error: allowed ? undefined : errorCode,
       code: allowed ? 'SUCCESS' : 'QUOTA_EXCEEDED',
+      resourceErrorCode: isCumulative ? 'RESOURCE_LIMIT_EXCEEDED' : undefined,
       metric,
+      resource: isCumulative ? metric : undefined,
+      current: used,
+      resetDate,
       plan: plan.id,
       limit,
       used,
       requested: parsedAmount,
       remaining,
-      message: allowed
-        ? 'Quota check passed.'
-        : `Monthly limit of ${limit} reached for ${metric}. Currently used: ${used}, requested: ${parsedAmount}, remaining: ${remaining}.`
+      message
     };
+  }
+
+  /**
+   * Acquire a slot for a cumulative resource (websites, campaigns, savedProspects).
+   * Returns structured quota/limit check with RESOURCE_LIMIT_EXCEEDED code if full.
+   *
+   * @param {string|mongoose.Types.ObjectId} userId
+   * @param {string} resourceKey
+   * @param {number} [amount=1]
+   */
+  async acquireCumulativeSlot(userId, resourceKey, amount = 1) {
+    const res = await this.checkQuota(userId, resourceKey, amount);
+    if (!res.allowed) {
+      return {
+        ...res,
+        error: 'RESOURCE_LIMIT_EXCEEDED',
+        code: 'RESOURCE_LIMIT_EXCEEDED'
+      };
+    }
+    return res;
   }
 
   /**
@@ -251,8 +309,11 @@ export class UsageService {
       const currentUsed = usageDoc[metric] || 0;
       return {
         allowed: false,
+        error: 'QUOTA_EXCEEDED',
         code: 'QUOTA_EXCEEDED',
         metric,
+        current: currentUsed,
+        resetDate: period.end?.toISOString ? period.end.toISOString() : period.end,
         plan: plan.id,
         limit,
         used: currentUsed,
@@ -290,8 +351,11 @@ export class UsageService {
 
       return {
         allowed: false,
+        error: 'QUOTA_EXCEEDED',
         code: 'QUOTA_EXCEEDED',
         metric,
+        current: currentUsed,
+        resetDate: period.end?.toISOString ? period.end.toISOString() : period.end,
         plan: plan.id,
         limit,
         used: currentUsed,

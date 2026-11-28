@@ -9,6 +9,7 @@ import {
   getExecutiveReport,
   exportAnalyticsCsv
 } from '../controllers/analyticsController.js';
+import { checkFeature } from '../middleware/subscriptionMiddleware.js';
 
 const router = express.Router();
 
@@ -17,9 +18,9 @@ router.get('/backlinks', getBacklinkAnalytics);
 router.get('/campaigns', getCampaignAnalytics);
 router.get('/prospects', getProspectAnalytics);
 router.get('/outreach', getOutreachAnalytics);
-router.get('/insights', getSeoInsights);
-router.get('/report', getExecutiveReport);
-router.get('/export/csv', exportAnalyticsCsv);
+router.get('/insights', checkFeature('advancedAnalytics'), getSeoInsights);
+router.get('/report', checkFeature('exportPdf'), getExecutiveReport);
+router.get('/export/csv', checkFeature('exportCsv'), exportAnalyticsCsv);
 
 // Default endpoint alias to overview
 router.get('/', getOverview);

@@ -1,6 +1,7 @@
 import { backlinkStorageService } from '../services/backlinkStorageService.js';
 import { resolveUserWebsite } from '../utils/websiteResolver.js';
 import Backlink from '../models/Backlink.js';
+import { usageService } from '../services/usageService.js';
 
 /**
  * GET /api/backlinks
@@ -148,6 +149,7 @@ export const getBacklinkById = async (req, res) => {
  * Create or upsert a backlink manually (or via batch sync)
  */
 export const createBacklink = async (req, res) => {
+  let reserved = false;
   try {
     const website = await resolveUserWebsite(req);
     const { sourceUrl, targetUrl, anchorText, linkType, sourceDomainAuthority, sourcePageAuthority } = req.body;
@@ -158,6 +160,13 @@ export const createBacklink = async (req, res) => {
         message: 'Both sourceUrl (linking page) and targetUrl (landing page) are required.'
       });
     }
+
+    // Reserve 1 backlink row quota
+    const reservation = await usageService.reserveUsage(req.user._id, 'backlinkRows', 1);
+    if (!reservation.allowed) {
+      return res.status(403).json(reservation);
+    }
+    reserved = true;
 
     const result = await backlinkStorageService.saveBacklinks({
       userId: req.user._id,
@@ -188,6 +197,11 @@ export const createBacklink = async (req, res) => {
       result
     });
   } catch (error) {
+    if (reserved) {
+      try {
+        await usageService.releaseUsage(req.user._id, 'backlinkRows', 1);
+      } catch (_) {}
+    }
     const status = error.status || 500;
     return res.status(status).json({
       success: false,

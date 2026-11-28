@@ -49,6 +49,7 @@ export const checkQuota = (metric, amount = 1) => {
       if (!result.allowed) {
         return res.status(403).json({
           success: false,
+          error: result.code || 'QUOTA_EXCEEDED',
           code: result.code || 'QUOTA_EXCEEDED',
           metric: result.metric,
           plan: result.plan,
@@ -90,6 +91,7 @@ export const checkFeature = (featureKey) => {
       if (!isFeatureEnabled) {
         return res.status(403).json({
           success: false,
+          error: 'FEATURE_NOT_AVAILABLE',
           code: 'FEATURE_NOT_AVAILABLE',
           feature: featureKey,
           plan: plan.id,

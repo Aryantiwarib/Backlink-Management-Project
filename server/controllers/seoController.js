@@ -1,6 +1,8 @@
 import { seoService } from '../services/seo/seoService.js';
 import { backlinkStorageService } from '../services/backlinkStorageService.js';
 import { resolveUserWebsite } from '../utils/websiteResolver.js';
+import { usageService } from '../services/usageService.js';
+import { subscriptionService } from '../services/subscriptionService.js';
 
 export { resolveUserWebsite };
 
@@ -29,12 +31,28 @@ export const getProviderStatus = (req, res) => {
  * GET /api/seo/overview
  */
 export const getOverview = async (req, res) => {
+  let reservedSeo = false;
   try {
     const website = await resolveUserWebsite(req);
     const forceRefresh = req.query.force === 'true';
 
+    // If live refresh explicitly requested, reserve 1 SEO analysis quota
+    if (forceRefresh) {
+      const reservation = await usageService.reserveUsage(req.user._id, 'seoAnalyses', 1);
+      if (!reservation.allowed) {
+        return res.status(403).json(reservation);
+      }
+      reservedSeo = true;
+    }
+
     // 1. Fetch normalized metrics from active provider (or in-memory cache)
     const result = await seoService.getOverview(website.domain, { forceRefresh });
+
+    // If returned from in-memory cache, do not charge quota
+    if (reservedSeo && result.cached) {
+      await usageService.releaseUsage(req.user._id, 'seoAnalyses', 1);
+      reservedSeo = false;
+    }
 
     // 2. Persist to MongoDB (SeoSnapshot & Backlinks)
     let storage = {
@@ -97,6 +115,11 @@ export const getOverview = async (req, res) => {
       storage
     });
   } catch (error) {
+    if (reservedSeo) {
+      try {
+        await usageService.releaseUsage(req.user._id, 'seoAnalyses', 1);
+      } catch (_) {}
+    }
     return handleSeoError(error, res);
   }
 };
@@ -187,11 +210,21 @@ export const getSnapshotHistory = async (req, res) => {
     const website = await resolveUserWebsite(req);
     const { limit, startDate, endDate } = req.query;
 
+    // Enforce plan historical analytics window at the query level
+    const { plan } = await subscriptionService.getUserPlan(req.user._id);
+    const maxDays = plan.features?.historicalAnalyticsDays || 7;
+    const minAllowedDate = new Date(Date.now() - maxDays * 24 * 60 * 60 * 1000);
+
+    let effectiveStartDate = startDate ? new Date(startDate) : minAllowedDate;
+    if (effectiveStartDate < minAllowedDate) {
+      effectiveStartDate = minAllowedDate;
+    }
+
     const snapshots = await backlinkStorageService.getSnapshotHistory({
       userId: req.user._id,
       websiteId: website._id,
       limit,
-      startDate,
+      startDate: effectiveStartDate,
       endDate
     });
 
@@ -215,8 +248,16 @@ export const getSnapshotHistory = async (req, res) => {
  * POST /api/seo/sync
  */
 export const syncSeoData = async (req, res) => {
+  let reservedSeo = false;
   try {
     const website = await resolveUserWebsite(req);
+
+    // Reserve 1 SEO analysis quota before executing live provider fetch
+    const seoReservation = await usageService.reserveUsage(req.user._id, 'seoAnalyses', 1);
+    if (!seoReservation.allowed) {
+      return res.status(403).json(seoReservation);
+    }
+    reservedSeo = true;
 
     // Bypass in-memory cache to guarantee a fresh live provider query
     const overview = await seoService.getOverview(website.domain, { forceRefresh: true });
@@ -230,14 +271,21 @@ export const syncSeoData = async (req, res) => {
       provider: overview.providerId || 'moz'
     });
 
-    // Fetch and save backlinks
+    // Fetch and save backlinks within remaining backlink quota
     let backlinkRows = [];
     let backlinkWarning = null;
-    try {
-      backlinkRows = await seoService.fetchBacklinks(website.domain, { limit: 50 });
-    } catch (e) {
-      console.warn(`[Sync SEO] Backlink row fetch note: ${e.message}`);
-      backlinkWarning = e.message;
+    const remainingRows = await usageService.getRemainingUsage(req.user._id, 'backlinkRows');
+
+    if (remainingRows > 0) {
+      try {
+        const fetchLimit = Math.min(50, remainingRows);
+        backlinkRows = await seoService.fetchBacklinks(website.domain, { limit: fetchLimit });
+      } catch (e) {
+        console.warn(`[Sync SEO] Backlink row fetch note: ${e.message}`);
+        backlinkWarning = e.message;
+      }
+    } else {
+      backlinkWarning = 'Monthly backlink row quota reached. Row-level synchronization skipped.';
     }
 
     const backlinkSaveResult = await backlinkStorageService.saveBacklinks({
@@ -246,6 +294,12 @@ export const syncSeoData = async (req, res) => {
       backlinksList: backlinkRows,
       provider: overview.providerId || 'moz'
     });
+
+    // Charge only for successfully processed unique backlink rows
+    const savedRowCount = backlinkSaveResult.upsertedCount || 0;
+    if (savedRowCount > 0) {
+      await usageService.reserveUsage(req.user._id, 'backlinkRows', savedRowCount);
+    }
 
     return res.status(200).json({
       success: true,
@@ -262,6 +316,11 @@ export const syncSeoData = async (req, res) => {
       overview
     });
   } catch (error) {
+    if (reservedSeo) {
+      try {
+        await usageService.releaseUsage(req.user._id, 'seoAnalyses', 1);
+      } catch (_) {}
+    }
     return handleSeoError(error, res);
   }
 };

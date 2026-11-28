@@ -1,7 +1,10 @@
 import mongoose from 'mongoose';
 import Website from '../models/Website.js';
+import Prospect, { normalizeDomain } from '../models/Prospect.js';
 import { discoveryService } from '../services/discovery/discoveryService.js';
 import { prospectService } from '../services/discovery/prospectService.js';
+import { usageService, withUserResourceLock } from '../services/usageService.js';
+import { subscriptionService } from '../services/subscriptionService.js';
 
 /**
  * Validate website ownership helper
@@ -41,12 +44,20 @@ export async function getDiscoveryStatus(req, res, next) {
  * POST /api/prospects/:websiteId/discover/competitor
  */
 export async function discoverCompetitors(req, res, next) {
+  let reserved = false;
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
     const { competitorDomains, limit } = req.body;
 
     await validateWebsite(websiteId, userId);
+
+    // Reserve 1 competitor analysis quota
+    const reservation = await usageService.reserveUsage(userId, 'competitorAnalyses', 1);
+    if (!reservation.allowed) {
+      return res.status(403).json(reservation);
+    }
+    reserved = true;
 
     const result = await discoveryService.discoverCompetitorProspects({
       userId,
@@ -61,6 +72,11 @@ export async function discoverCompetitors(req, res, next) {
 
     return res.status(200).json(result);
   } catch (err) {
+    if (reserved) {
+      try {
+        await usageService.releaseUsage(req.user._id, 'competitorAnalyses', 1);
+      } catch (_) {}
+    }
     next(err);
   }
 }
@@ -71,7 +87,7 @@ export async function discoverCompetitors(req, res, next) {
 export async function discoverKeywords(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
     const { keyword, limit } = req.body;
 
     await validateWebsite(websiteId, userId);
@@ -103,7 +119,7 @@ export async function discoverKeywords(req, res, next) {
 export async function enrichDomain(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
     const { domain } = req.body;
 
     await validateWebsite(websiteId, userId);
@@ -130,21 +146,41 @@ export async function enrichDomain(req, res, next) {
 export async function saveProspect(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
 
     await validateWebsite(websiteId, userId);
 
-    const result = await prospectService.saveProspect({
-      userId,
-      websiteId,
-      prospectData: req.body
+    const domain = normalizeDomain(req.body?.prospectDomain || req.body?.prospectUrl);
+    if (!domain) {
+      return res.status(400).json({ success: false, message: 'A valid prospect domain or URL is required.' });
+    }
+
+    const responsePayload = await withUserResourceLock(userId, 'savedProspects', async () => {
+      const existing = await Prospect.findOne({ userId, websiteId, prospectDomain: domain });
+      if (!existing) {
+        const slot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', 1);
+        if (!slot.allowed) {
+          return { status: 403, body: slot };
+        }
+      }
+
+      const result = await prospectService.saveProspect({
+        userId,
+        websiteId,
+        prospectData: req.body
+      });
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          message: result.isNew ? 'Prospect saved successfully.' : 'Prospect updated.',
+          ...result
+        }
+      };
     });
 
-    return res.status(200).json({
-      success: true,
-      message: result.isNew ? 'Prospect saved successfully.' : 'Prospect updated.',
-      ...result
-    });
+    return res.status(responsePayload.status).json(responsePayload.body);
   } catch (err) {
     next(err);
   }
@@ -156,18 +192,61 @@ export async function saveProspect(req, res, next) {
 export async function bulkSaveProspects(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
-    const { prospectsList } = req.body;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
+    const prospectsList = req.body?.prospectsList || req.body?.prospects;
 
     await validateWebsite(websiteId, userId);
 
-    const result = await prospectService.bulkSave({
-      userId,
-      websiteId,
-      prospectsList: Array.isArray(prospectsList) ? prospectsList : []
+    const list = Array.isArray(prospectsList) ? prospectsList : [];
+    if (list.length === 0) {
+      return res.status(200).json({ success: true, totalProcessed: 0, savedCount: 0, existingCount: 0, prospects: [] });
+    }
+
+    const responsePayload = await withUserResourceLock(userId, 'savedProspects', async () => {
+      // First check if user has capacity to save any prospect
+      const slot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', 1);
+      if (!slot.allowed) {
+        return { status: 403, body: slot };
+      }
+
+      // Check how many of incoming prospects are truly new vs already existing
+      const candidateDomains = list
+        .map(p => normalizeDomain(p.prospectDomain || p.prospectUrl))
+        .filter(Boolean);
+
+      const existingRecords = await Prospect.find({
+        userId,
+        websiteId,
+        prospectDomain: { $in: candidateDomains }
+      }, 'prospectDomain').lean();
+
+      const existingSet = new Set(existingRecords.map(r => r.prospectDomain));
+      const newDomains = new Set();
+      candidateDomains.forEach(d => {
+        if (!existingSet.has(d)) newDomains.add(d);
+      });
+
+      const newCount = newDomains.size;
+      if (newCount > 0) {
+        const batchSlot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', newCount);
+        if (!batchSlot.allowed) {
+          return { status: 403, body: batchSlot };
+        }
+      }
+
+      const result = await prospectService.bulkSave({
+        userId,
+        websiteId,
+        prospectsList: list
+      });
+
+      return {
+        status: 200,
+        body: result
+      };
     });
 
-    return res.status(200).json(result);
+    return res.status(responsePayload.status).json(responsePayload.body);
   } catch (err) {
     next(err);
   }
@@ -180,7 +259,7 @@ export async function bulkSaveProspects(req, res, next) {
 export async function getSavedProspects(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
     const {
       page,
       limit,
@@ -228,7 +307,7 @@ export async function getSavedProspects(req, res, next) {
 export async function getStats(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
 
     await validateWebsite(websiteId, userId);
 
@@ -327,7 +406,7 @@ export async function deleteProspect(req, res, next) {
 export async function bulkUpdateStatus(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
     const { prospectIds, status } = req.body;
 
     await validateWebsite(websiteId, userId);
@@ -351,7 +430,7 @@ export async function bulkUpdateStatus(req, res, next) {
 export async function bulkDelete(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
     const { prospectIds } = req.body;
 
     await validateWebsite(websiteId, userId);
@@ -374,8 +453,20 @@ export async function bulkDelete(req, res, next) {
 export async function exportCsv(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
     const { search, status, source } = req.query;
+
+    const { plan } = await subscriptionService.getUserPlan(userId);
+    if (!plan.features || !plan.features.exportCsv) {
+      return res.status(403).json({
+        success: false,
+        error: 'FEATURE_NOT_AVAILABLE',
+        code: 'FEATURE_NOT_AVAILABLE',
+        feature: 'exportCsv',
+        plan: plan.id,
+        message: `CSV export is not included in your ${plan.name} plan. Upgrade to Starter, Growth, or Agency to enable CSV exports.`
+      });
+    }
 
     const website = await validateWebsite(websiteId, userId);
 

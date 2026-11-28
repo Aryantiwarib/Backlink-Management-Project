@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import Website from '../models/Website.js';
 import { campaignService } from '../services/campaignService.js';
+import { usageService, withUserResourceLock } from '../services/usageService.js';
 
 /**
  * Validate that websiteId is valid and belongs to the authenticated user
@@ -28,21 +29,36 @@ async function validateWebsite(websiteId, userId) {
 export async function createCampaign(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
 
     await validateWebsite(websiteId, userId);
 
-    const campaign = await campaignService.createCampaign({
-      userId,
-      websiteId,
-      campaignData: req.body
+    const responsePayload = await withUserResourceLock(userId, 'campaigns', async () => {
+      const slot = await usageService.acquireCumulativeSlot(userId, 'campaigns', 1);
+      if (!slot.allowed) {
+        return {
+          status: 403,
+          body: slot
+        };
+      }
+
+      const campaign = await campaignService.createCampaign({
+        userId,
+        websiteId,
+        campaignData: req.body
+      });
+
+      return {
+        status: 201,
+        body: {
+          success: true,
+          message: 'Campaign created successfully.',
+          campaign
+        }
+      };
     });
 
-    return res.status(201).json({
-      success: true,
-      message: 'Campaign created successfully.',
-      campaign
-    });
+    return res.status(responsePayload.status).json(responsePayload.body);
   } catch (err) {
     next(err);
   }
@@ -55,7 +71,7 @@ export async function createCampaign(req, res, next) {
 export async function getCampaigns(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
     const { page, limit, search, status, campaignType, sortBy, sortOrder } = req.query;
 
     await validateWebsite(websiteId, userId);
@@ -88,7 +104,7 @@ export async function getCampaigns(req, res, next) {
 export async function getCampaignStats(req, res, next) {
   try {
     const userId = req.user._id;
-    const { websiteId } = req.params;
+    const websiteId = req.params?.websiteId || req.body?.websiteId;
 
     await validateWebsite(websiteId, userId);
 

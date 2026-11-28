@@ -15,7 +15,7 @@ import { websiteMetricsService } from './websiteMetricsService.js';
  * Parse date range string into current and comparison (previous) time windows
  * Supported presets: '7d', '30d', '90d', '6m', '12m', 'custom'
  */
-export function parseDateRange(range = '30d', customStart = null, customEnd = null) {
+export function parseDateRange(range = '30d', customStart = null, customEnd = null, maxDays = null) {
   const now = new Date();
   let endDate = customEnd ? new Date(customEnd) : now;
   if (customEnd && typeof customEnd === 'string' && !customEnd.includes('T')) {
@@ -52,6 +52,14 @@ export function parseDateRange(range = '30d', customStart = null, customEnd = nu
     default:
       startDate = new Date(endDate.getTime() - 30 * 24 * 60 * 60 * 1000);
       break;
+  }
+
+  // Enforce plan historical analytics window retention clamp without mutating storage
+  if (maxDays && typeof maxDays === 'number' && maxDays > 0) {
+    const earliestAllowed = new Date(endDate.getTime() - maxDays * 24 * 60 * 60 * 1000);
+    if (startDate.getTime() < earliestAllowed.getTime()) {
+      startDate = earliestAllowed;
+    }
   }
 
   const durationMs = Math.max(1000, endDate.getTime() - startDate.getTime());
@@ -128,13 +136,13 @@ export class AnalyticsService {
    * 8 Key Performance Indicators with current vs. previous period comparison,
    * net backlink growth, and period metadata.
    */
-  async getOverviewAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null }) {
+  async getOverviewAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null, maxDays = null }) {
     const website = await this.resolveWebsite(userId, websiteId);
     if (!website) {
       throw new Error('Website not found or access denied.');
     }
 
-    const { current, previous, rangeLabel } = parseDateRange(dateRange, customStart, customEnd);
+    const { current, previous, rangeLabel } = parseDateRange(dateRange, customStart, customEnd, maxDays);
     const siteObjId = new mongoose.Types.ObjectId(website._id);
     const userObjId = new mongoose.Types.ObjectId(userId);
 
@@ -284,13 +292,13 @@ export class AnalyticsService {
    * Historical growth timeline, new vs lost bar chart, dofollow distribution,
    * status distribution, anchor text distribution, and referring domain authority tiers.
    */
-  async getBacklinkAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null }) {
+  async getBacklinkAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null, maxDays = null }) {
     const website = await this.resolveWebsite(userId, websiteId);
     if (!website) {
       throw new Error('Website not found or access denied.');
     }
 
-    const { current } = parseDateRange(dateRange, customStart, customEnd);
+    const { current } = parseDateRange(dateRange, customStart, customEnd, maxDays);
     const siteObjId = new mongoose.Types.ObjectId(website._id);
     const userObjId = new mongoose.Types.ObjectId(userId);
 
@@ -485,13 +493,13 @@ export class AnalyticsService {
    * Campaign status distribution, progress comparison, prospect pipeline funnel,
    * and top-performing campaigns.
    */
-  async getCampaignAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null }) {
+  async getCampaignAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null, maxDays = null }) {
     const website = await this.resolveWebsite(userId, websiteId);
     if (!website) {
       throw new Error('Website not found or access denied.');
     }
 
-    const { current } = parseDateRange(dateRange, customStart, customEnd);
+    const { current } = parseDateRange(dateRange, customStart, customEnd, maxDays);
     const siteObjId = new mongoose.Types.ObjectId(website._id);
     const userObjId = new mongoose.Types.ObjectId(userId);
 
@@ -616,13 +624,13 @@ export class AnalyticsService {
    * Pipeline health, qualification distribution, opportunity score tiers,
    * contact email discovery rate, and discovery trends.
    */
-  async getProspectAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null }) {
+  async getProspectAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null, maxDays = null }) {
     const website = await this.resolveWebsite(userId, websiteId);
     if (!website) {
       throw new Error('Website not found or access denied.');
     }
 
-    const { current } = parseDateRange(dateRange, customStart, customEnd);
+    const { current } = parseDateRange(dateRange, customStart, customEnd, maxDays);
     const siteObjId = new mongoose.Types.ObjectId(website._id);
     const userObjId = new mongoose.Types.ObjectId(userId);
 
@@ -757,13 +765,13 @@ export class AnalyticsService {
    * Delivery status, sent timeline, follow-up queue, and campaign breakdown.
    * Genuinely tracks only what is stored in MongoDB (no fake open/click rates).
    */
-  async getOutreachAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null }) {
+  async getOutreachAnalytics({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null, maxDays = null }) {
     const website = await this.resolveWebsite(userId, websiteId);
     if (!website) {
       throw new Error('Website not found or access denied.');
     }
 
-    const { current } = parseDateRange(dateRange, customStart, customEnd);
+    const { current } = parseDateRange(dateRange, customStart, customEnd, maxDays);
     const siteObjId = new mongoose.Types.ObjectId(website._id);
     const userObjId = new mongoose.Types.ObjectId(userId);
 
@@ -903,7 +911,7 @@ export class AnalyticsService {
    * 6. SEO Performance Insights
    * Deterministic, data-backed insights derived from actual metrics.
    */
-  async getSeoInsights({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null }) {
+  async getSeoInsights({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null, maxDays = null }) {
     const website = await this.resolveWebsite(userId, websiteId);
     if (!website) {
       throw new Error('Website not found or access denied.');
@@ -911,10 +919,10 @@ export class AnalyticsService {
 
     const [overview, backlinkAnalytics, campaignAnalytics, prospectAnalytics] =
       await Promise.all([
-        this.getOverviewAnalytics({ userId, websiteId, dateRange, customStart, customEnd }),
-        this.getBacklinkAnalytics({ userId, websiteId, dateRange, customStart, customEnd }),
-        this.getCampaignAnalytics({ userId, websiteId, dateRange, customStart, customEnd }),
-        this.getProspectAnalytics({ userId, websiteId, dateRange, customStart, customEnd })
+        this.getOverviewAnalytics({ userId, websiteId, dateRange, customStart, customEnd, maxDays }),
+        this.getBacklinkAnalytics({ userId, websiteId, dateRange, customStart, customEnd, maxDays }),
+        this.getCampaignAnalytics({ userId, websiteId, dateRange, customStart, customEnd, maxDays }),
+        this.getProspectAnalytics({ userId, websiteId, dateRange, customStart, customEnd, maxDays })
       ]);
 
     const insights = [];
@@ -1040,7 +1048,7 @@ export class AnalyticsService {
    * Produces a comprehensive report payload ready for on-screen viewing,
    * printing, or PDF generation.
    */
-  async generateReportData({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null }) {
+  async generateReportData({ userId, websiteId, dateRange = '30d', customStart = null, customEnd = null, maxDays = null }) {
     const website = await this.resolveWebsite(userId, websiteId);
     if (!website) {
       throw new Error('Website not found or access denied.');
@@ -1048,12 +1056,12 @@ export class AnalyticsService {
 
     const [overview, backlinkAnalytics, campaignAnalytics, prospectAnalytics, outreachAnalytics, insights] =
       await Promise.all([
-        this.getOverviewAnalytics({ userId, websiteId, dateRange, customStart, customEnd }),
-        this.getBacklinkAnalytics({ userId, websiteId, dateRange, customStart, customEnd }),
-        this.getCampaignAnalytics({ userId, websiteId, dateRange, customStart, customEnd }),
-        this.getProspectAnalytics({ userId, websiteId, dateRange, customStart, customEnd }),
-        this.getOutreachAnalytics({ userId, websiteId, dateRange, customStart, customEnd }),
-        this.getSeoInsights({ userId, websiteId, dateRange, customStart, customEnd })
+        this.getOverviewAnalytics({ userId, websiteId, dateRange, customStart, customEnd, maxDays }),
+        this.getBacklinkAnalytics({ userId, websiteId, dateRange, customStart, customEnd, maxDays }),
+        this.getCampaignAnalytics({ userId, websiteId, dateRange, customStart, customEnd, maxDays }),
+        this.getProspectAnalytics({ userId, websiteId, dateRange, customStart, customEnd, maxDays }),
+        this.getOutreachAnalytics({ userId, websiteId, dateRange, customStart, customEnd, maxDays }),
+        this.getSeoInsights({ userId, websiteId, dateRange, customStart, customEnd, maxDays })
       ]);
 
     const authoritySummary = await websiteMetricsService.getWebsiteAuthorityMetrics({

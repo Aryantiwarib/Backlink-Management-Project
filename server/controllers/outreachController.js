@@ -11,6 +11,7 @@ import Website from '../models/Website.js';
 import { gmailService } from '../services/email/gmailService.js';
 import { emailQueueService } from '../services/email/emailQueueService.js';
 import { renderOutreachContent } from '../services/email/templateEngine.js';
+import { usageService } from '../services/usageService.js';
 
 // 1x1 transparent GIF buffer for open tracking pixel
 const TRANSPARENT_1PX_GIF = Buffer.from(
@@ -327,8 +328,10 @@ export async function previewOutreach(req, res, next) {
 }
 
 export async function sendOutreach(req, res, next) {
+  let reservedCount = 0;
+  let userId;
   try {
-    const userId = req.user._id;
+    userId = req.user._id;
     const { websiteId, campaignId } = req.params;
     const {
       templateId,
@@ -356,6 +359,13 @@ export async function sendOutreach(req, res, next) {
 
     await validateWebsite(websiteId, userId);
 
+    // Reserve bulkEmailRecipients quota
+    reservedCount = prospectSelections.length;
+    const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', reservedCount);
+    if (!reservation.allowed) {
+      return res.status(403).json(reservation);
+    }
+
     const result = await emailQueueService.queueOutreachEmails({
       userId,
       websiteId,
@@ -368,8 +378,18 @@ export async function sendOutreach(req, res, next) {
       scheduledFor
     });
 
+    // Reconcile unconsumed quota if fewer emails were queued (e.g. invalid emails or duplicates)
+    const actualQueued = result.totalQueued || 0;
+    const unconsumed = reservedCount - actualQueued;
+    if (unconsumed > 0) {
+      await usageService.releaseUsage(userId, 'bulkEmailRecipients', unconsumed);
+    }
+
     return res.status(200).json(result);
   } catch (err) {
+    if (reservedCount > 0 && userId) {
+      await usageService.releaseUsage(userId, 'bulkEmailRecipients', reservedCount);
+    }
     next(err);
   }
 }

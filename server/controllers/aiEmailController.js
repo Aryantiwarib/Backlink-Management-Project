@@ -4,6 +4,7 @@ import Prospect from '../models/Prospect.js';
 import Campaign from '../models/Campaign.js';
 import Website from '../models/Website.js';
 import { generateOutreachEmail, modifyOutreachEmail } from '../services/aiEmailService.js';
+import { usageService } from '../services/usageService.js';
 
 /**
  * Validate that websiteId belongs to the authenticated user
@@ -58,65 +59,78 @@ export async function generateEmail(req, res, next) {
       });
     }
 
-    // Resolve context entities safely
+    // Reserve 1 AI Email Generation quota
+    const reservation = await usageService.reserveUsage(userId, 'aiEmailGenerations', 1);
+    if (!reservation.allowed) {
+      return res.status(403).json(reservation);
+    }
+
+    let result;
     let website = null;
-    if (websiteId) {
-      website = await resolveWebsite(websiteId, userId);
-    }
-
     let prospect = null;
-    if (prospectId && mongoose.Types.ObjectId.isValid(prospectId)) {
-      prospect = await Prospect.findOne({ _id: prospectId, userId });
-      if (!website && prospect?.websiteId) {
-        website = await resolveWebsite(prospect.websiteId, userId);
-      }
-    }
-
     let campaign = null;
-    if (campaignId && mongoose.Types.ObjectId.isValid(campaignId)) {
-      campaign = await Campaign.findOne({ _id: campaignId, userId });
-      if (!website && campaign?.websiteId) {
-        website = await resolveWebsite(campaign.websiteId, userId);
+
+    try {
+      // Resolve context entities safely
+      if (websiteId) {
+        website = await resolveWebsite(websiteId, userId);
       }
+
+      if (prospectId && mongoose.Types.ObjectId.isValid(prospectId)) {
+        prospect = await Prospect.findOne({ _id: prospectId, userId });
+        if (!website && prospect?.websiteId) {
+          website = await resolveWebsite(prospect.websiteId, userId);
+        }
+      }
+
+      if (campaignId && mongoose.Types.ObjectId.isValid(campaignId)) {
+        campaign = await Campaign.findOne({ _id: campaignId, userId });
+        if (!website && campaign?.websiteId) {
+          website = await resolveWebsite(campaign.websiteId, userId);
+        }
+      }
+
+      // Determine target recipient website from inputs or prospect
+      const resolvedRecipientWebsite = (
+        recipientWebsite ||
+        prospect?.prospectDomain ||
+        prospect?.prospectUrl ||
+        companyName ||
+        ''
+      ).trim();
+
+      const resolvedRecipientName = (
+        recipientName ||
+        prospect?.contactEmails?.[0]?.name ||
+        ''
+      ).trim();
+
+      const resolvedRecipientEmail = (
+        recipientEmail ||
+        prospect?.contactEmail ||
+        prospect?.contactEmails?.[0]?.email ||
+        ''
+      ).trim();
+
+      result = await generateOutreachEmail({
+        recipientName: resolvedRecipientName,
+        recipientWebsite: resolvedRecipientWebsite,
+        companyName: companyName.trim(),
+        recipientEmail: resolvedRecipientEmail,
+        emailPurpose,
+        tone,
+        emailLength,
+        customInstructions: (customInstructions || '').trim(),
+        prospect,
+        campaign,
+        website,
+        senderName: senderName || req.user.name || '',
+        variationsCount: parseInt(variationsCount, 10) || 1
+      });
+    } catch (genErr) {
+      await usageService.releaseUsage(userId, 'aiEmailGenerations', 1);
+      throw genErr;
     }
-
-    // Determine target recipient website from inputs or prospect
-    const resolvedRecipientWebsite = (
-      recipientWebsite ||
-      prospect?.prospectDomain ||
-      prospect?.prospectUrl ||
-      companyName ||
-      ''
-    ).trim();
-
-    const resolvedRecipientName = (
-      recipientName ||
-      prospect?.contactEmails?.[0]?.name ||
-      ''
-    ).trim();
-
-    const resolvedRecipientEmail = (
-      recipientEmail ||
-      prospect?.contactEmail ||
-      prospect?.contactEmails?.[0]?.email ||
-      ''
-    ).trim();
-
-    const result = await generateOutreachEmail({
-      recipientName: resolvedRecipientName,
-      recipientWebsite: resolvedRecipientWebsite,
-      companyName: companyName.trim(),
-      recipientEmail: resolvedRecipientEmail,
-      emailPurpose,
-      tone,
-      emailLength,
-      customInstructions: (customInstructions || '').trim(),
-      prospect,
-      campaign,
-      website,
-      senderName: senderName || req.user.name || '',
-      variationsCount: parseInt(variationsCount, 10) || 1
-    });
 
     return res.json({
       success: true,

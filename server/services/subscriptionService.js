@@ -61,7 +61,20 @@ export function calculateCurrentUsagePeriod(subscription, targetDate = new Date(
     periodEnd = getBoundary(monthDiff + 1);
   }
 
-  return { periodStart, periodEnd };
+  return { periodStart, periodEnd, start: periodStart, end: periodEnd };
+}
+
+/**
+ * Returns current monthly billing period with fallback to calendar month.
+ */
+export function getCurrentBillingPeriod(subscription, targetDate = new Date()) {
+  if (!subscription || !subscription.currentPeriodStart) {
+    const now = targetDate instanceof Date ? targetDate : new Date(targetDate);
+    const periodStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const periodEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+    return { periodStart, periodEnd, start: periodStart, end: periodEnd };
+  }
+  return calculateCurrentUsagePeriod(subscription, targetDate);
 }
 
 /**
@@ -210,6 +223,10 @@ export class SubscriptionService {
       initializedCount,
       alreadyHadCount
     };
+  }
+
+  getCurrentBillingPeriod(subscription, targetDate = new Date()) {
+    return getCurrentBillingPeriod(subscription, targetDate);
   }
 }
 

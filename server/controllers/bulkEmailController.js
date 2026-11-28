@@ -10,6 +10,7 @@ import {
   BULK_EMAIL_TONES,
   BULK_EMAIL_LENGTHS
 } from '../services/bulkEmailService.js';
+import { usageService } from '../services/usageService.js';
 
 /**
  * Generate ONE common outreach email template with dynamic placeholders
@@ -90,19 +91,34 @@ export async function generateTemplate(req, res, next) {
       });
     }
 
-    const template = await generateCommonTemplate({
-      purpose,
-      tone,
-      length,
-      customInstructions,
-      yourWebsite,
-      senderName,
-      campaignName,
-      campaignType,
-      campaignDescription,
-      niche,
-      targetKeywords
-    });
+    // Reserve 1 AI Email Generation quota
+    const reservation = await usageService.reserveUsage(userId, 'aiEmailGenerations', 1);
+    if (!reservation.allowed) {
+      return res.status(403).json(reservation);
+    }
+
+    let template;
+    try {
+      template = await generateCommonTemplate({
+        purpose,
+        tone,
+        length,
+        customInstructions,
+        yourWebsite,
+        senderName,
+        campaignName,
+        campaignType,
+        campaignDescription,
+        niche,
+        targetKeywords
+      });
+    } catch (genErr) {
+      // Rollback quota on failure
+      try {
+        await usageService.releaseUsage(userId, 'aiEmailGenerations', 1);
+      } catch (_) {}
+      throw genErr;
+    }
 
     return res.status(200).json({
       success: true,
@@ -265,6 +281,12 @@ export async function sendBulk(req, res, next) {
       });
     }
 
+    // Reserve bulkEmailRecipients quota upfront
+    const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', prospects.length);
+    if (!reservation.allowed) {
+      return res.status(403).json(reservation);
+    }
+
     let yourWebsite = '';
     if (websiteId) {
       const website = await Website.findOne({ _id: websiteId, userId });
@@ -283,18 +305,33 @@ export async function sendBulk(req, res, next) {
       }
     }
 
-    const result = await sendBulkEmails({
-      userId,
-      websiteId,
-      campaignId,
-      subjectTemplate,
-      bodyTemplate,
-      prospects,
-      senderName,
-      yourWebsite,
-      campaignName,
-      allowDuplicate
-    });
+    let result;
+    try {
+      result = await sendBulkEmails({
+        userId,
+        websiteId,
+        campaignId,
+        subjectTemplate,
+        bodyTemplate,
+        prospects,
+        senderName,
+        yourWebsite,
+        campaignName,
+        allowDuplicate
+      });
+
+      // Reconcile: Only bill for emails actually successfully sent
+      const unconsumed = prospects.length - (result.sentCount || 0);
+      if (unconsumed > 0) {
+        await usageService.releaseUsage(userId, 'bulkEmailRecipients', unconsumed);
+      }
+    } catch (sendErr) {
+      // Rollback all reserved recipients on execution failure
+      try {
+        await usageService.releaseUsage(userId, 'bulkEmailRecipients', prospects.length);
+      } catch (_) {}
+      throw sendErr;
+    }
 
     return res.status(200).json({
       success: true,
@@ -310,6 +347,7 @@ export async function sendBulk(req, res, next) {
  * POST /api/outreach/bulk/retry
  */
 export async function retrySingle(req, res, next) {
+  let reserved = false;
   try {
     const userId = req.user._id;
     const {
@@ -323,6 +361,13 @@ export async function retrySingle(req, res, next) {
       senderName
     } = req.body;
 
+    // Reserve 1 recipient quota for retry
+    const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', 1);
+    if (!reservation.allowed) {
+      return res.status(403).json(reservation);
+    }
+    reserved = true;
+
     const result = await retrySingleEmail({
       userId,
       emailId,
@@ -335,11 +380,21 @@ export async function retrySingle(req, res, next) {
       senderName
     });
 
+    if (!result.success) {
+      await usageService.releaseUsage(userId, 'bulkEmailRecipients', 1);
+      reserved = false;
+    }
+
     return res.status(200).json({
       success: result.success,
       ...result
     });
   } catch (err) {
+    if (reserved) {
+      try {
+        await usageService.releaseUsage(req.user._id, 'bulkEmailRecipients', 1);
+      } catch (_) {}
+    }
     next(err);
   }
 }
