@@ -74,6 +74,43 @@ describe('LINKORA — Bulk Email Automation & Generation Unit Tests', () => {
         assert.ok(res.body.length > 20, `Body for length ${length} must not be empty`);
       });
     });
+
+    test('generateFallbackCommonTemplate weaves campaign niche, keywords, and campaignType into structure', () => {
+      const res = generateFallbackCommonTemplate({
+        campaignType: 'Guest Posting',
+        niche: 'Cybersecurity SaaS',
+        targetKeywords: ['cloud security', 'zero trust'],
+        yourWebsite: 'securityhub.io',
+        senderName: 'Elena'
+      });
+
+      assert.ok(res.subject.includes('Cybersecurity SaaS'), 'Subject should contain campaign niche');
+      assert.ok(res.body.includes('Cybersecurity SaaS'), 'Body should contain campaign niche');
+      assert.ok(res.body.includes('cloud security and zero trust'), 'Body should contain target keywords');
+      assert.ok(res.body.includes('securityhub.io'), 'Body should contain sender website');
+      assert.ok(res.body.includes('Elena'), 'Body should contain sender signoff');
+    });
+
+    test('supports all specific campaign types as purposes', () => {
+      const campaignTypes = [
+        'Guest Posting',
+        'Directory Submission',
+        'Resource Page Outreach',
+        'Competitor Link Acquisition',
+        'Broken Link Building',
+        'General Link Building',
+        'Digital PR'
+      ];
+
+      campaignTypes.forEach((type) => {
+        const res = generateFallbackCommonTemplate({
+          purpose: type,
+          niche: 'FinTech'
+        });
+        assert.ok(res.subject.length > 5, `Subject for campaign type ${type} must not be empty`);
+        assert.ok(res.body.length > 20, `Body for campaign type ${type} must not be empty`);
+      });
+    });
   });
 
   describe('Automatic Personalization & Missing Data Handling', () => {
@@ -143,6 +180,32 @@ describe('LINKORA — Bulk Email Automation & Generation Unit Tests', () => {
         `Should fallback to domain team greeting, got: "${result.body.slice(0, 35)}"`
       );
       assert.ok(!result.body.includes('Hi ,'), 'Must never output dangling "Hi ,"');
+    });
+
+    test('personalizeForProspect respects per-prospect custom overrides', () => {
+      const commonTemplate = {
+        subject: 'Standard subject',
+        body: 'Standard body for {{company_name}}'
+      };
+
+      const customizedProspect = {
+        ...sampleProspectWithName,
+        customSubject: 'Special VIP pitch for Alex at {{company_name}}',
+        customBody: 'Hi Alex, I loved your specific recent article on Kubernetes.\n\nBest,\n{{sender_name}}'
+      };
+
+      const result = personalizeForProspect({
+        subjectTemplate: commonTemplate.subject,
+        bodyTemplate: commonTemplate.body,
+        prospect: customizedProspect,
+        yourWebsite: 'linkora.com',
+        senderName: 'David'
+      });
+
+      assert.equal(result.subject, 'Special VIP pitch for Alex at TechCrunch');
+      assert.ok(result.body.includes('I loved your specific recent article on Kubernetes'));
+      assert.ok(result.body.includes('Best,\nDavid'));
+      assert.equal(result.isCustomized, true);
     });
   });
 
@@ -334,6 +397,108 @@ describe('LINKORA — Bulk Email Automation & Generation Unit Tests', () => {
         assert.equal(res.success, true);
         assert.equal(res.status, 'sent');
         assert.ok(retried, 'gmailService.sendEmail should have been called on retry');
+      } finally {
+        ConnectedEmailAccount.findOne = origAccountFindOne;
+        OutreachEmail.findOne = origOutreachFindOne;
+        gmailService.sendEmail = origSendEmail;
+      }
+    });
+
+    test('sendBulkEmails respects per-prospect customSubject and customBody overrides', async () => {
+      const origAccountFindOne = ConnectedEmailAccount.findOne;
+      ConnectedEmailAccount.findOne = async () => ({
+        _id: '674000000000000000000077',
+        email: 'user@gmail.com',
+        provider: 'gmail',
+        status: 'connected',
+        metadata: { name: 'Alex Sender' }
+      });
+
+      const origSendEmail = gmailService.sendEmail;
+      const dispatched = [];
+      gmailService.sendEmail = async (params) => {
+        dispatched.push(params);
+        return { messageId: 'msg_custom_override' };
+      };
+
+      const origOutreachSave = OutreachEmail.prototype.save;
+      OutreachEmail.prototype.save = async function () {
+        this._id = '674000000000000000000088';
+        return this;
+      };
+
+      const origActivityCreate = EmailActivity.create;
+      EmailActivity.create = async () => ({});
+
+      const origAssignmentUpdate = CampaignProspectAssignment.findByIdAndUpdate;
+      CampaignProspectAssignment.findByIdAndUpdate = async () => ({});
+
+      try {
+        const customProspect = {
+          ...sampleProspectWithName,
+          customSubject: 'Handcrafted Subject for Alex',
+          customBody: 'Handcrafted Body specifically mentioning Alex.'
+        };
+
+        const result = await sendBulkEmails({
+          userId: '674000000000000000000099',
+          subjectTemplate: 'Default Subject',
+          bodyTemplate: 'Default Body',
+          prospects: [customProspect]
+        });
+
+        assert.equal(result.sentCount, 1);
+        assert.equal(dispatched.length, 1);
+        assert.equal(dispatched[0].subject, 'Handcrafted Subject for Alex');
+        assert.equal(dispatched[0].textBody, 'Handcrafted Body specifically mentioning Alex.');
+      } finally {
+        ConnectedEmailAccount.findOne = origAccountFindOne;
+        gmailService.sendEmail = origSendEmail;
+        OutreachEmail.prototype.save = origOutreachSave;
+        EmailActivity.create = origActivityCreate;
+        CampaignProspectAssignment.findByIdAndUpdate = origAssignmentUpdate;
+      }
+    });
+
+    test('sendBulkEmails skips duplicate outreach sent within 24 hours', async () => {
+      const origAccountFindOne = ConnectedEmailAccount.findOne;
+      ConnectedEmailAccount.findOne = async () => ({
+        _id: '674000000000000000000077',
+        email: 'user@gmail.com',
+        provider: 'gmail',
+        status: 'connected'
+      });
+
+      // Stub OutreachEmail.findOne to simulate an existing recent send
+      const origOutreachFindOne = OutreachEmail.findOne;
+      OutreachEmail.findOne = async (query) => {
+        if (query && query.recipientEmail === 'alex@techcrunch.com') {
+          return { _id: '674000000000000000000099', recipientEmail: 'alex@techcrunch.com', status: 'sent' };
+        }
+        return null;
+      };
+
+      const origSendEmail = gmailService.sendEmail;
+      let sentCount = 0;
+      gmailService.sendEmail = async () => {
+        sentCount++;
+        return { messageId: 'msg_test' };
+      };
+
+      try {
+        const result = await sendBulkEmails({
+          userId: '674000000000000000000099',
+          subjectTemplate: 'Test',
+          bodyTemplate: 'Test Body',
+          prospects: [sampleProspectWithName],
+          allowDuplicate: false
+        });
+
+        assert.equal(result.sentCount, 0);
+        assert.equal(result.duplicateCount, 1);
+        assert.equal(result.results[0].status, 'skipped');
+        assert.ok(result.results[0].error.includes('already sent to this recipient'));
+        assert.equal(sentCount, 0, 'No email should be dispatched via Gmail API for duplicates');
       } finally {
         ConnectedEmailAccount.findOne = origAccountFindOne;
         OutreachEmail.findOne = origOutreachFindOne;

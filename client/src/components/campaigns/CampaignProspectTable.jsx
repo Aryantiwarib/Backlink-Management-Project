@@ -34,6 +34,11 @@ export const CampaignProspectTable = ({
   loading = false,
   campaignId = null,
   campaignName = '',
+  campaignType = '',
+  campaignNiche = '',
+  campaignKeywords = [],
+  campaignDescription = '',
+  defaultSenderName = '',
   websiteId = null,
   onUpdateStatus,
   onUpdateAssignment,
@@ -42,6 +47,7 @@ export const CampaignProspectTable = ({
   onOpenProspectSelector,
   onOpenContactManager,
   onSendOutreach,
+  onEmailsSent,
   onRerunDiscovery,
   onEditCriteria
 }) => {
@@ -569,7 +575,16 @@ export const CampaignProspectTable = ({
           selectedProspects={assignments.filter((a) => selectedIds.has(getAssignmentId(a)))}
           campaignId={campaignId || assignments[0]?.campaignId || null}
           campaignName={campaignName}
+          campaignType={campaignType}
+          campaignNiche={campaignNiche}
+          campaignKeywords={campaignKeywords}
+          campaignDescription={campaignDescription}
+          defaultSenderName={defaultSenderName}
           websiteId={websiteId}
+          onEmailsSent={(res) => {
+            setSelectedIds(new Set());
+            if (onEmailsSent) onEmailsSent(res);
+          }}
         />
       )}
     </div>

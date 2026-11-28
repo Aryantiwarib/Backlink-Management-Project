@@ -14,7 +14,15 @@ export const BULK_EMAIL_PURPOSES = [
   'Collaboration',
   'Partnership',
   'Follow-up',
-  'Custom'
+  'Custom',
+  // Direct campaign types supported as purposes
+  'Guest Posting',
+  'Directory Submission',
+  'Resource Page Outreach',
+  'Competitor Link Acquisition',
+  'Broken Link Building',
+  'General Link Building',
+  'Digital PR'
 ];
 
 export const BULK_EMAIL_TONES = [
@@ -50,7 +58,8 @@ function getOpenAIClient() {
 
 /**
  * High-quality deterministic fallback template generator
- * Used when offline, during tests, or when OpenAI API key is unavailable
+ * Context-aware: incorporates campaign purpose, niche, keywords, and description.
+ * Used when offline, during tests, or when OpenAI API key is unavailable.
  */
 export function generateFallbackCommonTemplate({
   purpose = 'Backlink Request',
@@ -58,46 +67,97 @@ export function generateFallbackCommonTemplate({
   length = 'Medium',
   customInstructions = '',
   yourWebsite = 'our website',
-  senderName = 'The Team'
+  senderName = 'The Team',
+  campaignName = '',
+  campaignType = '',
+  campaignDescription = '',
+  objective = '',
+  niche = '',
+  targetKeywords = []
 }) {
   const isShort = length === 'Short';
   const isDetailed = length === 'Detailed';
   const websiteRef = yourWebsite || 'our website';
   const signoff = senderName ? `Best regards,\n${senderName}` : 'Best regards,\nContent & Partnerships';
 
+  // Normalize keywords array or comma-separated string
+  let kwList = [];
+  if (Array.isArray(targetKeywords)) {
+    kwList = targetKeywords.filter((k) => k && typeof k === 'string' && k.trim()).map((k) => k.trim());
+  } else if (typeof targetKeywords === 'string' && targetKeywords.trim()) {
+    kwList = targetKeywords.split(',').map((k) => k.trim()).filter(Boolean);
+  }
+  const keywordsText = kwList.length > 0 ? kwList.slice(0, 3).join(' and ') : '';
+  const cleanNiche = (niche || '').trim();
+
+  // Normalize effective purpose/campaign type
+  const effectivePurpose = campaignType || purpose;
+
   let subject = '';
   let body = '';
 
-  switch (purpose) {
+  switch (effectivePurpose) {
     case 'Guest Post':
-      subject = `Guest contribution idea for {{website_domain}}`;
+    case 'Guest Posting':
+      subject = cleanNiche
+        ? `Guest contribution idea on ${cleanNiche} for {{website_domain}}`
+        : `Guest contribution idea for {{website_domain}}`;
       if (isShort) {
-        body = `Hi {{recipient_name}},\n\nI’ve been reading {{company_name}}'s recent publications and would love to contribute an original, high-value guide tailored to your audience.\n\nCould I send over 2-3 specific headline ideas for your review?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI’ve been reading {{company_name}}'s recent publications${cleanNiche ? ` in the ${cleanNiche} space` : ''} on {{website_domain}} and would love to contribute an original, high-value guide tailored to your audience.\n\nCould I send over 2-3 specific headline ideas${keywordsText ? ` around ${keywordsText}` : ''} for your review?\n\n${signoff}`;
       } else if (isDetailed) {
-        body = `Hi {{recipient_name}},\n\nI’m reaching out because I follow {{company_name}} and truly appreciate the quality of insights you publish on {{website_domain}}.\n\nWe recently published comprehensive research at ${websiteRef} and I’d love to write an exclusive, in-depth guest article for your blog covering actionable strategies and real-world takeaways that your readers will find valuable.\n\nI've outlined a few headline concepts tailored specifically for your audience. Would you be open to reviewing a short outline?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI’m reaching out because I follow {{company_name}} and truly appreciate the quality of insights you publish on {{website_domain}}${cleanNiche ? ` regarding ${cleanNiche}` : ''}.\n\nWe recently published comprehensive research at ${websiteRef}${keywordsText ? ` analyzing ${keywordsText}` : ''} and I’d love to write an exclusive, in-depth guest article for your blog covering actionable strategies and real-world takeaways that your readers will find valuable.\n\nI've outlined a few headline concepts tailored specifically for your audience. Would you be open to reviewing a short outline?\n\n${signoff}`;
       } else {
-        body = `Hi {{recipient_name}},\n\nI’ve been following {{company_name}} and really enjoy your content on {{website_domain}}.\n\nI’d love to write a fresh, practical guest article for your blog. Based on what resonates most with your readers, I have 2-3 specific topic proposals ready.\n\nWould you be open to taking a look at a brief pitch?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI’ve been following {{company_name}} and really enjoy your content on {{website_domain}}${cleanNiche ? ` covering ${cleanNiche}` : ''}.\n\nOur team at ${websiteRef} recently explored key insights${keywordsText ? ` around ${keywordsText}` : ''}, and I’d love to write a fresh, practical guest article for your blog. Based on what resonates most with your readers, I have 2-3 specific topic proposals ready.\n\nWould you be open to taking a look at a brief pitch?\n\n${signoff}`;
       }
       break;
 
-    case 'Link Insertion':
-      subject = `Quick resource suggestion for {{website_domain}}`;
+    case 'Broken Link Building':
+      subject = `Broken link note regarding {{website_domain}}`;
       if (isShort) {
-        body = `Hi {{recipient_name}},\n\nI came across your published guide on {{website_domain}} and noticed you cover relevant industry solutions. We recently published an updated, free resource on ${websiteRef} that your readers would love.\n\nWould you be open to linking to it in your article?\n\n${signoff}`;
-      } else if (isDetailed) {
-        body = `Hi {{recipient_name}},\n\nI was reading through your insightful articles on {{website_domain}} and wanted to thank you for maintaining such a helpful resource for the community.\n\nIn your guide, you reference key benchmarks in our space. We recently released an updated, data-backed guide on ${websiteRef} that provides actionable step-by-step solutions and updated metrics.\n\nI think it would make a great complementary resource for your readers. Would you be open to taking a quick look?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI was browsing {{website_domain}} and noticed a broken link on one of your ${cleanNiche || 'resource'} pages.\n\nWe recently published an updated, free resource on ${websiteRef} that covers the same ground. Would you like me to send over the link so your team can update it?\n\n${signoff}`;
       } else {
-        body = `Hi {{recipient_name}},\n\nI was exploring {{website_domain}} and really enjoyed your thorough coverage of industry best practices.\n\nWe recently created an in-depth reference guide on ${websiteRef} with new data and actionable checklists that enriches that topic.\n\nWould you consider adding a quick link to it so your readers have access to the latest data?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI was going through your articles on {{website_domain}} and really appreciated {{company_name}}'s coverage of ${cleanNiche || 'industry topics'}.\n\nWhile reading, I noticed one of the reference links on your page seems to be dead. We recently released an updated, comprehensive guide at ${websiteRef}${keywordsText ? ` with the latest findings on ${keywordsText}` : ''} that could serve as a seamless replacement.\n\nWould you be interested in taking a look?\n\n${signoff}`;
       }
+      break;
+
+    case 'Resource Page Outreach':
+    case 'Link Insertion':
+      subject = cleanNiche
+        ? `Resource suggestion on ${cleanNiche} for {{website_domain}}`
+        : `Quick resource suggestion for {{website_domain}}`;
+      if (isShort) {
+        body = `Hi {{recipient_name}},\n\nI came across your published guide on {{website_domain}} and noticed you cover relevant ${cleanNiche || 'industry'} solutions. We recently published an updated, free resource on ${websiteRef} that your readers would love.\n\nWould you be open to linking to it in your article?\n\n${signoff}`;
+      } else if (isDetailed) {
+        body = `Hi {{recipient_name}},\n\nI was reading through your insightful articles on {{website_domain}} and wanted to thank you for maintaining such a helpful resource for the community.\n\nIn your guide, you reference key benchmarks${cleanNiche ? ` in ${cleanNiche}` : ' in our space'}. We recently released an updated, data-backed guide on ${websiteRef}${keywordsText ? ` focusing on ${keywordsText}` : ''} that provides actionable step-by-step solutions and updated metrics.\n\nI think it would make a great complementary resource for your readers. Would you be open to taking a quick look?\n\n${signoff}`;
+      } else {
+        body = `Hi {{recipient_name}},\n\nI was exploring {{website_domain}} and really enjoyed your thorough coverage of ${cleanNiche || 'industry'} best practices.\n\nWe recently created an in-depth reference guide on ${websiteRef}${keywordsText ? ` highlighting key strategies around ${keywordsText}` : ''} with new data and actionable checklists that enriches that topic.\n\nWould you consider adding a quick link to it so your readers have access to the latest data?\n\n${signoff}`;
+      }
+      break;
+
+    case 'Competitor Link Acquisition':
+      subject = cleanNiche
+        ? `Alternative ${cleanNiche} reference for {{company_name}}`
+        : `Alternative resource for {{company_name}}'s readers`;
+      body = `Hi {{recipient_name}},\n\nI came across {{company_name}}'s guide on {{website_domain}} covering ${cleanNiche || 'industry tools'}.\n\nWe recently released a comprehensive comparison and benchmark analysis on ${websiteRef}${keywordsText ? ` exploring ${keywordsText}` : ''} that offers unique insights for your readers.\n\nWould you consider adding it as an additional perspective in your article?\n\n${signoff}`;
+      break;
+
+    case 'Digital PR':
+      subject = `New ${cleanNiche || 'industry'} insights for {{website_domain}}`;
+      body = `Hi {{recipient_name}},\n\nI follow {{company_name}}'s coverage of ${cleanNiche || 'industry trends'} on {{website_domain}}.\n\nOur team at ${websiteRef} just completed a proprietary research study${keywordsText ? ` analyzing ${keywordsText}` : ''} with exclusive findings that your readers would find timely.\n\nWould you be interested in an early look at the data points or an exclusive quote for upcoming stories?\n\n${signoff}`;
+      break;
+
+    case 'Directory Submission':
+      subject = `Directory listing submission for {{website_domain}}`;
+      body = `Hi {{recipient_name}},\n\nI'm reaching out from ${websiteRef}. We've built an active platform in the ${cleanNiche || 'software'} space and would love to submit our site for inclusion in {{company_name}}'s directory on {{website_domain}}.\n\nCould you let me know the best way to submit our listing details for editorial review?\n\n${signoff}`;
       break;
 
     case 'Collaboration':
     case 'Partnership':
       subject = `Collaboration proposal: {{company_name}} & ${websiteRef}`;
       if (isShort) {
-        body = `Hi {{recipient_name}},\n\nI admire what {{company_name}} is building at {{website_domain}}. I think there’s a great opportunity for our teams to collaborate on co-marketing and valuable content initiatives.\n\nWould you be open to a quick 10-minute chat this week?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI admire what {{company_name}} is building at {{website_domain}}${cleanNiche ? ` in ${cleanNiche}` : ''}. I think there’s a great opportunity for our teams to collaborate on co-marketing and valuable content initiatives.\n\nWould you be open to a quick 10-minute chat this week?\n\n${signoff}`;
       } else {
-        body = `Hi {{recipient_name}},\n\nI’ve been following {{company_name}}’s work on {{website_domain}} and see strong alignment between our respective audiences.\n\nAt ${websiteRef}, we're looking to partner with forward-thinking teams for co-marketing, shared editorial features, and reciprocal value creation.\n\nDo you have a few minutes this week to explore how we can collaborate?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI’ve been following {{company_name}}’s work on {{website_domain}} and see strong alignment between our respective audiences${cleanNiche ? ` in ${cleanNiche}` : ''}.\n\nAt ${websiteRef}, we're looking to partner with forward-thinking teams for co-marketing, shared editorial features, and reciprocal value creation${keywordsText ? ` around ${keywordsText}` : ''}.\n\nDo you have a few minutes this week to explore how we can collaborate?\n\n${signoff}`;
       }
       break;
 
@@ -107,15 +167,18 @@ export function generateFallbackCommonTemplate({
       break;
 
     case 'Custom':
+    case 'General Link Building':
     case 'Backlink Request':
     default:
-      subject = `Content partnership idea for {{website_domain}}`;
+      subject = cleanNiche
+        ? `Content partnership idea on ${cleanNiche} for {{website_domain}}`
+        : `Content partnership idea for {{website_domain}}`;
       if (isShort) {
-        body = `Hi {{recipient_name}},\n\nI came across {{company_name}} on {{website_domain}} and noticed your focus on high-quality industry guides.\n\nWe recently created an authoritative resource on ${websiteRef} that directly complements your content. Would you be open to referencing it in your post?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI came across {{company_name}} on {{website_domain}} and noticed your focus on high-quality ${cleanNiche || 'industry'} guides.\n\nWe recently created an authoritative resource on ${websiteRef}${keywordsText ? ` covering ${keywordsText}` : ''} that directly complements your content. Would you be open to referencing it in your post?\n\n${signoff}`;
       } else if (isDetailed) {
-        body = `Hi {{recipient_name}},\n\nI've been following {{website_domain}} and really appreciate the actionable insights {{company_name}} shares with readers.\n\nWhile reading your recent articles, I noticed you frequently link to helpful industry studies. We recently completed a comprehensive analysis at ${websiteRef} packed with unique data points and practical takeaways.\n\nI believe it would add direct value to your audience as an additional reference. Would you be open to taking a look and considering a link?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI've been following {{website_domain}} and really appreciate the actionable insights {{company_name}} shares with readers${cleanNiche ? ` on ${cleanNiche}` : ''}.\n\nWhile reading your recent articles, I noticed you frequently link to helpful industry studies. We recently completed a comprehensive analysis at ${websiteRef}${keywordsText ? ` packed with unique data points on ${keywordsText}` : ''} and practical takeaways.\n\nI believe it would add direct value to your audience as an additional reference. Would you be open to taking a look and considering a link?\n\n${signoff}`;
       } else {
-        body = `Hi {{recipient_name}},\n\nI was reading through {{company_name}}'s articles on {{website_domain}} and noticed your excellent coverage of key industry topics.\n\nWe recently published an in-depth piece on ${websiteRef} that provides updated data and actionable tips. I thought it might make a valuable addition to your resources.\n\nWould you be open to taking a quick look?\n\n${signoff}`;
+        body = `Hi {{recipient_name}},\n\nI was reading through {{company_name}}'s articles on {{website_domain}} and noticed your excellent coverage of key ${cleanNiche || 'industry'} topics.\n\nWe recently published an in-depth piece on ${websiteRef}${keywordsText ? ` exploring ${keywordsText}` : ''} that provides updated data and actionable tips. I thought it might make a valuable addition to your resources.\n\nWould you be open to taking a quick look?\n\n${signoff}`;
       }
       break;
   }
@@ -139,7 +202,13 @@ export async function generateCommonTemplate({
   length = 'Medium',
   customInstructions = '',
   yourWebsite = '',
-  senderName = ''
+  senderName = '',
+  campaignName = '',
+  campaignType = '',
+  campaignDescription = '',
+  objective = '',
+  niche = '',
+  targetKeywords = []
 }) {
   const openai = getOpenAIClient();
 
@@ -150,9 +219,23 @@ export async function generateCommonTemplate({
       length,
       customInstructions,
       yourWebsite,
-      senderName
+      senderName,
+      campaignName,
+      campaignType,
+      campaignDescription,
+      objective,
+      niche,
+      targetKeywords
     });
   }
+
+  let kwList = [];
+  if (Array.isArray(targetKeywords)) {
+    kwList = targetKeywords.filter((k) => k && typeof k === 'string' && k.trim()).map((k) => k.trim());
+  } else if (typeof targetKeywords === 'string' && targetKeywords.trim()) {
+    kwList = targetKeywords.split(',').map((k) => k.trim()).filter(Boolean);
+  }
+  const keywordsFormatted = kwList.length > 0 ? kwList.join(', ') : '';
 
   const prompt = `You are an expert outreach copywriter for LINKORA. Generate ONE common email template for bulk link-building and outreach.
 
@@ -170,8 +253,12 @@ CRITICAL REQUIREMENTS:
    "Hi {{recipient_name}}," or "Hello {{recipient_name}},"
    This allows our personalization engine to cleanly fallback to a neutral greeting ("Hi there," or "Hi [Domain] Team,") if the recipient name is not known.
 
-3. Context & Parameters:
-   - Email Purpose: ${purpose}
+3. Campaign & Context:
+   - Campaign Name: ${campaignName || 'N/A'}
+   - Campaign Type / Purpose: ${campaignType || purpose}
+   ${niche ? `- Target Niche / Industry: "${niche}"` : ''}
+   ${keywordsFormatted ? `- Target Keywords / Focus: ${keywordsFormatted}` : ''}
+   ${campaignDescription || objective ? `- Campaign Objective / Description: "${campaignDescription || objective}"` : ''}
    - Desired Tone: ${tone}
    - Length: ${length} (Short = 50-90 words, Medium = 100-150 words, Detailed = 160-230 words)
    - Sender Name: ${senderName || 'The Team'}
@@ -179,6 +266,7 @@ CRITICAL REQUIREMENTS:
    ${customInstructions ? `- Custom Instructions from User: "${customInstructions}"` : ''}
 
 4. Quality Rules:
+   - Incorporate the campaign niche and target keywords naturally into the message.
    - Do NOT use generic buzzword clichés like "I hope this email finds you well" or "My name is X and I am writing because...".
    - Keep it natural, human, authentic, and direct.
    - Return clean plain text without Markdown asterisks or bolding.
@@ -225,7 +313,13 @@ CRITICAL REQUIREMENTS:
     length,
     customInstructions,
     yourWebsite,
-    senderName
+    senderName,
+    campaignName,
+    campaignType,
+    campaignDescription,
+    objective,
+    niche,
+    targetKeywords
   });
 }
 
@@ -419,8 +513,9 @@ export function personalizeForProspect({
   const effectiveSenderName = (senderName || 'The Team').trim();
   const effectiveDomain = domain || 'your website';
 
-  let renderedSubject = subjectTemplate;
-  let renderedBody = bodyTemplate;
+  // Support per-prospect subject or body override if user customized this specific email
+  let renderedSubject = (prospect.customSubject || prospect.subject || subjectTemplate || '').trim();
+  let renderedBody = (prospect.customBody || prospect.body || bodyTemplate || '').trim();
 
   // 1. GREETING & RECIPIENT NAME RESOLUTION:
   // If recipient name is missing or empty, replace "Hi {{recipient_name}}," with neutral greeting ("Hi there," or "Hi [Domain] Team,")
@@ -428,10 +523,12 @@ export function personalizeForProspect({
     // Normal replacement when name exists
     renderedSubject = renderedSubject
       .replace(/\{\{\s*recipient_name\s*\}\}/gi, rawName)
+      .replace(/\{\{\s*contact_name\s*\}\}/gi, rawName)
       .replace(/\{\{\s*contactName\s*\}\}/gi, rawName);
 
     renderedBody = renderedBody
       .replace(/\{\{\s*recipient_name\s*\}\}/gi, rawName)
+      .replace(/\{\{\s*contact_name\s*\}\}/gi, rawName)
       .replace(/\{\{\s*contactName\s*\}\}/gi, rawName);
   } else {
     // Missing recipient name: use neutral greeting instead of an empty space or broken "Hi ,"
@@ -439,42 +536,50 @@ export function personalizeForProspect({
 
     renderedBody = renderedBody
       // Patterns: "Hi {{recipient_name}}," -> "Hi [Company] Team," or "Hi there,"
-      .replace(/Hi\s+\{\{\s*(?:recipient_name|contactName)\s*\}\}\s*,/gi, `Hi ${teamGreeting},`)
-      .replace(/Hello\s+\{\{\s*(?:recipient_name|contactName)\s*\}\}\s*,/gi, `Hello ${teamGreeting},`)
-      .replace(/Dear\s+\{\{\s*(?:recipient_name|contactName)\s*\}\}\s*,/gi, `Dear ${teamGreeting},`)
-      .replace(/Hey\s+\{\{\s*(?:recipient_name|contactName)\s*\}\}\s*,/gi, `Hey there,`)
+      .replace(/Hi\s+\{\{\s*(?:recipient_name|contact_name|contactName)\s*\}\}\s*,/gi, `Hi ${teamGreeting},`)
+      .replace(/Hello\s+\{\{\s*(?:recipient_name|contact_name|contactName)\s*\}\}\s*,/gi, `Hello ${teamGreeting},`)
+      .replace(/Dear\s+\{\{\s*(?:recipient_name|contact_name|contactName)\s*\}\}\s*,/gi, `Dear ${teamGreeting},`)
+      .replace(/Hey\s+\{\{\s*(?:recipient_name|contact_name|contactName)\s*\}\}\s*,/gi, `Hey there,`)
       // Any remaining standalone {{recipient_name}}
-      .replace(/\{\{\s*(?:recipient_name|contactName)\s*\}\}/gi, 'there');
+      .replace(/\{\{\s*(?:recipient_name|contact_name|contactName)\s*\}\}/gi, 'there');
 
     renderedSubject = renderedSubject
-      .replace(/\{\{\s*(?:recipient_name|contactName)\s*\}\}/gi, company || effectiveDomain);
+      .replace(/\{\{\s*(?:recipient_name|contact_name|contactName)\s*\}\}/gi, company || effectiveDomain);
   }
 
-  // 2. COMPANY NAME
+  // 2. COMPANY NAME & ALIASES
   renderedSubject = renderedSubject
     .replace(/\{\{\s*company_name\s*\}\}/gi, company)
-    .replace(/\{\{\s*companyName\s*\}\}/gi, company);
+    .replace(/\{\{\s*companyName\s*\}\}/gi, company)
+    .replace(/\{\{\s*company\s*\}\}/gi, company);
   renderedBody = renderedBody
     .replace(/\{\{\s*company_name\s*\}\}/gi, company)
-    .replace(/\{\{\s*companyName\s*\}\}/gi, company);
+    .replace(/\{\{\s*companyName\s*\}\}/gi, company)
+    .replace(/\{\{\s*company\s*\}\}/gi, company);
 
-  // 3. WEBSITE DOMAIN
+  // 3. WEBSITE DOMAIN & ALIASES
   renderedSubject = renderedSubject
     .replace(/\{\{\s*website_domain\s*\}\}/gi, effectiveDomain)
-    .replace(/\{\{\s*prospectDomain\s*\}\}/gi, effectiveDomain);
+    .replace(/\{\{\s*prospectDomain\s*\}\}/gi, effectiveDomain)
+    .replace(/\{\{\s*domain\s*\}\}/gi, effectiveDomain)
+    .replace(/\{\{\s*website\s*\}\}/gi, effectiveDomain);
   renderedBody = renderedBody
     .replace(/\{\{\s*website_domain\s*\}\}/gi, effectiveDomain)
-    .replace(/\{\{\s*prospectDomain\s*\}\}/gi, effectiveDomain);
+    .replace(/\{\{\s*prospectDomain\s*\}\}/gi, effectiveDomain)
+    .replace(/\{\{\s*domain\s*\}\}/gi, effectiveDomain)
+    .replace(/\{\{\s*website\s*\}\}/gi, effectiveDomain);
 
-  // 4. SENDER NAME
+  // 4. SENDER NAME & ALIASES
   renderedSubject = renderedSubject
     .replace(/\{\{\s*sender_name\s*\}\}/gi, effectiveSenderName)
-    .replace(/\{\{\s*senderName\s*\}\}/gi, effectiveSenderName);
+    .replace(/\{\{\s*senderName\s*\}\}/gi, effectiveSenderName)
+    .replace(/\{\{\s*sender\s*\}\}/gi, effectiveSenderName);
   renderedBody = renderedBody
     .replace(/\{\{\s*sender_name\s*\}\}/gi, effectiveSenderName)
-    .replace(/\{\{\s*senderName\s*\}\}/gi, effectiveSenderName);
+    .replace(/\{\{\s*senderName\s*\}\}/gi, effectiveSenderName)
+    .replace(/\{\{\s*sender\s*\}\}/gi, effectiveSenderName);
 
-  // 5. YOUR WEBSITE
+  // 5. YOUR WEBSITE & ALIASES
   renderedSubject = renderedSubject
     .replace(/\{\{\s*your_website\s*\}\}/gi, effectiveYourWebsite)
     .replace(/\{\{\s*websiteName\s*\}\}/gi, effectiveYourWebsite);
@@ -482,10 +587,14 @@ export function personalizeForProspect({
     .replace(/\{\{\s*your_website\s*\}\}/gi, effectiveYourWebsite)
     .replace(/\{\{\s*websiteName\s*\}\}/gi, effectiveYourWebsite);
 
-  // 6. CAMPAIGN NAME (if present in template)
+  // 6. CAMPAIGN NAME & ALIASES (if present in template)
   if (campaignName) {
-    renderedSubject = renderedSubject.replace(/\{\{\s*campaignName\s*\}\}/gi, campaignName);
-    renderedBody = renderedBody.replace(/\{\{\s*campaignName\s*\}\}/gi, campaignName);
+    renderedSubject = renderedSubject
+      .replace(/\{\{\s*campaignName\s*\}\}/gi, campaignName)
+      .replace(/\{\{\s*campaign\s*\}\}/gi, campaignName);
+    renderedBody = renderedBody
+      .replace(/\{\{\s*campaignName\s*\}\}/gi, campaignName)
+      .replace(/\{\{\s*campaign\s*\}\}/gi, campaignName);
   }
 
   // Final cleanup of any unmapped {{...}} tokens
@@ -501,7 +610,8 @@ export function personalizeForProspect({
     hasName: Boolean(rawName),
     recipientEmail,
     subject: renderedSubject,
-    body: renderedBody
+    body: renderedBody,
+    isCustomized: Boolean(prospect.customSubject || prospect.customBody)
   };
 }
 
@@ -548,7 +658,8 @@ export async function sendBulkEmails({
   prospects = [],
   senderName = '',
   yourWebsite = '',
-  campaignName = ''
+  campaignName = '',
+  allowDuplicate = false
 }) {
   if (!prospects || prospects.length === 0) {
     const err = new Error('No prospects selected for bulk sending.');
@@ -575,6 +686,7 @@ export async function sendBulkEmails({
   const results = [];
   let sentCount = 0;
   let failedCount = 0;
+  let duplicateCount = 0;
 
   // Process sequentially with 200ms delay to respect Gmail rate limits
   for (let i = 0; i < prospects.length; i++) {
@@ -605,6 +717,46 @@ export async function sendBulkEmails({
         emailId: null
       });
       continue;
+    }
+
+    // Check for duplicate send to this recipient recently (unless allowDuplicate is explicitly true)
+    if (!allowDuplicate && (mongoose.connection?.readyState === 1 || OutreachEmail.findOne !== mongoose.Model.findOne)) {
+      try {
+        const pId = mongoose.Types.ObjectId.isValid(personalized.prospectId)
+          ? new mongoose.Types.ObjectId(personalized.prospectId)
+          : null;
+        const cId = campaignId && mongoose.Types.ObjectId.isValid(campaignId)
+          ? new mongoose.Types.ObjectId(campaignId)
+          : null;
+
+        const duplicateQuery = {
+          userId,
+          recipientEmail,
+          status: 'sent',
+          sentAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }
+        };
+        if (cId) duplicateQuery.campaignId = cId;
+        else if (pId) duplicateQuery.prospectId = pId;
+
+        const alreadySent = await OutreachEmail.findOne(duplicateQuery);
+        if (alreadySent) {
+          duplicateCount++;
+          results.push({
+            prospectId: personalized.prospectId,
+            assignmentId: personalized.assignmentId,
+            domain: personalized.domain,
+            companyName: personalized.companyName,
+            recipientName: personalized.recipientName,
+            recipientEmail,
+            status: 'skipped',
+            error: 'Skipped: Outreach was already sent to this recipient in the last 24 hours to prevent duplicate emails.',
+            emailId: alreadySent._id
+          });
+          continue;
+        }
+      } catch (dupErr) {
+        console.warn('[bulkEmailService] Duplicate check skipped on error:', dupErr.message);
+      }
     }
 
     // Prepare OutreachEmail document
@@ -692,15 +844,17 @@ export async function sendBulkEmails({
 
       // Record EmailActivity for outreach history
       try {
-        await EmailActivity.create({
-          userId,
-          websiteId: outreachRecord.websiteId,
-          campaignId: cId,
-          prospectId: pId,
-          outreachEmailId: outreachRecord._id,
-          eventType: 'sent',
-          description: `Outreach email sent to ${recipientEmail} via bulk automation`
-        });
+        if (mongoose.connection?.readyState === 1 || EmailActivity.create !== mongoose.Model.create) {
+          await EmailActivity.create({
+            userId,
+            websiteId: outreachRecord.websiteId,
+            campaignId: cId,
+            prospectId: pId,
+            outreachEmailId: outreachRecord._id,
+            eventType: 'sent',
+            description: `Outreach email sent to ${recipientEmail} via bulk automation`
+          });
+        }
       } catch (actErr) {
         console.warn('[bulkEmailService] Failed to record email activity:', actErr.message);
       }
@@ -765,6 +919,7 @@ export async function sendBulkEmails({
     total: prospects.length,
     sentCount,
     failedCount,
+    duplicateCount,
     pendingCount: 0,
     results
   };

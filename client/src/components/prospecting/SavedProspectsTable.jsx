@@ -535,6 +535,10 @@ export const SavedProspectsTable = ({
               : prospects.filter((p) => selectedIds.has(getProspectId(p)))
           }
           websiteId={websiteId}
+          onEmailsSent={() => {
+            setSelectedIds(new Set());
+            if (onSelectionChange) onSelectionChange(new Set(), []);
+          }}
         />
       )}
     </div>

@@ -1036,10 +1036,22 @@ export const CampaignDetailsPage = () => {
               setContactModalOpen(true);
             }}
             onSendOutreach={handleSendOutreachFromTable}
+            onEmailsSent={async () => {
+              addToast('Bulk outreach dispatched successfully!', 'success');
+              await Promise.all([
+                invalidateCampaignData(),
+                invalidateOutreachData()
+              ]);
+            }}
             onRerunDiscovery={handleRunDiscoveryAgain}
             onEditCriteria={() => setEditModalOpen(true)}
             campaignId={campaignId}
             campaignName={campaign?.name}
+            campaignType={campaign?.campaignType}
+            campaignNiche={campaign?.niche}
+            campaignKeywords={campaign?.primaryKeywords || campaign?.targetKeywords}
+            campaignDescription={campaign?.description || campaign?.objective}
+            defaultSenderName={accountStatus?.name || ''}
             websiteId={siteId}
           />
 

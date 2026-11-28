@@ -18,15 +18,55 @@ import {
 export async function generateTemplate(req, res, next) {
   try {
     const userId = req.user._id;
-    const {
+    let {
       purpose = 'Backlink Request',
       tone = 'Professional',
       length = 'Medium',
       customInstructions = '',
       websiteId,
       campaignId,
-      senderName = ''
+      senderName = '',
+      campaignType = '',
+      campaignDescription = '',
+      niche = '',
+      targetKeywords = []
     } = req.body;
+
+    // Resolve user website domain if websiteId provided
+    let yourWebsite = '';
+    if (websiteId) {
+      const website = await Website.findOne({ _id: websiteId, userId });
+      if (website) {
+        yourWebsite = website.domain || website.name || '';
+      }
+    }
+
+    let campaignName = '';
+    if (campaignId) {
+      const campaign = await Campaign.findOne({ _id: campaignId, userId });
+      if (campaign) {
+        campaignName = campaign.name || '';
+        if (!campaignType) campaignType = campaign.campaignType || '';
+        if (!campaignDescription) campaignDescription = campaign.description || campaign.objective || '';
+        if (!niche) niche = campaign.niche || '';
+        if ((!targetKeywords || targetKeywords.length === 0) && (campaign.primaryKeywords || campaign.additionalKeywords)) {
+          targetKeywords = [
+            ...(campaign.primaryKeywords || []),
+            ...(campaign.additionalKeywords || [])
+          ];
+        }
+
+        // If purpose was left as default and campaign has a specific type, adapt purpose
+        if (purpose === 'Backlink Request' && campaign.campaignType) {
+          purpose = campaign.campaignType;
+        }
+
+        if (!yourWebsite && campaign.websiteId) {
+          const w = await Website.findOne({ _id: campaign.websiteId, userId });
+          if (w) yourWebsite = w.domain || w.name || '';
+        }
+      }
+    }
 
     // Validate inputs
     if (purpose && !BULK_EMAIL_PURPOSES.includes(purpose)) {
@@ -50,34 +90,18 @@ export async function generateTemplate(req, res, next) {
       });
     }
 
-    // Resolve user website domain if websiteId provided
-    let yourWebsite = '';
-    if (websiteId) {
-      const website = await Website.findOne({ _id: websiteId, userId });
-      if (website) {
-        yourWebsite = website.domain || website.name || '';
-      }
-    }
-
-    let campaignName = '';
-    if (campaignId) {
-      const campaign = await Campaign.findOne({ _id: campaignId, userId });
-      if (campaign) {
-        campaignName = campaign.name || '';
-        if (!yourWebsite && campaign.websiteId) {
-          const w = await Website.findOne({ _id: campaign.websiteId, userId });
-          if (w) yourWebsite = w.domain || w.name || '';
-        }
-      }
-    }
-
     const template = await generateCommonTemplate({
       purpose,
       tone,
       length,
       customInstructions,
       yourWebsite,
-      senderName
+      senderName,
+      campaignName,
+      campaignType,
+      campaignDescription,
+      niche,
+      targetKeywords
     });
 
     return res.status(200).json({
@@ -85,10 +109,13 @@ export async function generateTemplate(req, res, next) {
       template,
       metadata: {
         purpose,
+        campaignType,
         tone,
         length,
         yourWebsite,
-        campaignName
+        campaignName,
+        niche,
+        targetKeywords
       }
     });
   } catch (err) {
@@ -220,7 +247,8 @@ export async function sendBulk(req, res, next) {
       prospects = [],
       websiteId,
       campaignId,
-      senderName
+      senderName,
+      allowDuplicate = false
     } = req.body;
 
     if (!subjectTemplate || !bodyTemplate) {
@@ -264,7 +292,8 @@ export async function sendBulk(req, res, next) {
       prospects,
       senderName,
       yourWebsite,
-      campaignName
+      campaignName,
+      allowDuplicate
     });
 
     return res.status(200).json({

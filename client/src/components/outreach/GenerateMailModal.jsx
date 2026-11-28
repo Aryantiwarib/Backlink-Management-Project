@@ -61,6 +61,10 @@ export const GenerateMailModal = ({
   websiteId = null,
   campaignId = null,
   campaignName = '',
+  campaignType = '',
+  campaignNiche = '',
+  campaignKeywords = [],
+  campaignDescription = '',
   defaultSenderName = '',
   onEmailsSent = null
 }) => {
@@ -100,8 +104,8 @@ export const GenerateMailModal = ({
     });
   }, [selectedProspects]);
 
-  // Generation options
-  const [purpose, setPurpose] = useState('Backlink Request');
+  // Generation options — automatically initialize with campaign type if available
+  const [purpose, setPurpose] = useState(campaignType || 'Backlink Request');
   const [tone, setTone] = useState('Professional');
   const [length, setLength] = useState('Medium');
   const [customInstructions, setCustomInstructions] = useState('');
@@ -122,12 +126,14 @@ export const GenerateMailModal = ({
   // Preview state
   const [previewIndex, setPreviewIndex] = useState(0);
   const [editableEmails, setEditableEmails] = useState({});
+  const [customPerProspect, setCustomPerProspect] = useState({}); // { [prospectId]: { subject, body } }
+  const [isEditingIndividual, setIsEditingIndividual] = useState(false);
   const [copiedPreview, setCopiedPreview] = useState(false);
 
   // Sending state
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [sending, setSending] = useState(false);
-  const [sendProgress, setSendProgress] = useState(null); // { sentCount, failedCount, total, results }
+  const [sendProgress, setSendProgress] = useState(null); // { sentCount, failedCount, duplicateCount, total, results }
   const [retryingId, setRetryingId] = useState(null);
   const [errorMessage, setErrorMessage] = useState('');
 
@@ -158,7 +164,11 @@ export const GenerateMailModal = ({
         customInstructions,
         websiteId,
         campaignId,
-        senderName
+        senderName,
+        campaignType,
+        campaignDescription,
+        niche: campaignNiche,
+        targetKeywords: campaignKeywords
       });
 
       if (subjectTemplate || bodyTemplate) {
@@ -301,7 +311,13 @@ export const GenerateMailModal = ({
     };
   };
 
-  const currentPersonalized = renderPersonalized(currentProspect);
+  const basePersonalized = renderPersonalized(currentProspect);
+  const isProspectCustomized = Boolean(customPerProspect[currentProspect.id]);
+  const currentPersonalized = {
+    subject: isProspectCustomized ? customPerProspect[currentProspect.id].subject : basePersonalized.subject,
+    body: isProspectCustomized ? customPerProspect[currentProspect.id].body : basePersonalized.body,
+    isCustomized: isProspectCustomized
+  };
 
   // Copy rendered preview to clipboard
   const handleCopyPreview = () => {
@@ -318,10 +334,12 @@ export const GenerateMailModal = ({
     setErrorMessage('');
 
     try {
-      // Build effective prospects list with any inline edited recipient emails
+      // Build effective prospects list with any inline edited recipient emails & custom per-recipient copies
       const payloadProspects = normalizedProspects.map((p) => ({
         ...p,
-        contactEmail: editableEmails[p.id] !== undefined ? editableEmails[p.id] : p.contactEmail
+        contactEmail: editableEmails[p.id] !== undefined ? editableEmails[p.id] : p.contactEmail,
+        customSubject: customPerProspect[p.id]?.subject || undefined,
+        customBody: customPerProspect[p.id]?.body || undefined
       }));
 
       const res = await bulkEmailApi.sendBulk({
@@ -347,14 +365,22 @@ export const GenerateMailModal = ({
     setRetryingId(resultItem.prospectId);
     try {
       const prospect = normalizedProspects.find((p) => p.prospectId === resultItem.prospectId) || {};
-      const personalized = renderPersonalized(prospect);
+      const base = renderPersonalized(prospect);
+      const customSub = customPerProspect[prospect.id]?.subject;
+      const customBdy = customPerProspect[prospect.id]?.body;
+      const effectiveSub = customSub || base.subject;
+      const effectiveBdy = customBdy || base.body;
       const email = editableEmails[resultItem.prospectId] || resultItem.recipientEmail;
 
       const res = await bulkEmailApi.retrySingle({
         emailId: resultItem.emailId,
-        prospect,
-        subject: personalized.subject,
-        body: personalized.body,
+        prospect: {
+          ...prospect,
+          customSubject: customSub,
+          customBody: customBdy
+        },
+        subject: effectiveSub,
+        body: effectiveBdy,
         recipientEmail: email,
         websiteId,
         campaignId,
@@ -404,8 +430,29 @@ export const GenerateMailModal = ({
                   {normalizedProspects.length} Selected
                 </span>
               </div>
+
+              {(campaignName || campaignType || campaignNiche) && (
+                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                  {campaignName && (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[10px] font-medium">
+                      Campaign: {campaignName}
+                    </span>
+                  )}
+                  {campaignType && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/[0.04] text-text-secondary border border-white/[0.08] text-[10px]">
+                      {campaignType}
+                    </span>
+                  )}
+                  {campaignNiche && (
+                    <span className="px-2 py-0.5 rounded-md bg-teal-500/10 text-teal-400 border border-teal-500/20 text-[10px]">
+                      Niche: {campaignNiche}
+                    </span>
+                  )}
+                </div>
+              )}
+
               <p className="text-xs text-text-muted mt-0.5">
-                Generate ONE common template with placeholders and personalize automatically for every recipient.
+                AI automatically creates a personalized email for each recipient using campaign context.
               </p>
             </div>
           </div>
@@ -948,6 +995,42 @@ export const GenerateMailModal = ({
                   </div>
                 </div>
 
+                {/* Quick Prospect Jump List (for easy navigation in large campaigns) */}
+                <div className="px-3.5 py-2 border-b border-white/[0.04] bg-[#0E1217] flex items-center gap-1.5 overflow-x-auto text-xs">
+                  <span className="text-[10px] uppercase font-bold text-text-muted shrink-0 mr-1">
+                    Recipients:
+                  </span>
+                  {normalizedProspects.map((p, idx) => {
+                    const hasEmail = Boolean(editableEmails[p.id] !== undefined ? editableEmails[p.id] : p.contactEmail);
+                    const isCustom = Boolean(customPerProspect[p.id]);
+                    const isActive = idx === previewIndex;
+
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => {
+                          setPreviewIndex(idx);
+                          setIsEditingIndividual(false);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono transition-all shrink-0 cursor-pointer ${
+                          isActive
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold shadow-sm'
+                            : 'bg-white/[0.02] text-text-muted hover:text-text-primary hover:bg-white/[0.05] border border-white/[0.05]'
+                        }`}
+                      >
+                        <span>{idx + 1}. {p.domain}</span>
+                        {isCustom && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="Customized for this prospect" />
+                        )}
+                        {!hasEmail && (
+                          <AlertCircle className="w-3 h-3 text-amber-400" title="Missing email address" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
                 {/* Recipient Email Address Input Bar */}
                 <div className="px-5 py-3 border-b border-white/[0.04] bg-[#0A0D12] flex flex-wrap items-center justify-between gap-3 text-xs">
                   <div className="flex items-center gap-2 flex-1 max-w-md">
@@ -975,24 +1058,120 @@ export const GenerateMailModal = ({
                   )}
                 </div>
 
-                {/* Rendered Personalized Email Preview */}
+                {/* Rendered Personalized Email Preview & Individual Customization */}
                 <div className="p-5 sm:p-6 space-y-4">
-                  <div>
-                    <span className="text-[10px] uppercase font-bold text-text-muted block mb-1">
-                      Rendered Subject:
-                    </span>
-                    <div className="p-3 rounded-xl bg-[#15191E] border border-white/[0.06] text-xs font-semibold text-text-primary">
-                      {currentPersonalized.subject || '(Subject line will appear here)'}
+                  {/* Customization Status & Actions Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+                    <div className="flex items-center gap-2 text-xs">
+                      {currentPersonalized.isCustomized ? (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-[11px] font-semibold">
+                          <Check className="w-3 h-3" />
+                          Customized for this recipient
+                        </span>
+                      ) : (
+                        <span className="text-text-muted text-[11px]">
+                          Using common campaign email template
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {currentPersonalized.isCustomized && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCustomPerProspect((prev) => {
+                              const copy = { ...prev };
+                              delete copy[currentProspect.id];
+                              return copy;
+                            });
+                            setIsEditingIndividual(false);
+                          }}
+                          className="text-[11px] text-text-muted hover:text-rose-400 transition-colors"
+                        >
+                          Reset to template
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => setIsEditingIndividual(!isEditingIndividual)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                          isEditingIndividual
+                            ? 'bg-emerald-500 text-black font-bold'
+                            : 'bg-white/[0.04] hover:bg-white/[0.08] text-text-secondary hover:text-white border border-white/[0.08]'
+                        }`}
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>{isEditingIndividual ? 'Done Editing' : 'Edit for this Recipient'}</span>
+                      </button>
                     </div>
                   </div>
 
+                  {/* Subject Line */}
                   <div>
-                    <span className="text-[10px] uppercase font-bold text-text-muted block mb-1">
-                      Rendered Body:
-                    </span>
-                    <div className="p-4 rounded-xl bg-[#15191E] border border-white/[0.06] text-xs font-mono text-text-primary leading-relaxed whitespace-pre-line min-h-[160px]">
-                      {currentPersonalized.body || '(Email body will appear here)'}
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[10px] uppercase font-bold text-text-muted">
+                        Rendered Subject:
+                      </span>
+                      {isEditingIndividual && (
+                        <span className="text-[10px] text-emerald-400">Editing this recipient's subject line</span>
+                      )}
                     </div>
+                    {isEditingIndividual ? (
+                      <input
+                        type="text"
+                        value={currentPersonalized.subject}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setCustomPerProspect((prev) => ({
+                            ...prev,
+                            [currentProspect.id]: {
+                              subject: val,
+                              body: prev[currentProspect.id]?.body !== undefined ? prev[currentProspect.id].body : currentPersonalized.body
+                            }
+                          }));
+                        }}
+                        className="w-full bg-[#15191E] border border-emerald-500/50 rounded-xl p-3 text-xs font-semibold text-text-primary focus:outline-none focus:border-emerald-500 font-mono"
+                      />
+                    ) : (
+                      <div className="p-3 rounded-xl bg-[#15191E] border border-white/[0.06] text-xs font-semibold text-text-primary">
+                        {currentPersonalized.subject || '(Subject line will appear here)'}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Email Body */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[10px] uppercase font-bold text-text-muted">
+                        Rendered Body:
+                      </span>
+                      {isEditingIndividual && (
+                        <span className="text-[10px] text-emerald-400">Editing this recipient's email body</span>
+                      )}
+                    </div>
+                    {isEditingIndividual ? (
+                      <textarea
+                        rows={12}
+                        value={currentPersonalized.body}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setCustomPerProspect((prev) => ({
+                            ...prev,
+                            [currentProspect.id]: {
+                              subject: prev[currentProspect.id]?.subject !== undefined ? prev[currentProspect.id].subject : currentPersonalized.subject,
+                              body: val
+                            }
+                          }));
+                        }}
+                        className="w-full bg-[#15191E] border border-emerald-500/50 rounded-xl p-3 text-xs font-mono text-text-primary leading-relaxed focus:outline-none focus:border-emerald-500"
+                      />
+                    ) : (
+                      <div className="p-4 rounded-xl bg-[#15191E] border border-white/[0.06] text-xs font-mono text-text-primary leading-relaxed whitespace-pre-line min-h-[160px]">
+                        {currentPersonalized.body || '(Email body will appear here)'}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1064,41 +1243,51 @@ export const GenerateMailModal = ({
             </div>
 
             <div className="space-y-1">
-              <h4 className="text-base font-bold text-white">Confirm Bulk Send</h4>
+              <h4 className="text-base font-bold text-white">Confirm Automated Outreach</h4>
               <p className="text-xs text-text-muted leading-relaxed">
-                You are about to send <strong>{normalizedProspects.length}</strong> personalized emails. Continue?
+                Ready to send <strong>{normalizedProspects.length}</strong> personalized emails via Gmail.
               </p>
             </div>
 
-            <div className="p-3 rounded-xl bg-[#0D1117] border border-white/[0.06] text-left text-xs space-y-1.5 text-text-secondary">
+            <div className="p-3 rounded-xl bg-[#0D1117] border border-white/[0.06] text-left text-xs space-y-2 text-text-secondary">
               <div className="flex items-center gap-2">
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                <span>One separate individual email sent to each recipient</span>
+                <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>Separate 1-to-1 emails sent individually (never CC/BCC)</span>
               </div>
               <div className="flex items-center gap-2">
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Never CC'd or BCC'd together</span>
+                <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>Personalized with company name, domain & contact person</span>
               </div>
-              <div className="flex items-center gap-2">
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Sent directly from your connected Gmail</span>
-              </div>
+              {Object.keys(customPerProspect).length > 0 && (
+                <div className="flex items-center gap-2 text-emerald-300">
+                  <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>{Object.keys(customPerProspect).length} recipient(s) customized with personal edits</span>
+                </div>
+              )}
+              {normalizedProspects.filter((p) => !(editableEmails[p.id] !== undefined ? editableEmails[p.id] : p.contactEmail)).length > 0 && (
+                <div className="flex items-center gap-2 text-amber-400">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {normalizedProspects.filter((p) => !(editableEmails[p.id] !== undefined ? editableEmails[p.id] : p.contactEmail)).length} prospect(s) without valid email will be skipped
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-center gap-3 pt-2">
               <button
                 type="button"
                 onClick={() => setConfirmSendOpen(false)}
-                className="px-4 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-text-secondary text-xs font-medium transition-colors"
+                className="px-4 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-text-secondary text-xs font-medium transition-colors cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleConfirmSend}
-                className="px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-bold text-xs shadow-md shadow-emerald-500/20 transition-all cursor-pointer"
+                className="px-5 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-400 hover:to-emerald-500 text-black font-bold text-xs shadow-md shadow-emerald-500/20 transition-all cursor-pointer"
               >
-                Yes, Send Emails
+                Send {normalizedProspects.length} Emails Now
               </button>
             </div>
           </div>
