@@ -1,9 +1,14 @@
+import mongoose from 'mongoose';
 import UserUsage from '../models/UserUsage.js';
 import Subscription from '../models/Subscription.js';
 import Website from '../models/Website.js';
 import Campaign from '../models/Campaign.js';
 import Prospect from '../models/Prospect.js';
+import CumulativeReservation from '../models/CumulativeReservation.js';
 import { subscriptionService, calculateCurrentUsagePeriod } from './subscriptionService.js';
+
+const PENDING_LEASE_TTL_MS = 15000;
+const ACTIVE_LEASE_TTL_MS = 30000;
 import {
   CONSUMABLE_METRICS,
   CUMULATIVE_METRICS,
@@ -175,7 +180,13 @@ export class UsageService {
 
     const { plan, subscription } = await subscriptionService.getUserPlan(userId);
     const limit = getPlanLimit(plan.id, metric);
-    const used = await this.getCurrentUsage(userId, metric);
+    let used = await this.getCurrentUsage(userId, metric);
+    if (isCumulativeMetric(metric) && this._isLeaseStoreAvailable()) {
+      const reservedCount = await this._getReservedCumulativeCount(userId, metric, {
+        statuses: ['active']
+      });
+      used += reservedCount;
+    }
 
     if (isUnlimited(limit)) {
       return {
@@ -221,15 +232,223 @@ export class UsageService {
     };
   }
 
+  _isLeaseStoreAvailable() {
+    return (
+      mongoose.connection?.readyState === 1 ||
+      CumulativeReservation.create !== mongoose.Model.create
+    );
+  }
+
+  _versionFilter(versionField, expectedVersion) {
+    if (!expectedVersion) {
+      return {
+        $or: [
+          { [versionField]: 0 },
+          { [versionField]: null },
+          { [versionField]: { $exists: false } }
+        ]
+      };
+    }
+    return { [versionField]: expectedVersion };
+  }
+
+  async _createPendingLease(userId, resourceKey, amount) {
+    if (!this._isLeaseStoreAvailable()) return null;
+    const now = Date.now();
+    const doc = await CumulativeReservation.create({
+      userId,
+      resourceKey,
+      amount,
+      status: 'pending',
+      expiresAt: new Date(now + PENDING_LEASE_TTL_MS)
+    });
+    return doc._id;
+  }
+
+  async _activateLease(leaseId, { userId, resourceKey, ttlMs = ACTIVE_LEASE_TTL_MS } = {}) {
+    if (!leaseId || !this._isLeaseStoreAvailable()) return true;
+    const filter = {
+      _id: leaseId,
+      status: 'pending',
+      expiresAt: { $gt: new Date() }
+    };
+    if (userId) filter.userId = userId;
+    if (resourceKey) filter.resourceKey = resourceKey;
+
+    const activated = await CumulativeReservation.findOneAndUpdate(
+      filter,
+      {
+        $set: {
+          status: 'active',
+          expiresAt: new Date(Date.now() + ttlMs)
+        }
+      },
+      { returnDocument: 'after' }
+    );
+    return Boolean(activated);
+  }
+
+  async _rollbackUnactivatedIncrement(userId, resourceKey, amount, expectedVersion) {
+    const counterField = `cumulativeUsage.${resourceKey}`;
+    const versionField = `cumulativeVersion.${resourceKey}`;
+    const casFilter = {
+      userId,
+      [counterField]: { $gte: amount },
+      ...this._versionFilter(versionField, expectedVersion)
+    };
+    const rolledBack = await Subscription.findOneAndUpdate(
+      casFilter,
+      {
+        $inc: { [counterField]: -amount, [versionField]: 1 }
+      },
+      { returnDocument: 'after' }
+    );
+    if (!rolledBack) {
+      // Version already shifted (e.g., concurrent reconcile or parallel acquire); safely converge via CAS reconcile
+      await this.reconcileCumulativeCounter(userId, resourceKey);
+    }
+  }
+
+  async _deleteLease(leaseId) {
+    if (!leaseId || !this._isLeaseStoreAvailable()) return;
+    await CumulativeReservation.deleteOne({ _id: leaseId });
+  }
+
+  /**
+   * Verify and refresh an active in-flight lease immediately prior to entity persistence.
+   * Throws 409 QUOTA_RESERVATION_EXPIRED if the reservation was already reclaimed or expired.
+   */
+  async ensureCumulativeSlotActive(
+    reservationId,
+    { userId, resourceKey, ttlMs = ACTIVE_LEASE_TTL_MS } = {}
+  ) {
+    if (!reservationId || !this._isLeaseStoreAvailable()) {
+      return { valid: true, bypassedOffline: true };
+    }
+    const filter = {
+      _id: reservationId,
+      status: 'active',
+      expiresAt: { $gt: new Date() }
+    };
+    if (userId) filter.userId = userId;
+    if (resourceKey) filter.resourceKey = resourceKey;
+
+    const refreshed = await CumulativeReservation.findOneAndUpdate(
+      filter,
+      {
+        $set: { expiresAt: new Date(Date.now() + ttlMs) }
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!refreshed) {
+      const err = new Error(
+        'Quota reservation expired or was reclaimed before resource persistence. Please retry.'
+      );
+      err.status = 409;
+      err.code = 'QUOTA_RESERVATION_EXPIRED';
+      throw err;
+    }
+
+    return { valid: true, lease: refreshed };
+  }
+
+  /**
+   * Atomically finalize and delete an active in-flight lease after entity persistence.
+   * Returns { committed, expiredOrReclaimed } so callers detect stale-lease reclamation races.
+   */
+  async commitCumulativeSlot(reservationId, { userId, resourceKey } = {}) {
+    if (!reservationId || !this._isLeaseStoreAvailable()) {
+      return { committed: true, expiredOrReclaimed: false };
+    }
+    const filter = {
+      _id: reservationId,
+      status: 'active'
+    };
+    if (userId) filter.userId = userId;
+    if (resourceKey) filter.resourceKey = resourceKey;
+
+    const deleted = await CumulativeReservation.findOneAndDelete(filter);
+    return {
+      committed: Boolean(deleted),
+      expiredOrReclaimed: !deleted
+    };
+  }
+
+  async _getReservedCumulativeBreakdown(
+    userId,
+    resourceKey,
+    { excludeLeaseId = null, statuses = ['active', 'pending', 'releasing'] } = {}
+  ) {
+    if (!this._isLeaseStoreAvailable()) {
+      return { total: 0, activeOrReleasing: 0, pending: 0 };
+    }
+    const now = new Date();
+    const query = {
+      userId,
+      resourceKey,
+      status: { $in: statuses },
+      expiresAt: { $gt: now }
+    };
+    if (excludeLeaseId) {
+      query._id = { $ne: excludeLeaseId };
+    }
+    const docs = await CumulativeReservation.find(query, 'amount status').lean();
+    let activeOrReleasing = 0;
+    let pending = 0;
+    for (const d of docs) {
+      const amt = d.amount || 0;
+      if (d.status === 'pending') pending += amt;
+      else activeOrReleasing += amt;
+    }
+    return {
+      total: activeOrReleasing + pending,
+      activeOrReleasing,
+      pending
+    };
+  }
+
+  async _getReservedCumulativeCount(userId, resourceKey, options = {}) {
+    const breakdown = await this._getReservedCumulativeBreakdown(userId, resourceKey, options);
+    return breakdown.total;
+  }
+
+  _buildResourceLimitExceeded(plan, resourceKey, limit, currentUsed, parsedAmount) {
+    const remaining = Math.max(0, limit - currentUsed);
+    return {
+      allowed: false,
+      error: 'RESOURCE_LIMIT_EXCEEDED',
+      code: 'RESOURCE_LIMIT_EXCEEDED',
+      resourceErrorCode: 'RESOURCE_LIMIT_EXCEEDED',
+      metric: resourceKey,
+      resource: resourceKey,
+      current: currentUsed,
+      plan: plan.id,
+      limit,
+      used: currentUsed,
+      requested: parsedAmount,
+      remaining,
+      message: `You have reached the limit of ${limit} ${resourceKey} allowed on the ${plan.name} plan. Upgrade to add more.`
+    };
+  }
+
   /**
    * Ensure the database-backed cumulative counter on Subscription is initialized
-   * from existing records without overwriting concurrent in-flight increments.
+   * safely across instances without overwriting concurrent updates or deleting in-flight reservations.
    */
-  async ensureCumulativeCounterInitialized(userId, resourceKey, subscription, actualCount) {
+  async ensureCumulativeCounterInitialized(userId, resourceKey, subscription, actualCount = null) {
     const counterField = `cumulativeUsage.${resourceKey}`;
+    const versionField = `cumulativeVersion.${resourceKey}`;
     const existingVal = subscription?.cumulativeUsage?.[resourceKey];
 
     if (existingVal == null) {
+      // Read active in-flight leases BEFORE counting DB entities so committed records cannot be missed
+      const activeReserved = await this._getReservedCumulativeCount(userId, resourceKey, {
+        statuses: ['active']
+      });
+      const dbCount = actualCount != null ? actualCount : await this.getCurrentUsage(userId, resourceKey);
+      const initCount = dbCount + activeReserved;
+
       await Subscription.findOneAndUpdate(
         {
           userId,
@@ -238,32 +457,149 @@ export class UsageService {
             { [counterField]: null }
           ]
         },
-        { $set: { [counterField]: actualCount } },
-        { new: true }
+        {
+          $set: { [counterField]: initCount },
+          $inc: { [versionField]: 1 }
+        },
+        { returnDocument: 'after' }
       );
-    } else if (existingVal < actualCount) {
-      // Safely raise counter if external/legacy data increased actual DB count
+      return;
+    }
+
+    // Check upward drift against committed entities using optimistic versioned CAS
+    const dbCount = actualCount != null ? actualCount : await this.getCurrentUsage(userId, resourceKey);
+    if (existingVal < dbCount) {
+      const observedVersion = subscription?.cumulativeVersion?.[resourceKey] ?? 0;
       await Subscription.findOneAndUpdate(
         {
           userId,
-          [counterField]: { $lt: actualCount }
+          [counterField]: existingVal,
+          ...this._versionFilter(versionField, observedVersion)
         },
-        { $set: { [counterField]: actualCount } },
-        { new: true }
+        {
+          $set: { [counterField]: dbCount },
+          $inc: { [versionField]: 1 }
+        },
+        { returnDocument: 'after' }
       );
     }
   }
 
   /**
+   * Reconcile a cumulative counter safely across multiple backend instances without erasing
+   * unexpired in-flight reservations. Uses optimistic CAS on (counter, cumulativeVersion) so
+   * concurrent acquire/release mutations are never overwritten.
+   */
+  async reconcileCumulativeCounter(userId, resourceKey, { excludeLeaseId = null } = {}) {
+    if (!isCumulativeMetric(resourceKey)) {
+      throw new Error(`Cannot reconcile non-cumulative metric: ${resourceKey}`);
+    }
+
+    const counterField = `cumulativeUsage.${resourceKey}`;
+    const versionField = `cumulativeVersion.${resourceKey}`;
+
+    // Snapshot counter + version BEFORE reading leases and committed entities
+    const sub = await Subscription.findOne({ userId });
+    if (!sub) {
+      return { reconciled: false, reconciledDown: false, reconciledUp: false, currentUsed: 0 };
+    }
+
+    const observedCounter = sub.cumulativeUsage?.[resourceKey];
+    if (observedCounter == null) {
+      await this.ensureCumulativeCounterInitialized(userId, resourceKey, sub);
+      const afterInit = await Subscription.findOne({ userId });
+      return {
+        reconciled: true,
+        reconciledDown: false,
+        reconciledUp: false,
+        currentUsed: afterInit?.cumulativeUsage?.[resourceKey] ?? 0
+      };
+    }
+
+    const observedVersion = sub.cumulativeVersion?.[resourceKey] ?? 0;
+
+    if (this._isLeaseStoreAvailable()) {
+      await CumulativeReservation.deleteMany({
+        userId,
+        resourceKey,
+        expiresAt: { $lte: new Date() }
+      });
+    }
+
+    // Strict happens-before read order: active/pending/releasing unexpired leases FIRST, then committed entities
+    const leaseBreakdown = await this._getReservedCumulativeBreakdown(userId, resourceKey, {
+      excludeLeaseId,
+      statuses: ['active', 'pending', 'releasing']
+    });
+    const inFlightReserved = leaseBreakdown.total;
+    const hasPendingOnly = leaseBreakdown.activeOrReleasing === 0 && leaseBreakdown.pending > 0;
+    const dbCount = await this.getCurrentUsage(userId, resourceKey);
+    const safeFloor = dbCount + inFlightReserved;
+
+    if (observedCounter < dbCount) {
+      const raised = await Subscription.findOneAndUpdate(
+        {
+          userId,
+          [counterField]: observedCounter,
+          ...this._versionFilter(versionField, observedVersion)
+        },
+        {
+          $set: { [counterField]: dbCount },
+          $inc: { [versionField]: 1 }
+        },
+        { returnDocument: 'after' }
+      );
+      return {
+        reconciled: Boolean(raised),
+        reconciledDown: false,
+        reconciledUp: Boolean(raised),
+        hasPendingOnly,
+        currentUsed: raised?.cumulativeUsage?.[resourceKey] ?? observedCounter
+      };
+    }
+
+    if (observedCounter > safeFloor) {
+      const lowered = await Subscription.findOneAndUpdate(
+        {
+          userId,
+          [counterField]: observedCounter,
+          ...this._versionFilter(versionField, observedVersion)
+        },
+        {
+          $set: { [counterField]: safeFloor },
+          $inc: { [versionField]: 1 }
+        },
+        { returnDocument: 'after' }
+      );
+      return {
+        reconciled: Boolean(lowered),
+        reconciledDown: Boolean(lowered),
+        reconciledUp: false,
+        hasPendingOnly,
+        currentUsed: lowered?.cumulativeUsage?.[resourceKey] ?? observedCounter
+      };
+    }
+
+    return {
+      reconciled: false,
+      reconciledDown: false,
+      reconciledUp: false,
+      hasPendingOnly,
+      currentUsed: observedCounter
+    };
+  }
+
+  /**
    * Acquire a slot atomically across server instances for a cumulative resource
-   * (websites, campaigns, savedProspects) via MongoDB conditional $inc on Subscription.
-   * Returns structured quota/limit check with RESOURCE_LIMIT_EXCEEDED code if full.
+   * (websites, campaigns, savedProspects) via MongoDB conditional $inc on Subscription,
+   * paired with a validated state-machine lease to protect in-flight work and fence expired owners.
    *
    * @param {string|mongoose.Types.ObjectId} userId
    * @param {string} resourceKey
    * @param {number} [amount=1]
+   * @param {Object} [options={}]
    */
-  async acquireCumulativeSlot(userId, resourceKey, amount = 1) {
+  async acquireCumulativeSlot(userId, resourceKey, amount = 1, options = {}) {
     if (!isCumulativeMetric(resourceKey)) {
       return {
         allowed: false,
@@ -293,109 +629,153 @@ export class UsageService {
       };
     }
 
-    const { plan, subscription } = await subscriptionService.getUserPlan(userId);
-    const limit = getPlanLimit(plan.id, resourceKey);
-    const actualCount = await this.getCurrentUsage(userId, resourceKey);
+    const ttlMs = options?.ttlMs || ACTIVE_LEASE_TTL_MS;
     const counterField = `cumulativeUsage.${resourceKey}`;
+    const versionField = `cumulativeVersion.${resourceKey}`;
 
-    await this.ensureCumulativeCounterInitialized(userId, resourceKey, subscription, actualCount);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const pendingLeaseId = await this._createPendingLease(userId, resourceKey, parsedAmount);
+      try {
+        const { plan, subscription } = await subscriptionService.getUserPlan(userId);
+        const limit = getPlanLimit(plan.id, resourceKey);
 
-    if (isUnlimited(limit)) {
-      const updated = await Subscription.findOneAndUpdate(
-        { userId },
-        { $inc: { [counterField]: parsedAmount } },
-        { new: true }
-      );
-      const afterVal = updated?.cumulativeUsage?.[resourceKey] ?? actualCount + parsedAmount;
-      const beforeVal = Math.max(0, afterVal - parsedAmount);
-      return {
-        allowed: true,
-        code: 'SUCCESS',
-        metric: resourceKey,
-        resource: resourceKey,
-        current: beforeVal,
-        plan: plan.id,
-        limit,
-        used: beforeVal,
-        requested: parsedAmount,
-        remaining: Infinity,
-        message: 'Quota check passed (unlimited quota).'
-      };
+        await this.ensureCumulativeCounterInitialized(userId, resourceKey, subscription);
+        const dbCount = await this.getCurrentUsage(userId, resourceKey);
+
+        if (isUnlimited(limit)) {
+          const updated = await Subscription.findOneAndUpdate(
+            { userId },
+            { $inc: { [counterField]: parsedAmount, [versionField]: 1 } },
+            { returnDocument: 'after' }
+          );
+          const activated = await this._activateLease(pendingLeaseId, {
+            userId,
+            resourceKey,
+            ttlMs
+          });
+          if (!activated) {
+            await this._rollbackUnactivatedIncrement(
+              userId,
+              resourceKey,
+              parsedAmount,
+              updated?.cumulativeVersion?.[resourceKey] ?? 1
+            );
+            await this._deleteLease(pendingLeaseId);
+            if (attempt < 2) continue;
+            const expErr = new Error('Pending cumulative quota reservation expired before activation.');
+            expErr.status = 409;
+            expErr.code = 'QUOTA_RESERVATION_EXPIRED';
+            throw expErr;
+          }
+          const afterVal = updated?.cumulativeUsage?.[resourceKey] ?? dbCount + parsedAmount;
+          const beforeVal = Math.max(0, afterVal - parsedAmount);
+          return {
+            allowed: true,
+            code: 'SUCCESS',
+            metric: resourceKey,
+            resource: resourceKey,
+            current: beforeVal,
+            plan: plan.id,
+            limit,
+            used: beforeVal,
+            requested: parsedAmount,
+            remaining: Infinity,
+            reservationId: pendingLeaseId,
+            message: 'Quota check passed (unlimited quota).'
+          };
+        }
+
+        if (dbCount + parsedAmount > limit) {
+          await this._deleteLease(pendingLeaseId);
+          return this._buildResourceLimitExceeded(plan, resourceKey, limit, dbCount, parsedAmount);
+        }
+
+        const updated = await Subscription.findOneAndUpdate(
+          {
+            userId,
+            [counterField]: { $lte: limit - parsedAmount }
+          },
+          {
+            $inc: { [counterField]: parsedAmount, [versionField]: 1 }
+          },
+          { returnDocument: 'after' }
+        );
+
+        if (updated) {
+          const activated = await this._activateLease(pendingLeaseId, {
+            userId,
+            resourceKey,
+            ttlMs
+          });
+          if (!activated) {
+            await this._rollbackUnactivatedIncrement(
+              userId,
+              resourceKey,
+              parsedAmount,
+              updated.cumulativeVersion?.[resourceKey] ?? 1
+            );
+            await this._deleteLease(pendingLeaseId);
+            if (attempt < 2) continue;
+            const expErr = new Error('Pending cumulative quota reservation expired before activation.');
+            expErr.status = 409;
+            expErr.code = 'QUOTA_RESERVATION_EXPIRED';
+            throw expErr;
+          }
+          const afterVal = updated?.cumulativeUsage?.[resourceKey] ?? dbCount + parsedAmount;
+          const beforeVal = Math.max(0, afterVal - parsedAmount);
+          return {
+            allowed: true,
+            code: 'SUCCESS',
+            metric: resourceKey,
+            resource: resourceKey,
+            current: beforeVal,
+            plan: plan.id,
+            limit,
+            used: beforeVal,
+            requested: parsedAmount,
+            remaining: Math.max(0, limit - afterVal),
+            reservationId: pendingLeaseId,
+            message: 'Quota check passed.'
+          };
+        }
+
+        // Remove our pending lease before evaluating drift recovery
+        await this._deleteLease(pendingLeaseId);
+
+        if (attempt < 2) {
+          const rec = await this.reconcileCumulativeCounter(userId, resourceKey, {
+            excludeLeaseId: pendingLeaseId
+          });
+          if (rec.reconciledDown) {
+            continue;
+          }
+          if (rec.hasPendingOnly) {
+            await new Promise((r) => setTimeout(r, 15));
+            continue;
+          }
+        }
+
+        const freshSub = await Subscription.findOne({ userId });
+        const counterVal = freshSub?.cumulativeUsage?.[resourceKey];
+        const currentUsed = Math.max(dbCount, counterVal ?? dbCount);
+        return this._buildResourceLimitExceeded(plan, resourceKey, limit, currentUsed, parsedAmount);
+      } catch (err) {
+        try {
+          await this._deleteLease(pendingLeaseId);
+        } catch (cleanupErr) {
+          console.error('[UsageService] Failed to cleanup pending cumulative lease:', cleanupErr);
+        }
+        throw err;
+      }
     }
-
-    if (actualCount + parsedAmount > limit) {
-      return {
-        allowed: false,
-        error: 'RESOURCE_LIMIT_EXCEEDED',
-        code: 'RESOURCE_LIMIT_EXCEEDED',
-        resourceErrorCode: 'RESOURCE_LIMIT_EXCEEDED',
-        metric: resourceKey,
-        resource: resourceKey,
-        current: actualCount,
-        plan: plan.id,
-        limit,
-        used: actualCount,
-        requested: parsedAmount,
-        remaining: Math.max(0, limit - actualCount),
-        message: `You have reached the limit of ${limit} ${resourceKey} allowed on the ${plan.name} plan. Upgrade to add more.`
-      };
-    }
-
-    const updated = await Subscription.findOneAndUpdate(
-      {
-        userId,
-        [counterField]: { $lte: limit - parsedAmount }
-      },
-      {
-        $inc: { [counterField]: parsedAmount }
-      },
-      { new: true }
-    );
-
-    if (!updated) {
-      const freshSub = await Subscription.findOne({ userId });
-      const counterVal = freshSub?.cumulativeUsage?.[resourceKey];
-      const currentUsed = Math.max(actualCount, counterVal ?? actualCount);
-      const remaining = Math.max(0, limit - currentUsed);
-      return {
-        allowed: false,
-        error: 'RESOURCE_LIMIT_EXCEEDED',
-        code: 'RESOURCE_LIMIT_EXCEEDED',
-        resourceErrorCode: 'RESOURCE_LIMIT_EXCEEDED',
-        metric: resourceKey,
-        resource: resourceKey,
-        current: currentUsed,
-        plan: plan.id,
-        limit,
-        used: currentUsed,
-        requested: parsedAmount,
-        remaining,
-        message: `You have reached the limit of ${limit} ${resourceKey} allowed on the ${plan.name} plan. Upgrade to add more.`
-      };
-    }
-
-    const afterVal = updated?.cumulativeUsage?.[resourceKey] ?? actualCount + parsedAmount;
-    const beforeVal = Math.max(0, afterVal - parsedAmount);
-    return {
-      allowed: true,
-      code: 'SUCCESS',
-      metric: resourceKey,
-      resource: resourceKey,
-      current: beforeVal,
-      plan: plan.id,
-      limit,
-      used: beforeVal,
-      requested: parsedAmount,
-      remaining: Math.max(0, limit - afterVal),
-      message: 'Quota check passed.'
-    };
   }
 
   /**
    * Release previously acquired cumulative resource slot(s) on failed creation or entity deletion.
-   * Ensures counters never fall below 0 and ignores uninitialized null counters.
+   * When `options.reservationId` is provided, atomically transitions the reservation into `releasing`
+   * first so expired/reclaimed or already-released reservations cannot double-release or steal another slot.
    */
-  async releaseCumulativeSlot(userId, resourceKey, amount = 1) {
+  async releaseCumulativeSlot(userId, resourceKey, amount = 1, options = {}) {
     if (!isCumulativeMetric(resourceKey)) {
       throw new Error(`Cannot release non-cumulative metric: ${resourceKey}`);
     }
@@ -405,34 +785,85 @@ export class UsageService {
     }
 
     const counterField = `cumulativeUsage.${resourceKey}`;
+    const versionField = `cumulativeVersion.${resourceKey}`;
+    const reservationId = options?.reservationId || null;
+    let effectiveRelease = releaseAmount;
+
+    if (reservationId && this._isLeaseStoreAvailable()) {
+      const claimed = await CumulativeReservation.findOneAndUpdate(
+        {
+          _id: reservationId,
+          userId,
+          resourceKey,
+          status: { $in: ['pending', 'active'] }
+        },
+        {
+          $set: {
+            status: 'releasing',
+            expiresAt: new Date(Date.now() + ACTIVE_LEASE_TTL_MS)
+          }
+        },
+        { returnDocument: 'after' }
+      );
+
+      if (!claimed) {
+        // Already committed, already releasing/released, or expired and reclaimed by reconcile
+        const freshSub = await Subscription.findOne({ userId });
+        return {
+          success: true,
+          metric: resourceKey,
+          released: 0,
+          alreadyFinalized: true,
+          currentUsed: freshSub?.cumulativeUsage?.[resourceKey] ?? 0
+        };
+      }
+
+      effectiveRelease = Math.min(releaseAmount, claimed.amount || releaseAmount);
+    }
+
     let updated = await Subscription.findOneAndUpdate(
       {
         userId,
-        [counterField]: { $gte: releaseAmount }
+        [counterField]: { $gte: effectiveRelease }
       },
       {
-        $inc: { [counterField]: -releaseAmount }
+        $inc: { [counterField]: -effectiveRelease, [versionField]: 1 }
       },
-      { new: true }
+      { returnDocument: 'after' }
     );
 
     if (!updated) {
       updated = await Subscription.findOneAndUpdate(
         {
           userId,
-          [counterField]: { $gt: 0, $lt: releaseAmount }
+          [counterField]: { $gt: 0, $lt: effectiveRelease }
         },
         {
-          $set: { [counterField]: 0 }
+          $set: { [counterField]: 0 },
+          $inc: { [versionField]: 1 }
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
+    }
+
+    // If counter was still uninitialized (null/missing) during a deletion, initialize from post-deletion DB state
+    if (!updated) {
+      const sub = await Subscription.findOne({ userId });
+      if (sub && sub.cumulativeUsage?.[resourceKey] == null) {
+        await this.ensureCumulativeCounterInitialized(userId, resourceKey, sub);
+        updated = await Subscription.findOne({ userId });
+      }
+    }
+
+    // Delete releasing lease AFTER decrement succeeds so concurrent reconciliation never races
+    if (reservationId) {
+      await this._deleteLease(reservationId);
     }
 
     return {
       success: true,
       metric: resourceKey,
-      released: releaseAmount,
+      released: effectiveRelease,
       currentUsed: updated?.cumulativeUsage?.[resourceKey] ?? 0
     };
   }

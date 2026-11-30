@@ -124,6 +124,7 @@ export class ProspectService {
     let savedCount = 0;
     let existingCount = 0;
     const results = [];
+    const createdIds = [];
 
     for (const item of prospectsList) {
       try {
@@ -132,8 +133,14 @@ export class ProspectService {
           websiteId,
           prospectData: item
         });
-        if (isNew) savedCount++;
-        else existingCount++;
+        if (isNew) {
+          savedCount++;
+          if (prospect?.id || prospect?._id) {
+            createdIds.push((prospect.id || prospect._id).toString());
+          }
+        } else {
+          existingCount++;
+        }
         results.push(prospect);
       } catch (err) {
         console.warn('[ProspectService] Bulk save item error:', err.message);
@@ -145,6 +152,7 @@ export class ProspectService {
       totalProcessed: prospectsList.length,
       savedCount,
       existingCount,
+      createdIds,
       prospects: results
     };
   }
@@ -328,7 +336,14 @@ export class ProspectService {
 
     try {
       await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
-    } catch (_) {}
+    } catch (releaseErr) {
+      console.error(`[ProspectService] Failed to release savedProspects slot after deleting ${prospectId}:`, releaseErr);
+      const err = new Error(`Prospect deleted, but failed to release quota slot: ${releaseErr.message}`);
+      err.code = 'QUOTA_RELEASE_FAILED';
+      err.status = 500;
+      err.cause = releaseErr;
+      throw err;
+    }
 
     return {
       success: true,
@@ -382,7 +397,16 @@ export class ProspectService {
     if (result.deletedCount > 0) {
       try {
         await usageService.releaseCumulativeSlot(userId, 'savedProspects', result.deletedCount);
-      } catch (_) {}
+      } catch (releaseErr) {
+        console.error('[ProspectService] Failed to release savedProspects slots after bulk delete:', releaseErr);
+        const err = new Error(
+          `Prospects deleted, but failed to release ${result.deletedCount} quota slot(s): ${releaseErr.message}`
+        );
+        err.code = 'QUOTA_RELEASE_FAILED';
+        err.status = 500;
+        err.cause = releaseErr;
+        throw err;
+      }
     }
 
     return {

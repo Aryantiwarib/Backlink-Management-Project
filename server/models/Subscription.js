@@ -99,6 +99,23 @@ const subscriptionSchema = new mongoose.Schema(
         default: null,
         min: 0
       }
+    },
+    cumulativeVersion: {
+      websites: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      campaigns: {
+        type: Number,
+        default: 0,
+        min: 0
+      },
+      savedProspects: {
+        type: Number,
+        default: 0,
+        min: 0
+      }
     }
   },
   {

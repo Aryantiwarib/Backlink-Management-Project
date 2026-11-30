@@ -641,6 +641,10 @@ export class CampaignDiscoveryService {
         }
 
         try {
+          await usageService.ensureCumulativeSlotActive(slot.reservationId, {
+            userId,
+            resourceKey: 'savedProspects'
+          });
           // Create new global prospect
           prospectDoc = await Prospect.create({
             userId,
@@ -661,9 +665,16 @@ export class CampaignDiscoveryService {
             discoveredCampaigns: [campaign._id]
           });
         } catch (createErr) {
-          try {
-            await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
-          } catch (_) {}
+          if (createErr.code !== 'QUOTA_RESERVATION_EXPIRED') {
+            try {
+              await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1, {
+                reservationId: slot.reservationId
+              });
+            } catch (releaseErr) {
+              console.error('[CampaignDiscovery] Failed to release savedProspects slot after create error:', releaseErr);
+              createErr.quotaReleaseError = releaseErr;
+            }
+          }
 
           if (createErr.code === 11000) {
             prospectDoc = await Prospect.findOne({
@@ -674,6 +685,27 @@ export class CampaignDiscoveryService {
             if (!prospectDoc) throw createErr;
           } else {
             throw createErr;
+          }
+        }
+
+        if (prospectDoc && slot.reservationId) {
+          try {
+            const commitRes = await usageService.commitCumulativeSlot(slot.reservationId, {
+              userId,
+              resourceKey: 'savedProspects'
+            });
+            if (commitRes?.expiredOrReclaimed) {
+              await Prospect.deleteOne({ _id: prospectDoc._id, userId, websiteId });
+              const expErr = new Error('Quota reservation expired before prospect persistence finalized.');
+              expErr.code = 'QUOTA_RESERVATION_EXPIRED';
+              throw expErr;
+            }
+          } catch (commitErr) {
+            if (commitErr.code === 'QUOTA_RESERVATION_EXPIRED') throw commitErr;
+            console.error(
+              '[CampaignDiscovery] Prospect saved, but commitCumulativeSlot lease cleanup failed (auto-recovers via TTL/reconcile):',
+              commitErr
+            );
           }
         }
       }
@@ -716,8 +748,13 @@ export class CampaignDiscoveryService {
             continue;
           }
 
+          let createdRejected = null;
           try {
-            await Prospect.create({
+            await usageService.ensureCumulativeSlotActive(slot.reservationId, {
+              userId,
+              resourceKey: 'savedProspects'
+            });
+            createdRejected = await Prospect.create({
               userId,
               websiteId,
               prospectDomain: rejected.prospectDomain,
@@ -737,10 +774,34 @@ export class CampaignDiscoveryService {
               discoveredCampaigns: [campaign._id]
             });
           } catch (rejCreateErr) {
-            try {
-              await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
-            } catch (_) {}
+            if (rejCreateErr.code !== 'QUOTA_RESERVATION_EXPIRED') {
+              try {
+                await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1, {
+                  reservationId: slot.reservationId
+                });
+              } catch (releaseErr) {
+                console.error('[CampaignDiscovery] Failed to release savedProspects slot for rejected candidate:', releaseErr);
+                rejCreateErr.quotaReleaseError = releaseErr;
+              }
+            }
             throw rejCreateErr;
+          }
+
+          if (createdRejected && slot.reservationId) {
+            try {
+              const commitRes = await usageService.commitCumulativeSlot(slot.reservationId, {
+                userId,
+                resourceKey: 'savedProspects'
+              });
+              if (commitRes?.expiredOrReclaimed) {
+                await Prospect.deleteOne({ _id: createdRejected._id, userId, websiteId });
+              }
+            } catch (commitErr) {
+              console.error(
+                '[CampaignDiscovery] Rejected prospect saved, but commitCumulativeSlot lease cleanup failed (auto-recovers via TTL/reconcile):',
+                commitErr
+              );
+            }
           }
         }
       } catch (err) {

@@ -579,8 +579,15 @@ export class CampaignService {
 
     if (deleteRes?.deletedCount > 0) {
       try {
-        await usageService.releaseCumulativeSlot(userId, 'campaigns', 1);
-      } catch (_) {}
+        await usageService.releaseCumulativeSlot(userId, 'campaigns', deleteRes.deletedCount);
+      } catch (releaseErr) {
+        console.error(`[CampaignService] Failed to release campaigns slot after deleting campaign ${campaignId}:`, releaseErr);
+        const err = new Error(`Campaign deleted, but failed to release quota slot: ${releaseErr.message}`);
+        err.code = 'QUOTA_RELEASE_FAILED';
+        err.status = 500;
+        err.cause = releaseErr;
+        throw err;
+      }
     }
 
     return {

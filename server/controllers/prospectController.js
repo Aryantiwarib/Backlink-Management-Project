@@ -16,8 +16,12 @@ async function validateWebsite(websiteId, userId) {
     throw err;
   }
 
-  const website = await Website.findOne({ _id: websiteId, userId });
-  if (!website) {
+  const website = await Website.findOne({
+    _id: websiteId,
+    userId,
+    isDeleting: { $ne: true }
+  });
+  if (!website || website.isDeleting === true) {
     const err = new Error('Website not found or does not belong to the authenticated user.');
     err.status = 404;
     throw err;
@@ -158,44 +162,167 @@ export async function saveProspect(req, res, next) {
     const responsePayload = await withUserResourceLock(userId, 'savedProspects', async () => {
       const existing = await Prospect.findOne({ userId, websiteId, prospectDomain: domain });
       let slotAcquired = false;
+      let reservationId = null;
       if (!existing) {
         const slot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', 1);
         if (!slot.allowed) {
           return { status: 403, body: slot };
         }
         slotAcquired = true;
+        reservationId = slot.reservationId || null;
       }
 
+      // Phase A: Persist prospect while reservation lease and parent website remain valid
+      let result;
       try {
-        const result = await prospectService.saveProspect({
+        if (slotAcquired && reservationId) {
+          await usageService.ensureCumulativeSlotActive(reservationId, {
+            userId,
+            resourceKey: 'savedProspects'
+          });
+        }
+
+        const parentSite = await Website.findOne({
+          _id: websiteId,
+          userId,
+          isDeleting: { $ne: true }
+        });
+        if (!parentSite || parentSite.isDeleting === true) {
+          const delErr = new Error('Website not found or is currently being deleted.');
+          delErr.status = 404;
+          delErr.code = 'WEBSITE_DELETED';
+          throw delErr;
+        }
+
+        result = await prospectService.saveProspect({
           userId,
           websiteId,
           prospectData: req.body
         });
-
-        // If a concurrent request inserted this domain first, release our extra slot
-        if (slotAcquired && !result.isNew) {
-          try {
-            await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
-          } catch (_) {}
+      } catch (saveErr) {
+        if (saveErr.code === 'QUOTA_RESERVATION_EXPIRED') {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              code: 'QUOTA_RESERVATION_EXPIRED',
+              message: saveErr.message
+            }
+          };
         }
 
-        return {
-          status: 200,
-          body: {
-            success: true,
-            message: result.isNew ? 'Prospect saved successfully.' : 'Prospect updated.',
-            ...result
-          }
-        };
-      } catch (saveErr) {
         if (slotAcquired) {
           try {
-            await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1);
-          } catch (_) {}
+            await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1, {
+              reservationId
+            });
+          } catch (releaseErr) {
+            console.error('[ProspectController] Failed to release savedProspects slot after save failure:', releaseErr);
+            saveErr.quotaReleaseError = releaseErr;
+            saveErr.message = `${saveErr.message} (quota release failed: ${releaseErr.message})`;
+          }
+        }
+
+        if (saveErr.code === 'WEBSITE_DELETED') {
+          return {
+            status: 404,
+            body: {
+              success: false,
+              code: 'WEBSITE_DELETED',
+              message: saveErr.message
+            }
+          };
         }
         throw saveErr;
       }
+
+      // Post-save fence against concurrent deleteWebsite when a new prospect was inserted
+      if (slotAcquired && result.isNew) {
+        const parentAfterSave = await Website.findOne({
+          _id: websiteId,
+          userId,
+          isDeleting: { $ne: true }
+        });
+        if (!parentAfterSave || parentAfterSave.isDeleting === true) {
+          const compId = result.prospect?.id || result.prospect?._id;
+          const compDel = compId
+            ? await Prospect.deleteOne({ _id: compId, userId, websiteId })
+            : { deletedCount: 0 };
+          if ((compDel?.deletedCount || 0) > 0) {
+            await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1, {
+              reservationId
+            });
+          } else if (reservationId) {
+            try {
+              await usageService.commitCumulativeSlot(reservationId, {
+                userId,
+                resourceKey: 'savedProspects'
+              });
+            } catch (commitErr) {
+              console.error('[ProspectController] Lease cleanup error after concurrent website deletion:', commitErr);
+            }
+          }
+          return {
+            status: 404,
+            body: {
+              success: false,
+              code: 'WEBSITE_DELETED',
+              message: 'Website is being deleted; prospect save was aborted.'
+            }
+          };
+        }
+      }
+
+      // Phase B: Commit or release duplicate reservation separately from save error handling
+      if (slotAcquired && !result.isNew) {
+        try {
+          await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1, {
+            reservationId
+          });
+        } catch (releaseErr) {
+          console.error('[ProspectController] Failed to release duplicate prospect slot:', releaseErr);
+          const err = new Error(`Prospect updated, but failed to release unused quota slot: ${releaseErr.message}`);
+          err.code = 'QUOTA_RELEASE_FAILED';
+          err.status = 500;
+          err.cause = releaseErr;
+          throw err;
+        }
+      } else if (slotAcquired && reservationId) {
+        try {
+          const commitRes = await usageService.commitCumulativeSlot(reservationId, {
+            userId,
+            resourceKey: 'savedProspects'
+          });
+          if (commitRes?.expiredOrReclaimed) {
+            const compId = result.prospect?.id || result.prospect?._id;
+            if (compId) {
+              await Prospect.deleteOne({ _id: compId, userId, websiteId });
+            }
+            return {
+              status: 409,
+              body: {
+                success: false,
+                code: 'QUOTA_RESERVATION_EXPIRED',
+                message: 'Quota reservation expired and was reclaimed before persistence completed. Please retry.'
+              }
+            };
+          }
+        } catch (commitErr) {
+          console.error(
+            '[ProspectController] Prospect saved, but commitCumulativeSlot lease cleanup failed (auto-recovers via TTL/reconcile):',
+            commitErr
+          );
+        }
+      }
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          message: result.isNew ? 'Prospect saved successfully.' : 'Prospect updated.',
+          ...result
+        }
+      };
     });
 
     return res.status(responsePayload.status).json(responsePayload.body);
@@ -203,6 +330,8 @@ export async function saveProspect(req, res, next) {
     next(err);
   }
 }
+
+export const BULK_SAVE_CHUNK_SIZE = 20;
 
 /**
  * POST /api/prospects/:websiteId/bulk-save
@@ -221,59 +350,290 @@ export async function bulkSaveProspects(req, res, next) {
     }
 
     const responsePayload = await withUserResourceLock(userId, 'savedProspects', async () => {
-      // Check how many of incoming prospects are truly new vs already existing
-      const candidateDomains = list
-        .map(p => normalizeDomain(p.prospectDomain || p.prospectUrl))
+      // Preflight full-batch capacity check so clearly over-limit bulk requests fail fast without partial writes
+      const allCandidateDomains = list
+        .map((p) => normalizeDomain(p.prospectDomain || p.prospectUrl))
         .filter(Boolean);
 
-      const existingRecords = await Prospect.find({
-        userId,
-        websiteId,
-        prospectDomain: { $in: candidateDomains }
-      }, 'prospectDomain').lean();
-
-      const existingSet = new Set(existingRecords.map(r => r.prospectDomain));
-      const newDomains = new Set();
-      candidateDomains.forEach(d => {
-        if (!existingSet.has(d)) newDomains.add(d);
-      });
-
-      const newCount = newDomains.size;
-      let reservedSlots = 0;
-      if (newCount > 0) {
-        const batchSlot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', newCount);
-        if (!batchSlot.allowed) {
-          return { status: 403, body: batchSlot };
-        }
-        reservedSlots = newCount;
-      }
-
-      try {
-        const result = await prospectService.bulkSave({
+      const allExistingRecords = await Prospect.find(
+        {
           userId,
           websiteId,
-          prospectsList: list
-        });
-
-        const actualCreated = result.savedCount || 0;
-        if (reservedSlots > actualCreated) {
-          try {
-            await usageService.releaseCumulativeSlot(userId, 'savedProspects', reservedSlots - actualCreated);
-          } catch (_) {}
-        }
-
-        return {
-          status: 200,
-          body: result
-        };
-      } catch (saveErr) {
-        if (reservedSlots > 0) {
-          try {
-            await usageService.releaseCumulativeSlot(userId, 'savedProspects', reservedSlots);
-          } catch (_) {}
-        }
-        throw saveErr;
+          prospectDomain: { $in: allCandidateDomains }
+        },
+        'prospectDomain'
+      ).lean();
+      const allExistingSet = new Set(allExistingRecords.map((r) => r.prospectDomain));
+      const allNewDomains = new Set();
+      for (const d of allCandidateDomains) {
+        if (!allExistingSet.has(d)) allNewDomains.add(d);
       }
+
+      if (allNewDomains.size > 0) {
+        const preflight = await usageService.checkQuota(userId, 'savedProspects', allNewDomains.size);
+        if (!preflight.allowed) {
+          return { status: 403, body: preflight };
+        }
+      }
+
+      const allProspects = [];
+      let totalProcessed = 0;
+      let totalSavedCount = 0;
+      let totalExistingCount = 0;
+      let chunksProcessed = 0;
+
+      for (let start = 0; start < list.length; start += BULK_SAVE_CHUNK_SIZE) {
+        const chunk = list.slice(start, start + BULK_SAVE_CHUNK_SIZE);
+
+        const parentBeforeChunk = await Website.findOne({
+          _id: websiteId,
+          userId,
+          isDeleting: { $ne: true }
+        });
+        if (!parentBeforeChunk || parentBeforeChunk.isDeleting === true) {
+          if (chunksProcessed === 0) {
+            return {
+              status: 404,
+              body: {
+                success: false,
+                code: 'WEBSITE_DELETED',
+                message: 'Website not found or is currently being deleted.'
+              }
+            };
+          }
+          return {
+            status: 200,
+            body: {
+              success: true,
+              partialSuccess: true,
+              websiteDeleted: true,
+              totalProcessed,
+              savedCount: totalSavedCount,
+              existingCount: totalExistingCount,
+              prospects: allProspects
+            }
+          };
+        }
+
+        const chunkDomains = chunk
+          .map((p) => normalizeDomain(p.prospectDomain || p.prospectUrl))
+          .filter(Boolean);
+
+        const existingChunkRecords = await Prospect.find(
+          {
+            userId,
+            websiteId,
+            prospectDomain: { $in: chunkDomains }
+          },
+          'prospectDomain'
+        ).lean();
+        const existingChunkSet = new Set(existingChunkRecords.map((r) => r.prospectDomain));
+        const newChunkDomains = new Set();
+        for (const d of chunkDomains) {
+          if (!existingChunkSet.has(d)) newChunkDomains.add(d);
+        }
+
+        const newInChunk = newChunkDomains.size;
+        let chunkReservationId = null;
+
+        if (newInChunk > 0) {
+          const chunkSlot = await usageService.acquireCumulativeSlot(userId, 'savedProspects', newInChunk);
+          if (!chunkSlot.allowed) {
+            if (chunksProcessed === 0) {
+              return { status: 403, body: chunkSlot };
+            }
+            return {
+              status: 200,
+              body: {
+                success: true,
+                partialSuccess: true,
+                quotaExceeded: true,
+                quotaError: chunkSlot,
+                totalProcessed,
+                savedCount: totalSavedCount,
+                existingCount: totalExistingCount,
+                prospects: allProspects
+              }
+            };
+          }
+          chunkReservationId = chunkSlot.reservationId || null;
+        }
+
+        // Phase A: Persist this chunk with its own bounded reservation
+        let chunkResult;
+        try {
+          if (newInChunk > 0 && chunkReservationId) {
+            await usageService.ensureCumulativeSlotActive(chunkReservationId, {
+              userId,
+              resourceKey: 'savedProspects'
+            });
+          }
+
+          chunkResult = await prospectService.bulkSave({
+            userId,
+            websiteId,
+            prospectsList: chunk
+          });
+        } catch (chunkErr) {
+          if (chunkErr.code === 'QUOTA_RESERVATION_EXPIRED') {
+            return {
+              status: 409,
+              body: {
+                success: false,
+                code: 'QUOTA_RESERVATION_EXPIRED',
+                partialSavedCount: totalSavedCount,
+                message: chunkErr.message
+              }
+            };
+          }
+
+          if (newInChunk > 0) {
+            // Preserve accounting for any domains in this chunk that were already written before the failure
+            let alreadyPersisted = 0;
+            try {
+              alreadyPersisted = await Prospect.countDocuments({
+                userId,
+                websiteId,
+                prospectDomain: { $in: Array.from(newChunkDomains) }
+              });
+            } catch (_) {
+              alreadyPersisted = 0;
+            }
+            const uncreatedSlots = Math.max(0, newInChunk - alreadyPersisted);
+
+            if (uncreatedSlots > 0) {
+              try {
+                await usageService.releaseCumulativeSlot(userId, 'savedProspects', uncreatedSlots, {
+                  reservationId: chunkReservationId
+                });
+              } catch (releaseErr) {
+                console.error('[ProspectController] Failed to release bulkSaveProspects chunk slots:', releaseErr);
+                chunkErr.quotaReleaseError = releaseErr;
+                chunkErr.message = `${chunkErr.message} (quota release failed: ${releaseErr.message})`;
+              }
+            } else if (chunkReservationId) {
+              try {
+                await usageService.commitCumulativeSlot(chunkReservationId, {
+                  userId,
+                  resourceKey: 'savedProspects'
+                });
+              } catch (commitErr) {
+                console.error('[ProspectController] Failed to commit chunk lease after partial error:', commitErr);
+              }
+            }
+          }
+          throw chunkErr;
+        }
+
+        // Post-chunk website deletion fence
+        const createdIds = chunkResult.createdIds || [];
+        const parentAfterChunk = await Website.findOne({
+          _id: websiteId,
+          userId,
+          isDeleting: { $ne: true }
+        });
+        if (!parentAfterChunk || parentAfterChunk.isDeleting === true) {
+          const compDel =
+            createdIds.length > 0
+              ? await Prospect.deleteMany({ _id: { $in: createdIds }, userId, websiteId })
+              : { deletedCount: 0 };
+          const deletedByUs = compDel?.deletedCount || 0;
+          const remainingSavedInChunk = Math.max(0, (chunkResult.savedCount || 0) - deletedByUs);
+          const toRelease = Math.max(0, newInChunk - remainingSavedInChunk);
+
+          if (toRelease > 0) {
+            await usageService.releaseCumulativeSlot(userId, 'savedProspects', toRelease, {
+              reservationId: chunkReservationId
+            });
+          } else if (chunkReservationId) {
+            try {
+              await usageService.commitCumulativeSlot(chunkReservationId, {
+                userId,
+                resourceKey: 'savedProspects'
+              });
+            } catch (commitErr) {
+              console.error('[ProspectController] Lease cleanup error after concurrent website deletion:', commitErr);
+            }
+          }
+          return {
+            status: 404,
+            body: {
+              success: false,
+              code: 'WEBSITE_DELETED',
+              partialSavedCount: totalSavedCount,
+              message: 'Website is being deleted; bulk prospect save aborted.'
+            }
+          };
+        }
+
+        // Phase B: Finalize chunk lease separately from persistence catch
+        const chunkCreated = chunkResult.savedCount || 0;
+        if (newInChunk > chunkCreated) {
+          try {
+            await usageService.releaseCumulativeSlot(
+              userId,
+              'savedProspects',
+              newInChunk - chunkCreated,
+              { reservationId: chunkReservationId }
+            );
+          } catch (releaseErr) {
+            console.error('[ProspectController] Failed to release unused chunk slots:', releaseErr);
+            const err = new Error(
+              `Bulk prospects saved, but failed to release ${newInChunk - chunkCreated} unused quota slot(s): ${releaseErr.message}`
+            );
+            err.code = 'QUOTA_RELEASE_FAILED';
+            err.status = 500;
+            err.cause = releaseErr;
+            throw err;
+          }
+        } else if (chunkReservationId) {
+          try {
+            const commitRes = await usageService.commitCumulativeSlot(chunkReservationId, {
+              userId,
+              resourceKey: 'savedProspects'
+            });
+            if (commitRes?.expiredOrReclaimed) {
+              if (createdIds.length > 0) {
+                await Prospect.deleteMany({ _id: { $in: createdIds }, userId, websiteId });
+              }
+              return {
+                status: 409,
+                body: {
+                  success: false,
+                  code: 'QUOTA_RESERVATION_EXPIRED',
+                  partialSavedCount: totalSavedCount,
+                  message:
+                    'Quota reservation expired before batch chunk completed. Already committed chunks remain saved; please retry.'
+                }
+              };
+            }
+          } catch (commitErr) {
+            console.error(
+              '[ProspectController] Chunk prospects saved, but commitCumulativeSlot lease cleanup failed (auto-recovers via TTL/reconcile):',
+              commitErr
+            );
+          }
+        }
+
+        chunksProcessed += 1;
+        totalProcessed += chunkResult.totalProcessed || 0;
+        totalSavedCount += chunkCreated;
+        totalExistingCount += chunkResult.existingCount || 0;
+        if (Array.isArray(chunkResult.prospects)) {
+          allProspects.push(...chunkResult.prospects);
+        }
+      }
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          totalProcessed,
+          savedCount: totalSavedCount,
+          existingCount: totalExistingCount,
+          prospects: allProspects
+        }
+      };
     });
 
     return res.status(responsePayload.status).json(responsePayload.body);

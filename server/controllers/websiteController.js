@@ -2,6 +2,16 @@ import crypto from 'crypto';
 import dns from 'dns/promises';
 import mongoose from 'mongoose';
 import Website from '../models/Website.js';
+import Campaign from '../models/Campaign.js';
+import CampaignProspectAssignment from '../models/CampaignProspectAssignment.js';
+import CampaignActivity from '../models/CampaignActivity.js';
+import ScheduledFollowUp from '../models/ScheduledFollowUp.js';
+import Prospect from '../models/Prospect.js';
+import Backlink from '../models/Backlink.js';
+import SeoSnapshot from '../models/SeoSnapshot.js';
+import MonitoringSetting from '../models/MonitoringSetting.js';
+import MonitoringScan from '../models/MonitoringScan.js';
+import MonitoringEvent from '../models/MonitoringEvent.js';
 import { normalizeWebsiteInput } from '../utils/domainHelper.js';
 import { usageService, withUserResourceLock } from '../services/usageService.js';
 
@@ -66,41 +76,56 @@ export const createWebsite = async (req, res) => {
         };
       }
 
+      // Generate unique verification token
+      const token = `linkora_${crypto.randomBytes(16).toString('hex')}`;
+
+      // If user has no existing websites, make this one active by default
+      const existingCount = slot.used;
+      const isActive = existingCount === 0;
+
+      const website = new Website({
+        userId: req.user._id,
+        name: name.trim(),
+        domain,
+        url: cleanUrl,
+        description: description ? description.trim() : '',
+        verificationStatus: 'pending',
+        verificationToken: token,
+        verificationMethod: 'DNS TXT',
+        verifiedAt: null,
+        isActive
+      });
+
       try {
-        // Generate unique verification token
-        const token = `linkora_${crypto.randomBytes(16).toString('hex')}`;
-
-        // If user has no existing websites, make this one active by default
-        const existingCount = slot.used;
-        const isActive = existingCount === 0;
-
-        const website = new Website({
+        await usageService.ensureCumulativeSlotActive(slot.reservationId, {
           userId: req.user._id,
-          name: name.trim(),
-          domain,
-          url: cleanUrl,
-          description: description ? description.trim() : '',
-          verificationStatus: 'pending',
-          verificationToken: token,
-          verificationMethod: 'DNS TXT',
-          verifiedAt: null,
-          isActive
+          resourceKey: 'websites'
         });
 
         await website.save();
-
-        return {
-          status: 201,
-          body: {
-            success: true,
-            message: 'Website added successfully. Please verify your domain ownership.',
-            data: website.toSafeObject ? website.toSafeObject(true) : website
-          }
-        };
       } catch (saveErr) {
+        if (saveErr.code === 'QUOTA_RESERVATION_EXPIRED') {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              code: 'QUOTA_RESERVATION_EXPIRED',
+              message: saveErr.message
+            }
+          };
+        }
+
         try {
-          await usageService.releaseCumulativeSlot(req.user._id, 'websites', 1);
-        } catch (_) {}
+          await usageService.releaseCumulativeSlot(req.user._id, 'websites', 1, {
+            reservationId: slot.reservationId
+          });
+        } catch (releaseErr) {
+          console.error('[WebsiteController] Failed to release websites slot after save failure:', releaseErr);
+          saveErr.quotaReleaseError = releaseErr;
+          if (saveErr.code !== 11000) {
+            saveErr.message = `${saveErr.message} (quota release failed: ${releaseErr.message})`;
+          }
+        }
 
         if (saveErr.code === 11000) {
           return {
@@ -113,6 +138,39 @@ export const createWebsite = async (req, res) => {
         }
         throw saveErr;
       }
+
+      // Phase B: Commit lease separately so transient lease-delete failures never roll back a saved Website
+      try {
+        const commitRes = await usageService.commitCumulativeSlot(slot.reservationId, {
+          userId: req.user._id,
+          resourceKey: 'websites'
+        });
+        if (commitRes?.expiredOrReclaimed) {
+          await Website.deleteOne({ _id: website._id, userId: req.user._id });
+          return {
+            status: 409,
+            body: {
+              success: false,
+              code: 'QUOTA_RESERVATION_EXPIRED',
+              message: 'Quota reservation expired and was reclaimed before persistence completed. Please retry.'
+            }
+          };
+        }
+      } catch (commitErr) {
+        console.error(
+          '[WebsiteController] Website saved, but commitCumulativeSlot lease cleanup failed (auto-recovers via TTL/reconcile):',
+          commitErr
+        );
+      }
+
+      return {
+        status: 201,
+        body: {
+          success: true,
+          message: 'Website added successfully. Please verify your domain ownership.',
+          data: website.toSafeObject ? website.toSafeObject(true) : website
+        }
+      };
     });
 
     return res.status(responsePayload.status).json(responsePayload.body);
@@ -132,7 +190,10 @@ export const createWebsite = async (req, res) => {
  */
 export const getWebsites = async (req, res) => {
   try {
-    const websites = await Website.find({ userId: req.user._id }).sort({ createdAt: -1 });
+    const websites = await Website.find({
+      userId: req.user._id,
+      isDeleting: { $ne: true }
+    }).sort({ createdAt: -1 });
 
     return res.status(200).json({
       success: true,
@@ -156,12 +217,16 @@ export const getActiveWebsite = async (req, res) => {
   try {
     let activeWebsite = await Website.findOne({
       userId: req.user._id,
-      isActive: true
+      isActive: true,
+      isDeleting: { $ne: true }
     });
 
     // If none active but user has websites, set the most recent one active
     if (!activeWebsite) {
-      activeWebsite = await Website.findOne({ userId: req.user._id }).sort({ createdAt: -1 });
+      activeWebsite = await Website.findOne({
+        userId: req.user._id,
+        isDeleting: { $ne: true }
+      }).sort({ createdAt: -1 });
       if (activeWebsite) {
         activeWebsite.isActive = true;
         await activeWebsite.save();
@@ -316,6 +381,7 @@ export const updateWebsite = async (req, res) => {
 export const deleteWebsite = async (req, res) => {
   try {
     const { id } = req.params;
+    const userId = req.user._id;
 
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({
@@ -324,10 +390,11 @@ export const deleteWebsite = async (req, res) => {
       });
     }
 
-    const website = await Website.findOne({
-      _id: id,
-      userId: req.user._id
-    });
+    const website = await Website.findOneAndUpdate(
+      { _id: id, userId },
+      { $set: { isDeleting: true } },
+      { returnDocument: 'before' }
+    );
 
     if (!website) {
       return res.status(404).json({
@@ -336,17 +403,53 @@ export const deleteWebsite = async (req, res) => {
       });
     }
 
+    const websiteId = website._id;
     const wasActive = website.isActive;
-    await website.deleteOne();
 
-    try {
-      await usageService.releaseCumulativeSlot(req.user._id, 'websites', 1);
-    } catch (_) {}
+    // Delete child records strictly scoped to { userId, websiteId } BEFORE deleting Website
+    // so partial failures remain retryable without double-releasing already-deleted counts.
+    await Promise.all([
+      CampaignProspectAssignment.deleteMany({ userId, websiteId }),
+      CampaignActivity.deleteMany({ userId, websiteId }),
+      ScheduledFollowUp.deleteMany({ userId, websiteId })
+    ]);
+
+    const campDeleteRes = await Campaign.deleteMany({ userId, websiteId });
+    const campaignsDeleted = campDeleteRes?.deletedCount || 0;
+    if (campaignsDeleted > 0) {
+      await usageService.releaseCumulativeSlot(userId, 'campaigns', campaignsDeleted);
+    }
+
+    const prospectDeleteRes = await Prospect.deleteMany({ userId, websiteId });
+    const prospectsDeleted = prospectDeleteRes?.deletedCount || 0;
+    if (prospectsDeleted > 0) {
+      await usageService.releaseCumulativeSlot(userId, 'savedProspects', prospectsDeleted);
+    }
+
+    const [backlinkRes, snapshotRes, eventRes, scanRes, settingRes] = await Promise.all([
+      Backlink.deleteMany({ userId, websiteId }),
+      SeoSnapshot.deleteMany({ userId, websiteId }),
+      MonitoringEvent.deleteMany({ userId, websiteId }),
+      MonitoringScan.deleteMany({ userId, websiteId }),
+      MonitoringSetting.deleteMany({ userId, websiteId })
+    ]);
+
+    // Delete the Website last atomically so concurrent callers cannot double-release 'websites'
+    const siteDeleteRes = await Website.deleteOne({ _id: websiteId, userId });
+    const websitesDeleted = siteDeleteRes?.deletedCount || 0;
+    if (websitesDeleted === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Website not found or already deleted.'
+      });
+    }
+
+    await usageService.releaseCumulativeSlot(userId, 'websites', websitesDeleted);
 
     // If deleted website was active, select the next available one
     let nextActive = null;
     if (wasActive) {
-      nextActive = await Website.findOne({ userId: req.user._id }).sort({ createdAt: -1 });
+      nextActive = await Website.findOne({ userId, isDeleting: { $ne: true } }).sort({ createdAt: -1 });
       if (nextActive) {
         nextActive.isActive = true;
         await nextActive.save();
@@ -356,13 +459,24 @@ export const deleteWebsite = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: `Website "${website.domain}" has been deleted.`,
-      nextActiveWebsite: nextActive ? nextActive.toSafeObject(false) : null
+      nextActiveWebsite: nextActive ? nextActive.toSafeObject(false) : null,
+      cleanupSummary: {
+        websitesDeleted,
+        campaignsDeleted,
+        prospectsDeleted,
+        backlinksDeleted: backlinkRes?.deletedCount || 0,
+        snapshotsDeleted: snapshotRes?.deletedCount || 0,
+        monitoringEventsDeleted: eventRes?.deletedCount || 0,
+        monitoringScansDeleted: scanRes?.deletedCount || 0,
+        monitoringSettingsDeleted: settingRes?.deletedCount || 0
+      }
     });
   } catch (error) {
     console.error('Error deleting website:', error);
     return res.status(500).json({
       success: false,
-      message: 'Failed to delete website.'
+      code: error.code || 'WEBSITE_DELETE_FAILED',
+      message: `Failed to delete website: ${error.message}`
     });
   }
 };

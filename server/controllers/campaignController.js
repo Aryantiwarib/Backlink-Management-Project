@@ -1,10 +1,12 @@
 import mongoose from 'mongoose';
 import Website from '../models/Website.js';
+import Campaign from '../models/Campaign.js';
+import CampaignActivity from '../models/CampaignActivity.js';
 import { campaignService } from '../services/campaignService.js';
 import { usageService, withUserResourceLock } from '../services/usageService.js';
 
 /**
- * Validate that websiteId is valid and belongs to the authenticated user
+ * Validate that websiteId is valid, belongs to the authenticated user, and is not being deleted
  */
 async function validateWebsite(websiteId, userId) {
   if (!websiteId || !mongoose.Types.ObjectId.isValid(websiteId)) {
@@ -13,8 +15,12 @@ async function validateWebsite(websiteId, userId) {
     throw err;
   }
 
-  const website = await Website.findOne({ _id: websiteId, userId });
-  if (!website) {
+  const website = await Website.findOne({
+    _id: websiteId,
+    userId,
+    isDeleting: { $ne: true }
+  });
+  if (!website || website.isDeleting === true) {
     const err = new Error('Website not found or does not belong to the authenticated user.');
     err.status = 404;
     throw err;
@@ -42,18 +48,124 @@ export async function createCampaign(req, res, next) {
         };
       }
 
+      // Phase A: Persist campaign while lease is verified active and parent website is alive
       let campaign;
       try {
+        await usageService.ensureCumulativeSlotActive(slot.reservationId, {
+          userId,
+          resourceKey: 'campaigns'
+        });
+
+        const parentSite = await Website.findOne({
+          _id: websiteId,
+          userId,
+          isDeleting: { $ne: true }
+        });
+        if (!parentSite || parentSite.isDeleting === true) {
+          const delErr = new Error('Website not found or is currently being deleted.');
+          delErr.status = 404;
+          delErr.code = 'WEBSITE_DELETED';
+          throw delErr;
+        }
+
         campaign = await campaignService.createCampaign({
           userId,
           websiteId,
           campaignData: req.body
         });
       } catch (createErr) {
+        if (createErr.code === 'QUOTA_RESERVATION_EXPIRED') {
+          return {
+            status: 409,
+            body: {
+              success: false,
+              code: 'QUOTA_RESERVATION_EXPIRED',
+              message: createErr.message
+            }
+          };
+        }
+
         try {
-          await usageService.releaseCumulativeSlot(userId, 'campaigns', 1);
-        } catch (_) {}
+          await usageService.releaseCumulativeSlot(userId, 'campaigns', 1, {
+            reservationId: slot.reservationId
+          });
+        } catch (releaseErr) {
+          console.error('[CampaignController] Failed to release campaigns slot after create failure:', releaseErr);
+          createErr.quotaReleaseError = releaseErr;
+          createErr.message = `${createErr.message} (quota release failed: ${releaseErr.message})`;
+        }
+
+        if (createErr.code === 'WEBSITE_DELETED') {
+          return {
+            status: 404,
+            body: {
+              success: false,
+              code: 'WEBSITE_DELETED',
+              message: createErr.message
+            }
+          };
+        }
         throw createErr;
+      }
+
+      // Post-save fence against concurrent deleteWebsite
+      const parentAfterSave = await Website.findOne({
+        _id: websiteId,
+        userId,
+        isDeleting: { $ne: true }
+      });
+      if (!parentAfterSave || parentAfterSave.isDeleting === true) {
+        const compId = campaign.id || campaign._id;
+        const compDel = await Campaign.deleteOne({ _id: compId, userId, websiteId });
+        await CampaignActivity.deleteMany({ campaignId: compId, userId, websiteId });
+        if ((compDel?.deletedCount || 0) > 0) {
+          await usageService.releaseCumulativeSlot(userId, 'campaigns', 1, {
+            reservationId: slot.reservationId
+          });
+        } else {
+          try {
+            await usageService.commitCumulativeSlot(slot.reservationId, {
+              userId,
+              resourceKey: 'campaigns'
+            });
+          } catch (commitErr) {
+            console.error('[CampaignController] Lease cleanup error after concurrent website deletion:', commitErr);
+          }
+        }
+        return {
+          status: 404,
+          body: {
+            success: false,
+            code: 'WEBSITE_DELETED',
+            message: 'Website is being deleted; campaign creation was aborted.'
+          }
+        };
+      }
+
+      // Phase B: Commit lease separately so lease cleanup errors never release quota for a saved campaign
+      try {
+        const commitRes = await usageService.commitCumulativeSlot(slot.reservationId, {
+          userId,
+          resourceKey: 'campaigns'
+        });
+        if (commitRes?.expiredOrReclaimed) {
+          const compId = campaign.id || campaign._id;
+          await Campaign.deleteOne({ _id: compId, userId, websiteId });
+          await CampaignActivity.deleteMany({ campaignId: compId, userId, websiteId });
+          return {
+            status: 409,
+            body: {
+              success: false,
+              code: 'QUOTA_RESERVATION_EXPIRED',
+              message: 'Quota reservation expired and was reclaimed before persistence completed. Please retry.'
+            }
+          };
+        }
+      } catch (commitErr) {
+        console.error(
+          '[CampaignController] Campaign saved, but commitCumulativeSlot lease cleanup failed (auto-recovers via TTL/reconcile):',
+          commitErr
+        );
       }
 
       return {

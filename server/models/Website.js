@@ -55,6 +55,11 @@ const websiteSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
       index: true
+    },
+    isDeleting: {
+      type: Boolean,
+      default: false,
+      index: true
     }
   },
   {
