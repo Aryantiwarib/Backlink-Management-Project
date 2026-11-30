@@ -336,17 +336,36 @@ export class BacklinkStorageService {
     } catch (saveErr) {
       try {
         await usageService.releaseUsage(userId, 'backlinkRows', reservedCount);
-      } catch (_) {}
+      } catch (releaseErr) {
+        console.error(
+          `[BacklinkStorage] Failed to release ${reservedCount} reserved backlinkRows after save failure for user ${userId}:`,
+          releaseErr
+        );
+        saveErr.quotaReleaseError = releaseErr;
+        saveErr.message = `${saveErr.message} (quota release failed: ${releaseErr.message})`;
+      }
       throw saveErr;
     }
 
     const actualInserted = insertRes.upsertedCount || 0;
     updatedCount += insertRes.updatedCount || 0;
 
-    if (actualInserted < reservedCount) {
+    const excessReserved = reservedCount - actualInserted;
+    if (excessReserved > 0) {
       try {
-        await usageService.releaseUsage(userId, 'backlinkRows', reservedCount - actualInserted);
-      } catch (_) {}
+        await usageService.releaseUsage(userId, 'backlinkRows', excessReserved);
+      } catch (releaseErr) {
+        console.error(
+          `[BacklinkStorage] Failed to release ${excessReserved} unused backlinkRows for user ${userId}:`,
+          releaseErr
+        );
+        const err = new Error(
+          `Backlinks were processed, but releasing ${excessReserved} unused backlinkRows quota failed: ${releaseErr.message}`
+        );
+        err.code = 'QUOTA_RELEASE_FAILED';
+        err.cause = releaseErr;
+        throw err;
+      }
     }
 
     const skippedDueToQuota = newItems.length - reservedCount;

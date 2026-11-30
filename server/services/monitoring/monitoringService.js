@@ -5,9 +5,8 @@ import MonitoringSetting from '../../models/MonitoringSetting.js';
 import Backlink from '../../models/Backlink.js';
 import Website from '../../models/Website.js';
 import { seoService } from '../seo/seoService.js';
-import { BacklinkStorageService } from '../backlinkStorageService.js';
-
-const backlinkStorage = new BacklinkStorageService();
+import { backlinkStorageService } from '../backlinkStorageService.js';
+import { usageService } from '../usageService.js';
 
 // Manual scan cooldown in milliseconds (60 seconds)
 export const MANUAL_SCAN_COOLDOWN_MS = 60 * 1000;
@@ -120,8 +119,87 @@ export class MonitoringService {
   }
 
   /**
+   * Atomically acquire the per-website scanning lock, recovering stale scans (> 10 min).
+   */
+  async _acquireScanLock({ userId, websiteId }) {
+    let settings;
+    try {
+      settings = await MonitoringSetting.findOneAndUpdate(
+        { userId, websiteId },
+        {
+          $setOnInsert: {
+            userId,
+            websiteId,
+            enabled: false,
+            frequency: 'weekly'
+          }
+        },
+        { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+      );
+    } catch (err) {
+      if (err.code === 11000) {
+        settings = await MonitoringSetting.findOne({ userId, websiteId });
+      } else {
+        throw err;
+      }
+    }
+
+    let lockedSettings = await MonitoringSetting.findOneAndUpdate(
+      { userId, websiteId, isScanning: false },
+      { $set: { isScanning: true } },
+      { returnDocument: 'after' }
+    );
+
+    if (lockedSettings) {
+      return lockedSettings;
+    }
+
+    // Check if an existing running scan has exceeded the stuck timeout (> 10 mins)
+    const lastScan = await MonitoringScan.findOne({ websiteId, scanStatus: 'running' }).sort({
+      scanStartedAt: -1
+    });
+    const isStuck =
+      lastScan && Date.now() - new Date(lastScan.scanStartedAt).getTime() > STUCK_SCAN_TIMEOUT_MS;
+
+    if (isStuck) {
+      await MonitoringScan.findOneAndUpdate(
+        { _id: lastScan._id, scanStatus: 'running' },
+        {
+          $set: {
+            scanStatus: 'failed',
+            errorMessage: 'Scan timed out after 10 minutes',
+            scanCompletedAt: new Date()
+          }
+        }
+      );
+
+      lockedSettings = await MonitoringSetting.findOneAndUpdate(
+        { userId, websiteId },
+        { $set: { isScanning: true } },
+        { returnDocument: 'after' }
+      );
+      if (lockedSettings) {
+        return lockedSettings;
+      }
+    }
+
+    const busyErr = new Error('A monitoring scan is already in progress for this website.');
+    busyErr.status = 409;
+    busyErr.code = 'SCAN_IN_PROGRESS';
+    throw busyErr;
+  }
+
+  /**
    * Run a backlink monitoring scan for a website.
-   * Handles concurrency locks, cooldown safeguards, baseline detection, and differential comparison.
+   * Enforces concurrency locks, cooldown safeguards, SEO & backlink quotas,
+   * baseline detection, and differential comparison.
+   *
+   * SEO Analysis Policy:
+   * - Manual live scans (`triggerType === 'manual'` without injected `mockFreshLinks`) reserve
+   *   1 `seoAnalyses` unit and release it on scan failure or if results were served from cache.
+   * - Scheduled background scans (`triggerType === 'scheduled'`) do not auto-consume `seoAnalyses`
+   *   so recurring cron runs cannot silently exhaust a user's manual analysis allowance;
+   *   new backlink rows are still strictly bounded by `backlinkRows` via persistBacklinksWithQuota.
    *
    * @param {Object} params
    * @param {string|ObjectId} params.userId
@@ -143,84 +221,96 @@ export class MonitoringService {
       throw notFoundErr;
     }
 
-    // 2. Load or initialize settings
-    let settings = await MonitoringSetting.findOne({ userId, websiteId });
-    if (!settings) {
-      settings = await MonitoringSetting.create({
-        userId,
-        websiteId,
-        enabled: false,
-        frequency: 'weekly'
-      });
-    }
+    // 2-3. Atomically load settings & acquire per-website scanning lock
+    const settings = await this._acquireScanLock({ userId, websiteId });
+    let reservedSeo = false;
 
-    // 3. Concurrency guard: check if already running
-    if (settings.isScanning) {
-      // Check if scan is stuck (> 10 mins)
-      const lastScan = await MonitoringScan.findOne({ websiteId, scanStatus: 'running' }).sort({
-        scanStartedAt: -1
-      });
-      const isStuck =
-        lastScan && Date.now() - new Date(lastScan.scanStartedAt).getTime() > STUCK_SCAN_TIMEOUT_MS;
-
-      if (isStuck) {
-        lastScan.scanStatus = 'failed';
-        lastScan.errorMessage = 'Scan timed out after 10 minutes';
-        lastScan.scanCompletedAt = new Date();
-        await lastScan.save();
-      } else {
-        const busyErr = new Error('A monitoring scan is already in progress for this website.');
-        busyErr.status = 409;
-        busyErr.code = 'SCAN_IN_PROGRESS';
-        throw busyErr;
+    try {
+      // 4. Cooldown guard for manual trigger
+      if (triggerType === 'manual' && settings.lastManualScanAt) {
+        const elapsed = Date.now() - new Date(settings.lastManualScanAt).getTime();
+        if (elapsed < MANUAL_SCAN_COOLDOWN_MS) {
+          const remainingSeconds = Math.ceil((MANUAL_SCAN_COOLDOWN_MS - elapsed) / 1000);
+          const cooldownErr = new Error(
+            `Manual scan cooldown active. Please wait ${remainingSeconds}s before initiating another scan.`
+          );
+          cooldownErr.status = 429;
+          cooldownErr.code = 'SCAN_COOLDOWN';
+          cooldownErr.remainingSeconds = remainingSeconds;
+          throw cooldownErr;
+        }
       }
-    }
 
-    // 4. Cooldown guard for manual trigger
-    if (triggerType === 'manual' && settings.lastManualScanAt) {
-      const elapsed = Date.now() - new Date(settings.lastManualScanAt).getTime();
-      if (elapsed < MANUAL_SCAN_COOLDOWN_MS) {
-        const remainingSeconds = Math.ceil((MANUAL_SCAN_COOLDOWN_MS - elapsed) / 1000);
-        const cooldownErr = new Error(
-          `Manual scan cooldown active. Please wait ${remainingSeconds}s before initiating another scan.`
-        );
-        cooldownErr.status = 429;
-        cooldownErr.code = 'SCAN_COOLDOWN';
-        cooldownErr.remainingSeconds = remainingSeconds;
-        throw cooldownErr;
+      // 5. Reserve seoAnalyses quota for manual live scans before external provider calls
+      if (triggerType === 'manual' && !Array.isArray(mockFreshLinks)) {
+        const seoReservation = await usageService.reserveUsage(userId, 'seoAnalyses', 1);
+        if (!seoReservation.allowed) {
+          const quotaErr = new Error(seoReservation.message || 'Monthly SEO analysis quota exceeded.');
+          quotaErr.status = 403;
+          quotaErr.code = seoReservation.code || 'QUOTA_EXCEEDED';
+          quotaErr.quota = seoReservation;
+          throw quotaErr;
+        }
+        reservedSeo = true;
       }
+    } catch (preScanErr) {
+      await MonitoringSetting.updateOne({ _id: settings._id }, { $set: { isScanning: false } });
+      throw preScanErr;
     }
-
-    // 5. Acquire scanning lock
-    settings.isScanning = true;
-    await settings.save();
 
     const providerId = seoService.provider?.id || 'moz';
 
     // 6. Create running scan record
-    const scan = await MonitoringScan.create({
-      userId,
-      websiteId,
-      domain: website.domain,
-      scanStartedAt: new Date(),
-      scanStatus: 'running',
-      triggerType,
-      provider: providerId
-    });
+    let scan;
+    try {
+      scan = await MonitoringScan.create({
+        userId,
+        websiteId,
+        domain: website.domain,
+        scanStartedAt: new Date(),
+        scanStatus: 'running',
+        triggerType,
+        provider: providerId
+      });
+    } catch (createErr) {
+      await MonitoringSetting.updateOne({ _id: settings._id }, { $set: { isScanning: false } });
+      if (reservedSeo) {
+        try {
+          await usageService.releaseUsage(userId, 'seoAnalyses', 1);
+        } catch (releaseErr) {
+          console.error(
+            `[MonitoringService] Failed to release seoAnalyses reservation after scan init error for user ${userId}:`,
+            releaseErr
+          );
+          createErr.quotaReleaseError = releaseErr;
+          createErr.message = `${createErr.message} (quota release failed: ${releaseErr.message})`;
+        }
+      }
+      throw createErr;
+    }
 
     try {
       // 7. Fetch fresh backlinks from provider (or use mocked data for test suite)
       let freshLinks = [];
+      let fetchedFromCache = false;
+      let overview = null;
+
       if (Array.isArray(mockFreshLinks)) {
         freshLinks = mockFreshLinks;
       } else {
-        freshLinks = await seoService.fetchBacklinks(website.domain, { limit: 50 });
+        const rawLinksResult = await seoService.fetchBacklinks(website.domain, { limit: 50 });
+        if (Array.isArray(rawLinksResult)) {
+          freshLinks = rawLinksResult;
+        } else if (rawLinksResult && Array.isArray(rawLinksResult.links)) {
+          freshLinks = rawLinksResult.links;
+          fetchedFromCache = Boolean(rawLinksResult.cached);
+        }
 
         // Synchronize snapshot in background if available
         try {
-          const overview = await seoService.getOverview(website.domain);
+          overview = await seoService.getOverview(website.domain);
           if (overview && overview.data) {
-            await backlinkStorage.saveSnapshot({
+            await backlinkStorageService.saveSnapshot({
               userId,
               websiteId,
               domain: website.domain,
@@ -231,6 +321,12 @@ export class MonitoringService {
         } catch (snapshotErr) {
           // Snapshot fetch failure does not abort backlink scan
           console.warn('[MonitoringService] Snapshot sync notice:', snapshotErr.message);
+        }
+
+        // Avoid double-charging if provider results were served entirely from cache
+        if (reservedSeo && fetchedFromCache && (!overview || overview.cached === true)) {
+          await usageService.releaseUsage(userId, 'seoAnalyses', 1);
+          reservedSeo = false;
         }
       }
 
@@ -248,13 +344,21 @@ export class MonitoringService {
       let lostCount = 0;
       let changedCount = 0;
       const eventsToCreate = [];
+      let persistSummary = {
+        totalProcessed: 0,
+        upsertedCount: 0,
+        insertedCount: 0,
+        updatedCount: 0,
+        skippedDueToQuota: 0,
+        backlinkWarning: null
+      };
 
       if (isBaseline) {
         // --- BASELINE ESTABLISHMENT ---
-        // Save all fetched backlinks with status 'active'
+        // Save all fetched backlinks within backlinkRows quota with status 'active'
         // Crucial requirement: No new or lost backlink events generated on baseline scan!
         if (freshLinks.length > 0) {
-          await backlinkStorage.saveBacklinks({
+          persistSummary = await backlinkStorageService.persistBacklinksWithQuota({
             userId,
             websiteId,
             backlinksList: freshLinks,
@@ -268,7 +372,7 @@ export class MonitoringService {
         // --- SUBSEQUENT SCAN: DIFFERENTIAL COMPARISON ---
         const linkKey = (src, tgt) => `${(src || '').trim().toLowerCase()}||${(tgt || '').trim().toLowerCase()}`;
 
-        // Map existing links by source + target
+        // Snapshot pre-scan existing links by source + target before persistence updates them
         const existingMap = new Map();
         const activeExistingMap = new Map();
         for (const bl of existingBacklinks) {
@@ -286,13 +390,40 @@ export class MonitoringService {
           freshMap.set(key, fl);
         }
 
-        // 1. Detect NEW or RECOVERED backlinks
+        // Persist fresh links within backlinkRows quota BEFORE mutating lost statuses or creating events.
+        // Existing links always receive metadata/status updates at 0 quota even when quota is exhausted.
+        let persistedKeys = null;
+        if (freshLinks.length > 0) {
+          persistSummary = await backlinkStorageService.persistBacklinksWithQuota({
+            userId,
+            websiteId,
+            backlinksList: freshLinks,
+            provider: providerId
+          });
+
+          if (persistSummary.skippedDueToQuota > 0) {
+            const sourceUrls = Array.from(
+              new Set(freshLinks.map((f) => String(f?.sourceUrl || '').trim()).filter(Boolean))
+            );
+            const storedDocs = await Backlink.find(
+              { websiteId, sourceUrl: { $in: sourceUrls } },
+              'sourceUrl targetUrl'
+            ).lean();
+            persistedKeys = new Set(storedDocs.map((d) => linkKey(d.sourceUrl, d.targetUrl)));
+          }
+        }
+
+        // 1. Detect NEW or RECOVERED backlinks (only for links persisted in DB or recovered from 'lost')
         for (const [key, freshLink] of freshMap.entries()) {
           const existing = existingMap.get(key);
           const wasActive = activeExistingMap.has(key);
 
           if (!wasActive) {
-            // Either never existed or was previously marked lost
+            if (!existing && persistedKeys && !persistedKeys.has(key)) {
+              // New backlink skipped due to backlinkRows quota exhaustion; do not emit phantom alert
+              continue;
+            }
+            // Either persisted new backlink or recovered previously 'lost' backlink
             newCount++;
             eventsToCreate.push({
               userId,
@@ -383,25 +514,7 @@ export class MonitoringService {
           }
         }
 
-        // 4. Update / upsert fresh links to active status & refresh timestamps
-        if (freshLinks.length > 0) {
-          await backlinkStorage.saveBacklinks({
-            userId,
-            websiteId,
-            backlinksList: freshLinks,
-            provider: providerId
-          });
-          // Explicitly ensure status is active for all fresh links
-          await Backlink.updateMany(
-            {
-              websiteId,
-              sourceUrl: { $in: freshLinks.map((f) => f.sourceUrl.trim()) }
-            },
-            { $set: { status: 'active' } }
-          );
-        }
-
-        // 5. Save generated events
+        // 4. Save generated events
         if (eventsToCreate.length > 0) {
           await MonitoringEvent.insertMany(eventsToCreate);
         }
@@ -415,6 +528,14 @@ export class MonitoringService {
       scan.lostBacklinksCount = lostCount;
       scan.changedBacklinksCount = changedCount;
       scan.isBaseline = isBaseline;
+      scan.meta = {
+        ...(scan.meta || {}),
+        backlinksSaved: persistSummary.upsertedCount,
+        backlinksUpdated: persistSummary.updatedCount,
+        skippedDueToQuota: persistSummary.skippedDueToQuota,
+        backlinkWarning: persistSummary.backlinkWarning,
+        seoQuotaConsumed: reservedSeo ? 1 : 0
+      };
       await scan.save();
 
       // 10. Update Monitoring Settings
@@ -433,6 +554,11 @@ export class MonitoringService {
         summary: {
           isBaseline,
           backlinksChecked: freshLinks.length,
+          backlinksSaved: persistSummary.upsertedCount,
+          backlinksUpdated: persistSummary.updatedCount,
+          skippedDueToQuota: persistSummary.skippedDueToQuota,
+          backlinkWarning: persistSummary.backlinkWarning,
+          seoQuotaConsumed: reservedSeo ? 1 : 0,
           newBacklinksCount: newCount,
           lostBacklinksCount: lostCount,
           changedBacklinksCount: changedCount,
@@ -441,10 +567,26 @@ export class MonitoringService {
       };
     } catch (scanErr) {
       // 11. Handle failed scan safety:
-      // Never mark backlinks as lost if a scan fails!
+      // Rollback any manual seoAnalyses reservation and never mark backlinks as lost on scan error!
+      let seoReleaseError = null;
+      if (reservedSeo) {
+        try {
+          await usageService.releaseUsage(userId, 'seoAnalyses', 1);
+          reservedSeo = false;
+        } catch (releaseErr) {
+          seoReleaseError = releaseErr;
+          console.error(
+            `[MonitoringService] Failed to release seoAnalyses reservation after scan failure for user ${userId}:`,
+            releaseErr
+          );
+        }
+      }
+
       scan.scanStatus = 'failed';
       scan.scanCompletedAt = new Date();
-      scan.errorMessage = scanErr.message || 'Scan failed';
+      scan.errorMessage = seoReleaseError
+        ? `${scanErr.message || 'Scan failed'} | Quota release failed: ${seoReleaseError.message}`
+        : scanErr.message || 'Scan failed';
       await scan.save();
 
       if (triggerType === 'manual') {
@@ -452,6 +594,11 @@ export class MonitoringService {
       }
       settings.isScanning = false;
       await settings.save();
+
+      if (seoReleaseError) {
+        scanErr.quotaReleaseError = seoReleaseError;
+        scanErr.message = `${scanErr.message} (quota release failed: ${seoReleaseError.message})`;
+      }
 
       throw scanErr;
     }

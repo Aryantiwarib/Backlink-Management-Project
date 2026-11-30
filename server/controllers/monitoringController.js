@@ -98,6 +98,9 @@ export async function triggerScan(req, res, next) {
       ...result
     });
   } catch (err) {
+    if (err.code === 'QUOTA_EXCEEDED' && err.quota) {
+      return res.status(403).json(err.quota);
+    }
     if (err.code === 'SCAN_COOLDOWN') {
       return res.status(429).json({
         success: false,
