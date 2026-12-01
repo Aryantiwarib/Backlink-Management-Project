@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback } fr
 import { websiteService } from '../api/websiteService';
 import { useAuth } from './AuthContext';
 import { useToast } from './ToastContext';
+import { invalidateSubscriptionUsage } from '../utils/quotaErrors';
 
 const WebsiteContext = createContext(null);
 
@@ -50,6 +51,7 @@ export const WebsiteProvider = ({ children }) => {
       const res = await websiteService.createWebsite(formData);
       if (res && res.data) {
         addToast(`Website "${res.data.domain}" added successfully!`, 'success');
+        invalidateSubscriptionUsage();
         await fetchWebsites();
         return { success: true, data: res.data };
       }
@@ -57,7 +59,7 @@ export const WebsiteProvider = ({ children }) => {
     } catch (err) {
       const msg = err.data?.message || err.message || 'Failed to add website.';
       addToast(msg, 'error');
-      return { success: false, message: msg };
+      return { success: false, message: msg, error: err };
     }
   };
 
@@ -83,6 +85,7 @@ export const WebsiteProvider = ({ children }) => {
     try {
       const res = await websiteService.deleteWebsite(id);
       addToast(res.message || 'Website deleted.', 'info');
+      invalidateSubscriptionUsage();
       await fetchWebsites();
       return { success: true };
     } catch (err) {

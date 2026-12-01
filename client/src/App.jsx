@@ -20,6 +20,7 @@ import { OutreachEmailPage } from './pages/OutreachEmailPage';
 import { SeoToolsPage } from './pages/SeoToolsPage';
 import { AiAssistantPage } from './pages/AiAssistantPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
+import { SubscriptionPage } from './pages/SubscriptionPage';
 import { ComingSoonPage } from './pages/ComingSoonPage';
 import { LoginPage } from './pages/LoginPage';
 import { SignupPage } from './pages/SignupPage';
@@ -59,6 +60,8 @@ function App() {
                       <Route path="ai-assistant" element={<AiAssistantPage />} />
                       <Route path="analytics" element={<AnalyticsPage />} />
                       <Route path="reports" element={<AnalyticsPage />} />
+                      <Route path="subscription" element={<SubscriptionPage />} />
+                      <Route path="billing" element={<Navigate to="/subscription" replace />} />
                       <Route path="settings" element={<ComingSoonPage />} />
                     </Route>
                   </Route>

@@ -19,6 +19,8 @@ import {
 import { useWebsite } from '../context/WebsiteContext';
 import { useToast } from '../context/ToastContext';
 import { monitoringApi } from '../api/monitoringService';
+import { QuotaUpgradePrompt } from '../components/subscription/QuotaUpgradePrompt';
+import { invalidateSubscriptionUsage, parseQuotaOrFeatureError } from '../utils/quotaErrors';
 import { MonitoringSummaryCards } from '../components/monitoring/MonitoringSummaryCards';
 import { MonitoringControls } from '../components/monitoring/MonitoringControls';
 import { MonitoringEventsList } from '../components/monitoring/MonitoringEventsList';
@@ -43,6 +45,7 @@ export const BacklinkMonitoringPage = () => {
   const [scanning, setScanning] = useState(false);
   const [updatingSettings, setUpdatingSettings] = useState(false);
   const [cooldownRemaining, setCooldownRemaining] = useState(0);
+  const [quotaError, setQuotaError] = useState(null);
 
   const cooldownTimerRef = useRef(null);
 
@@ -128,6 +131,7 @@ export const BacklinkMonitoringPage = () => {
   const handleTriggerScan = async () => {
     if (!siteId || scanning || cooldownRemaining > 0) return;
     setScanning(true);
+    setQuotaError(null);
     try {
       const result = await monitoringApi.triggerScan(siteId);
       addToast(
@@ -140,6 +144,7 @@ export const BacklinkMonitoringPage = () => {
       );
       // Start 60s cooldown timer
       setCooldownRemaining(60);
+      invalidateSubscriptionUsage();
       // Refresh summary, events and scans via cache invalidation
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['monitoring-summary', siteId] }),
@@ -148,6 +153,9 @@ export const BacklinkMonitoringPage = () => {
         queryClient.invalidateQueries({ queryKey: ['dashboard', siteId] })
       ]);
     } catch (err) {
+      if (parseQuotaOrFeatureError(err).isQuotaOrFeatureError) {
+        setQuotaError(err);
+      }
       if (err.code === 'SCAN_COOLDOWN') {
         const remaining = err.remainingSeconds || 60;
         setCooldownRemaining(remaining);
@@ -287,6 +295,10 @@ export const BacklinkMonitoringPage = () => {
           </button>
         </div>
       </div>
+
+      {quotaError && (
+        <QuotaUpgradePrompt error={quotaError} onDismiss={() => setQuotaError(null)} />
+      )}
 
       {/* 1. Monitoring Summary Cards */}
       <MonitoringSummaryCards

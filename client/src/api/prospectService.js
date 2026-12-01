@@ -1,4 +1,5 @@
 import { API_BASE, getAuthHeaders } from '../config/api';
+import { createApiError } from '../utils/quotaErrors';
 
 /**
  * Link Prospecting & Discovery API Client
@@ -32,7 +33,7 @@ export const prospectApi = {
     });
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.message || 'Competitor discovery failed');
+      throw createApiError(data, res.status, 'Competitor discovery failed');
     }
     return data;
   },
@@ -86,7 +87,7 @@ export const prospectApi = {
     });
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.message || 'Failed to save prospect');
+      throw createApiError(data, res.status, 'Failed to save prospect');
     }
     return data;
   },
@@ -103,7 +104,7 @@ export const prospectApi = {
     });
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.message || 'Failed to bulk save prospects');
+      throw createApiError(data, res.status, 'Failed to bulk save prospects');
     }
     return data;
   },

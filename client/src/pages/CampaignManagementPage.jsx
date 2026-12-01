@@ -18,6 +18,7 @@ import {
 import { useWebsite } from '../context/WebsiteContext';
 import { useToast } from '../context/ToastContext';
 import { campaignApi } from '../api/campaignService';
+import { invalidateSubscriptionUsage } from '../utils/quotaErrors';
 import { CampaignDashboardCards } from '../components/campaigns/CampaignDashboardCards';
 import { CampaignCard } from '../components/campaigns/CampaignCard';
 import { CampaignTable } from '../components/campaigns/CampaignTable';
@@ -101,6 +102,7 @@ export const CampaignManagementPage = () => {
     queryClient.invalidateQueries({ queryKey: ['campaigns', siteId] });
     queryClient.invalidateQueries({ queryKey: ['campaign-stats', siteId] });
     queryClient.invalidateQueries({ queryKey: ['dashboard', siteId] });
+    invalidateSubscriptionUsage();
   };
 
   // Create Campaign

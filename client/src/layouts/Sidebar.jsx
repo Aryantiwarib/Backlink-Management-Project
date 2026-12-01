@@ -21,7 +21,8 @@ import {
   Plus,
   Rocket,
   Mail,
-  BarChart3
+  BarChart3,
+  CreditCard
 } from 'lucide-react';
 import { useDashboard } from '../context/DashboardContext';
 import { useAuth } from '../context/AuthContext';
@@ -97,6 +98,7 @@ export const Sidebar = () => {
     {
       group: 'SYSTEM',
       items: [
+        { label: 'Subscription & Billing', path: '/subscription', icon: CreditCard },
         { label: 'Settings', path: '/settings', icon: Settings }
       ]
     }

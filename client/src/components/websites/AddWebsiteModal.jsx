@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { X, Globe, Link2, FileText, AlertCircle, Loader2 } from 'lucide-react';
 import { useWebsite } from '../../context/WebsiteContext';
+import { QuotaUpgradePrompt } from '../subscription/QuotaUpgradePrompt';
+import { parseQuotaOrFeatureError } from '../../utils/quotaErrors';
 
 export const AddWebsiteModal = ({ isOpen, onClose, onWebsiteAdded }) => {
   const { addWebsite } = useWebsite();
@@ -11,6 +13,7 @@ export const AddWebsiteModal = ({ isOpen, onClose, onWebsiteAdded }) => {
   const [errors, setErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
   const [serverError, setServerError] = useState('');
+  const [quotaError, setQuotaError] = useState(null);
 
   if (!isOpen) return null;
 
@@ -39,6 +42,7 @@ export const AddWebsiteModal = ({ isOpen, onClose, onWebsiteAdded }) => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setServerError('');
+    setQuotaError(null);
 
     if (!validate()) return;
 
@@ -58,6 +62,8 @@ export const AddWebsiteModal = ({ isOpen, onClose, onWebsiteAdded }) => {
       if (onWebsiteAdded && res.data) {
         onWebsiteAdded(res.data);
       }
+    } else if (res.error && parseQuotaOrFeatureError(res.error).isQuotaOrFeatureError) {
+      setQuotaError(res.error);
     } else {
       setServerError(res.message || 'Failed to add website.');
     }
@@ -87,11 +93,15 @@ export const AddWebsiteModal = ({ isOpen, onClose, onWebsiteAdded }) => {
 
         {/* Form */}
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
-          {serverError && (
-            <div className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-400">
-              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
-              <span>{serverError}</span>
-            </div>
+          {quotaError ? (
+            <QuotaUpgradePrompt error={quotaError} compact onDismiss={() => setQuotaError(null)} />
+          ) : (
+            serverError && (
+              <div className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-400">
+                <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                <span>{serverError}</span>
+              </div>
+            )
           )}
 
           {/* Website Name */}

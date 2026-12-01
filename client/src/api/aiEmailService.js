@@ -1,4 +1,5 @@
 import { API_BASE, getAuthHeaders } from '../config/api';
+import { createApiError } from '../utils/quotaErrors';
 
 /**
  * AI Email Generation & Studio API Client
@@ -17,7 +18,7 @@ export const aiEmailApi = {
 
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.message || 'Failed to generate outreach email');
+      throw createApiError(data, res.status, 'Failed to generate outreach email');
     }
     return data;
   },

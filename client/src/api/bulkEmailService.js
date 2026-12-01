@@ -1,4 +1,5 @@
 import { API_BASE, getAuthHeaders } from '../config/api';
+import { createApiError } from '../utils/quotaErrors';
 
 /**
  * Bulk Email Automation API Service Client
@@ -17,7 +18,7 @@ export const bulkEmailApi = {
 
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.message || 'Failed to generate common email template');
+      throw createApiError(data, res.status, 'Failed to generate common email template');
     }
     return data;
   },
@@ -71,7 +72,7 @@ export const bulkEmailApi = {
 
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.message || 'Failed to send bulk outreach emails');
+      throw createApiError(data, res.status, 'Failed to send bulk outreach emails');
     }
     return data;
   },
@@ -89,7 +90,7 @@ export const bulkEmailApi = {
 
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.message || 'Failed to retry email dispatch');
+      throw createApiError(data, res.status, 'Failed to retry email dispatch');
     }
     return data;
   }

@@ -16,6 +16,9 @@ import {
 import { useWebsite } from '../context/WebsiteContext';
 import { useToast } from '../context/ToastContext';
 import { prospectApi } from '../api/prospectService';
+import { getAuthHeaders } from '../config/api';
+import { QuotaUpgradePrompt } from '../components/subscription/QuotaUpgradePrompt';
+import { invalidateSubscriptionUsage, parseQuotaOrFeatureError } from '../utils/quotaErrors';
 import { ProspectingSummaryCards } from '../components/prospecting/ProspectingSummaryCards';
 import { CompetitorDiscoveryForm } from '../components/prospecting/CompetitorDiscoveryForm';
 import { KeywordDiscoveryForm } from '../components/prospecting/KeywordDiscoveryForm';
@@ -50,6 +53,7 @@ export const LinkProspectingPage = () => {
   const [detailModalOpen, setDetailModalOpen] = useState(false);
   const [selectedProspect, setSelectedProspect] = useState(null);
   const [setupGuideOpen, setSetupGuideOpen] = useState(false);
+  const [quotaError, setQuotaError] = useState(null);
 
   // React Query: Prospect Stats (cached across navigations)
   const {
@@ -94,23 +98,29 @@ export const LinkProspectingPage = () => {
     queryClient.invalidateQueries({ queryKey: ['prospect-stats', siteId] });
     queryClient.invalidateQueries({ queryKey: ['campaign-assignments', siteId] });
     queryClient.invalidateQueries({ queryKey: ['campaigns', siteId] });
+    invalidateSubscriptionUsage();
   };
 
   // Trigger competitor discovery
   const handleCompetitorDiscover = async ({ competitorDomains, limit }) => {
     if (!activeWebsite?._id) return;
     setDiscoveryLoading(true);
+    setQuotaError(null);
     try {
       const result = await prospectApi.discoverCompetitors(activeWebsite._id, {
         competitorDomains,
         limit
       });
       setDiscoveredCandidates(result.prospects || []);
+      invalidateSubscriptionUsage();
       addToast(
         `Discovered ${result.totalDiscovered || 0} link opportunities from ${result.competitorsChecked} competitors.`,
         'success'
       );
     } catch (err) {
+      if (parseQuotaOrFeatureError(err).isQuotaOrFeatureError) {
+        setQuotaError(err);
+      }
       addToast(err.message || 'Discovery crawl failed', 'error');
     } finally {
       setDiscoveryLoading(false);
@@ -154,6 +164,9 @@ export const LinkProspectingPage = () => {
       );
       invalidateProspectData();
     } catch (err) {
+      if (parseQuotaOrFeatureError(err).isQuotaOrFeatureError) {
+        setQuotaError(err);
+      }
       addToast(err.message || 'Failed to save prospect', 'error');
     }
   };
@@ -161,6 +174,7 @@ export const LinkProspectingPage = () => {
   // Bulk save candidates
   const handleBulkSave = async (candidatesList) => {
     if (!siteId) return;
+    setQuotaError(null);
     try {
       const res = await prospectApi.bulkSaveProspects(siteId, candidatesList);
       addToast(`Saved ${res.savedCount} new prospects to your pipeline.`, 'success');
@@ -172,6 +186,9 @@ export const LinkProspectingPage = () => {
       );
       invalidateProspectData();
     } catch (err) {
+      if (parseQuotaOrFeatureError(err).isQuotaOrFeatureError) {
+        setQuotaError(err);
+      }
       addToast(err.message || 'Bulk save failed', 'error');
     }
   };
@@ -245,15 +262,45 @@ export const LinkProspectingPage = () => {
     invalidateProspectData();
   };
 
-  // Export CSV
-  const handleExportCsv = () => {
+  // Export CSV safely with quota/feature check
+  const handleExportCsv = async () => {
     if (!activeWebsite?._id) return;
+    setQuotaError(null);
     const url = prospectApi.getCsvExportUrl(activeWebsite._id, {
       search: savedFilters.search,
       status: savedFilters.status,
       source: savedFilters.source
     });
-    window.open(url, '_blank');
+    try {
+      const res = await fetch(url, {
+        credentials: 'include',
+        headers: getAuthHeaders()
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        const errObj = {
+          code: errData.code || errData.error,
+          data: errData,
+          message: errData.message || 'CSV export failed'
+        };
+        if (parseQuotaOrFeatureError(errObj).isQuotaOrFeatureError) {
+          setQuotaError(errObj);
+        }
+        addToast(errObj.message, 'warning');
+        return;
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = `prospects-${activeWebsite.domain || activeWebsite._id}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      addToast(err.message || 'CSV export failed', 'error');
+    }
   };
 
   // Empty state if no websites
@@ -330,6 +377,10 @@ export const LinkProspectingPage = () => {
           </button>
         </div>
       </div>
+
+      {quotaError && (
+        <QuotaUpgradePrompt error={quotaError} onDismiss={() => setQuotaError(null)} />
+      )}
 
       {/* Summary KPI Cards */}
       <ProspectingSummaryCards stats={stats} loading={statsLoading} />

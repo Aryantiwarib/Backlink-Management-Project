@@ -12,6 +12,8 @@ import {
   CheckCircle2,
   AlertCircle
 } from 'lucide-react';
+import { QuotaUpgradePrompt } from '../subscription/QuotaUpgradePrompt';
+import { parseQuotaOrFeatureError } from '../../utils/quotaErrors';
 
 const CAMPAIGN_TYPES = [
   'General Link Building',
@@ -70,12 +72,14 @@ export const CreateCampaignModal = ({ isOpen, onClose, onCreate }) => {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [quotaError, setQuotaError] = useState(null);
 
   if (!isOpen) return null;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    setQuotaError(null);
 
     if (!name.trim()) {
       setError('Campaign name is required.');
@@ -158,7 +162,11 @@ export const CreateCampaignModal = ({ isOpen, onClose, onCreate }) => {
       setActiveStep('basic');
       onClose();
     } catch (err) {
-      setError(err?.message || 'Failed to create campaign');
+      if (parseQuotaOrFeatureError(err).isQuotaOrFeatureError) {
+        setQuotaError(err);
+      } else {
+        setError(err?.message || 'Failed to create campaign');
+      }
     } finally {
       setLoading(false);
     }
@@ -229,11 +237,15 @@ export const CreateCampaignModal = ({ isOpen, onClose, onCreate }) => {
 
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-4 text-xs">
-          {error && (
-            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
-              <span>{error}</span>
-            </div>
+          {quotaError ? (
+            <QuotaUpgradePrompt error={quotaError} compact onDismiss={() => setQuotaError(null)} />
+          ) : (
+            error && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                <span>{error}</span>
+              </div>
+            )
           )}
 
           {/* STEP 1: BASIC INFORMATION */}

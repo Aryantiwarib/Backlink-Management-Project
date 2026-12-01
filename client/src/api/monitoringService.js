@@ -50,7 +50,8 @@ export const monitoringApi = {
     if (!res.ok) {
       const err = new Error(data.message || 'Failed to trigger scan');
       err.status = res.status;
-      err.code = data.code;
+      err.code = data.code || data.error;
+      err.data = data;
       err.remainingSeconds = data.remainingSeconds;
       throw err;
     }

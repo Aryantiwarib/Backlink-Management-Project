@@ -1,4 +1,5 @@
 import { API_BASE, getAuthHeaders } from '../config/api';
+import { createApiError } from '../utils/quotaErrors';
 
 /**
  * Campaign Management API Client (Phase 10)
@@ -55,7 +56,7 @@ export const campaignApi = {
     });
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.message || 'Failed to create campaign');
+      throw createApiError(data, res.status, 'Failed to create campaign');
     }
     return data.campaign;
   },

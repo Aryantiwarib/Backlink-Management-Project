@@ -23,6 +23,8 @@ import {
   ArrowRight
 } from 'lucide-react';
 import { bulkEmailApi } from '../../api/bulkEmailService';
+import { QuotaUpgradePrompt } from '../subscription/QuotaUpgradePrompt';
+import { invalidateSubscriptionUsage, parseQuotaOrFeatureError } from '../../utils/quotaErrors';
 
 const PURPOSES = [
   'Backlink Request',
@@ -136,6 +138,7 @@ export const GenerateMailModal = ({
   const [sendProgress, setSendProgress] = useState(null); // { sentCount, failedCount, duplicateCount, total, results }
   const [retryingId, setRetryingId] = useState(null);
   const [errorMessage, setErrorMessage] = useState('');
+  const [quotaError, setQuotaError] = useState(null);
 
   const bodyInputRef = useRef(null);
 
@@ -156,6 +159,7 @@ export const GenerateMailModal = ({
   const handleGenerateTemplate = async () => {
     setGenerating(true);
     setErrorMessage('');
+    setQuotaError(null);
     try {
       const res = await bulkEmailApi.generateTemplate({
         purpose,
@@ -177,8 +181,13 @@ export const GenerateMailModal = ({
 
       setSubjectTemplate(res.template.subject);
       setBodyTemplate(res.template.body);
+      invalidateSubscriptionUsage();
     } catch (err) {
-      setErrorMessage(err.message || 'Failed to generate common email template');
+      if (parseQuotaOrFeatureError(err).isQuotaOrFeatureError) {
+        setQuotaError(err);
+      } else {
+        setErrorMessage(err.message || 'Failed to generate common email template');
+      }
     } finally {
       setGenerating(false);
     }
@@ -332,6 +341,7 @@ export const GenerateMailModal = ({
     setConfirmSendOpen(false);
     setSending(true);
     setErrorMessage('');
+    setQuotaError(null);
 
     try {
       // Build effective prospects list with any inline edited recipient emails & custom per-recipient copies
@@ -352,9 +362,14 @@ export const GenerateMailModal = ({
       });
 
       setSendProgress(res);
+      invalidateSubscriptionUsage();
       if (onEmailsSent) onEmailsSent(res);
     } catch (err) {
-      setErrorMessage(err.message || 'Failed to dispatch bulk outreach emails');
+      if (parseQuotaOrFeatureError(err).isQuotaOrFeatureError) {
+        setQuotaError(err);
+      } else {
+        setErrorMessage(err.message || 'Failed to dispatch bulk outreach emails');
+      }
     } finally {
       setSending(false);
     }
@@ -466,20 +481,26 @@ export const GenerateMailModal = ({
           </button>
         </div>
 
-        {/* ERROR NOTIFICATION BANNER */}
-        {errorMessage && (
-          <div className="px-5 py-3 bg-rose-500/10 border-b border-rose-500/20 flex items-center justify-between text-xs text-rose-300">
-            <div className="flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-              <span>{errorMessage}</span>
-            </div>
-            <button
-              onClick={() => setErrorMessage('')}
-              className="text-rose-400 hover:text-rose-200 underline text-[11px]"
-            >
-              Dismiss
-            </button>
+        {/* ERROR / QUOTA NOTIFICATION BANNER */}
+        {quotaError ? (
+          <div className="px-5 py-3 border-b border-white/[0.06]">
+            <QuotaUpgradePrompt error={quotaError} compact onDismiss={() => setQuotaError(null)} />
           </div>
+        ) : (
+          errorMessage && (
+            <div className="px-5 py-3 bg-rose-500/10 border-b border-rose-500/20 flex items-center justify-between text-xs text-rose-300">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{errorMessage}</span>
+              </div>
+              <button
+                onClick={() => setErrorMessage('')}
+                className="text-rose-400 hover:text-rose-200 underline text-[11px]"
+              >
+                Dismiss
+              </button>
+            </div>
+          )
         )}
 
         {/* NAVIGATION TABS */}

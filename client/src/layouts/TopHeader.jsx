@@ -14,7 +14,8 @@ import {
   LogOut,
   ExternalLink,
   Sparkles,
-  Plus
+  Plus,
+  CreditCard
 } from 'lucide-react';
 import { useDashboard } from '../context/DashboardContext';
 import { useAuth } from '../context/AuthContext';
@@ -109,6 +110,9 @@ export const TopHeader = () => {
       case '/assistant':
       case '/ai-assistant':
         return { section: 'AI Intelligence', page: 'AI SEO Assistant' };
+      case '/subscription':
+      case '/billing':
+        return { section: 'System', page: 'Subscription & Billing' };
       case '/settings':
         return { section: 'System', page: 'Settings' };
       default:
@@ -436,6 +440,16 @@ export const TopHeader = () => {
               >
                 <User className="w-3.5 h-3.5" />
                 <span>Account Profile</span>
+              </button>
+              <button
+                onClick={() => {
+                  setProfileDropdownOpen(false);
+                  navigate('/subscription');
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-text-secondary hover:text-emerald-400 hover:bg-emerald-500/10 transition-colors text-left"
+              >
+                <CreditCard className="w-3.5 h-3.5" />
+                <span>Subscription & Billing</span>
               </button>
               <button
                 onClick={() => setProfileDropdownOpen(false)}

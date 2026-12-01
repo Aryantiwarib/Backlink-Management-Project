@@ -30,6 +30,8 @@ import { seoService } from '../api/seoService';
 import { backlinkService } from '../api/backlinkService';
 import { useWebsite } from '../context/WebsiteContext';
 import { useToast } from '../context/ToastContext';
+import { QuotaUpgradePrompt } from '../components/subscription/QuotaUpgradePrompt';
+import { invalidateSubscriptionUsage, parseQuotaOrFeatureError } from '../utils/quotaErrors';
 
 export const SeoToolsPage = () => {
   const { websites, activeWebsite, switchActiveWebsite } = useWebsite();
@@ -216,6 +218,7 @@ export const SeoToolsPage = () => {
       }
 
       // Refresh snapshot and backlinks from MongoDB
+      invalidateSubscriptionUsage();
       await Promise.all([
         loadLatestSnapshot(),
         loadSavedBacklinks(1, backlinkSearch, backlinkFilter)
@@ -547,19 +550,22 @@ export const SeoToolsPage = () => {
       )}
 
       {/* Error Feedback Display */}
-      {errorInfo && (
-        <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-300 space-y-1 text-xs">
-          <div className="flex items-center gap-2 font-semibold">
-            <XCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
-            <span>{errorInfo.message}</span>
+      {errorInfo &&
+        (parseQuotaOrFeatureError(errorInfo).isQuotaOrFeatureError ? (
+          <QuotaUpgradePrompt error={errorInfo} onDismiss={() => setErrorInfo(null)} />
+        ) : (
+          <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-300 space-y-1 text-xs">
+            <div className="flex items-center gap-2 font-semibold">
+              <XCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+              <span>{errorInfo.message}</span>
+            </div>
+            {errorInfo.code && (
+              <p className="text-[11px] text-rose-300/80 font-mono pl-6">
+                Error Code: {errorInfo.code}
+              </p>
+            )}
           </div>
-          {errorInfo.code && (
-            <p className="text-[11px] text-rose-300/80 font-mono pl-6">
-              Error Code: {errorInfo.code}
-            </p>
-          )}
-        </div>
-      )}
+        ))}
 
       {/* SEO Metrics Display (Live or Loaded) */}
       {(seoData && seoData.data) || latestSnapshot ? (

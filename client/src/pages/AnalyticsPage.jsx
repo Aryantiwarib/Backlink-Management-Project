@@ -21,6 +21,8 @@ import { ProspectAnalyticsTab } from '../components/analytics/ProspectAnalyticsT
 import { OutreachAnalyticsTab } from '../components/analytics/OutreachAnalyticsTab';
 import { SeoInsightsSection } from '../components/analytics/SeoInsightsSection';
 import { ExecutiveReportModal } from '../components/analytics/ExecutiveReportModal';
+import { QuotaUpgradePrompt } from '../components/subscription/QuotaUpgradePrompt';
+import { parseQuotaOrFeatureError } from '../utils/quotaErrors';
 import { downloadAnalyticsCsv } from '../utils/exportAnalytics';
 
 const TABS = [
@@ -41,6 +43,7 @@ export const AnalyticsPage = () => {
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
   const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [featurePromptError, setFeaturePromptError] = useState(null);
 
   const activeSiteId = activeWebsite?._id || activeWebsite?.id;
 
@@ -118,24 +121,28 @@ export const AnalyticsPage = () => {
   const {
     data: insightsData,
     isLoading: loadingInsights,
+    error: insightsError,
     refetch: refetchInsights
   } = useQuery({
     queryKey: ['analytics', 'insights', activeSiteId, dateRange, customStart, customEnd],
     queryFn: () => analyticsService.getInsights(activeSiteId, queryOptions),
     enabled: Boolean(activeSiteId) && (activeTab === 'insights' || activeTab === 'overview'),
-    staleTime: 1000 * 60 * 2
+    staleTime: 1000 * 60 * 2,
+    retry: false
   });
 
   // 7. Full Executive Report Query (for modal and CSV export)
   const {
     data: reportData,
     isLoading: loadingReport,
+    error: reportError,
     refetch: refetchReport
   } = useQuery({
     queryKey: ['analytics', 'report', activeSiteId, dateRange, customStart, customEnd],
     queryFn: () => analyticsService.getReport(activeSiteId, queryOptions),
     enabled: Boolean(activeSiteId),
-    staleTime: 1000 * 60 * 2
+    staleTime: 1000 * 60 * 2,
+    retry: false
   });
 
   const handleRefreshAll = () => {
@@ -150,6 +157,11 @@ export const AnalyticsPage = () => {
   };
 
   const handleExportCsv = () => {
+    if (reportError && parseQuotaOrFeatureError(reportError).isQuotaOrFeatureError) {
+      setFeaturePromptError(reportError);
+      addToast(reportError.message || 'CSV export requires a higher plan.', 'warning');
+      return;
+    }
     if (reportData) {
       downloadAnalyticsCsv(reportData);
       addToast('Exported analytics CSV report.', 'success');
@@ -159,6 +171,15 @@ export const AnalyticsPage = () => {
       window.open(url, '_blank');
       addToast('Downloading CSV report from server...', 'info');
     }
+  };
+
+  const handleOpenReportModal = () => {
+    if (reportError && parseQuotaOrFeatureError(reportError).isQuotaOrFeatureError) {
+      setFeaturePromptError(reportError);
+      addToast(reportError.message || 'Executive PDF Report requires Growth or Agency.', 'warning');
+      return;
+    }
+    setReportModalOpen(true);
   };
 
   return (
@@ -173,9 +194,16 @@ export const AnalyticsPage = () => {
         setCustomEnd={setCustomEnd}
         onRefresh={handleRefreshAll}
         isRefreshing={fetchingOverview}
-        onOpenReport={() => setReportModalOpen(true)}
+        onOpenReport={handleOpenReportModal}
         onExportCsv={handleExportCsv}
       />
+
+      {featurePromptError && (
+        <QuotaUpgradePrompt
+          error={featurePromptError}
+          onDismiss={() => setFeaturePromptError(null)}
+        />
+      )}
 
       {/* Navigation Tabs */}
       <div className="flex items-center gap-2 border-b border-white/[0.06] pb-2 overflow-x-auto">
@@ -216,7 +244,11 @@ export const AnalyticsPage = () => {
             <div className="space-y-8">
               <AnalyticsOverviewTab overviewData={overviewData} onSelectTab={setActiveTab} />
               <div className="pt-6 border-t border-white/[0.06]">
-                <SeoInsightsSection insightsData={insightsData} />
+                {insightsError && parseQuotaOrFeatureError(insightsError).isQuotaOrFeatureError ? (
+                  <QuotaUpgradePrompt error={insightsError} />
+                ) : (
+                  <SeoInsightsSection insightsData={insightsData} />
+                )}
               </div>
             </div>
           )}
@@ -237,9 +269,12 @@ export const AnalyticsPage = () => {
             <OutreachAnalyticsTab outreachData={outreachData} />
           )}
 
-          {activeTab === 'insights' && (
-            <SeoInsightsSection insightsData={insightsData} />
-          )}
+          {activeTab === 'insights' &&
+            (insightsError && parseQuotaOrFeatureError(insightsError).isQuotaOrFeatureError ? (
+              <QuotaUpgradePrompt error={insightsError} />
+            ) : (
+              <SeoInsightsSection insightsData={insightsData} />
+            ))}
         </div>
       )}
 
