@@ -1,19 +1,30 @@
-import React, { useState, useEffect } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CreditCard, RefreshCw, AlertCircle, Loader2 } from 'lucide-react';
 import { subscriptionService } from '../api/subscriptionService';
 import { useToast } from '../context/ToastContext';
+import { useAuth } from '../context/AuthContext';
+import { invalidateSubscriptionUsage } from '../utils/quotaErrors';
 import { CurrentSubscriptionOverview } from '../components/subscription/CurrentSubscriptionOverview';
 import { UsageDashboard } from '../components/subscription/UsageDashboard';
 import { PricingPlansSection } from '../components/subscription/PricingPlansSection';
 import { PlanComparisonTable } from '../components/subscription/PlanComparisonTable';
 import { PlanSelectionModal } from '../components/subscription/PlanSelectionModal';
+import { CancelSubscriptionModal } from '../components/subscription/CancelSubscriptionModal';
+import { BillingHistoryTable } from '../components/subscription/BillingHistoryTable';
 
 export const SubscriptionPage = () => {
   const { addToast } = useToast();
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+
   const [billingCycle, setBillingCycle] = useState('monthly');
   const [cycleInitialized, setCycleInitialized] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState(null);
+  const [cancelModalOpen, setCancelModalOpen] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState(null);
+  const [reconciling, setReconciling] = useState(false);
 
   const {
     data: summary,
@@ -39,6 +50,18 @@ export const SubscriptionPage = () => {
     staleTime: 1000 * 60 * 10
   });
 
+  const {
+    data: billingHistory = [],
+    isLoading: loadingHistory,
+    isFetching: fetchingHistory,
+    error: historyError,
+    refetch: refetchHistory
+  } = useQuery({
+    queryKey: ['subscription', 'billing-history'],
+    queryFn: () => subscriptionService.getBillingHistory(),
+    staleTime: 1000 * 60
+  });
+
   useEffect(() => {
     if (!cycleInitialized && summary?.subscription?.billingCycle) {
       if (summary.subscription.billingCycle === 'annual') {
@@ -48,9 +71,50 @@ export const SubscriptionPage = () => {
     }
   }, [summary, cycleInitialized]);
 
+  const syncAllSubscriptionData = useCallback(async () => {
+    invalidateSubscriptionUsage(queryClient);
+    await Promise.all([refetchSummary(), refetchHistory()]);
+  }, [queryClient, refetchSummary, refetchHistory]);
+
   const handleRefresh = () => {
     refetchSummary();
     refetchPlans();
+    refetchHistory();
+  };
+
+  const handleReconcilePending = async () => {
+    setReconciling(true);
+    try {
+      const res = await subscriptionService.reconcileSubscription();
+      await syncAllSubscriptionData();
+      if (res.activated) {
+        addToast('Subscription payment confirmed and plan activated!', 'success');
+      } else {
+        addToast(
+          'Checked with Razorpay — payment confirmation is still pending.',
+          'info'
+        );
+      }
+    } catch (err) {
+      addToast(err.message || 'Unable to sync Razorpay subscription status.', 'error');
+    } finally {
+      setReconciling(false);
+    }
+  };
+
+  const handleConfirmCancel = async ({ cancelAtPeriodEnd, reason }) => {
+    setIsCancelling(true);
+    setCancelError(null);
+    try {
+      const res = await subscriptionService.cancelSubscription({ cancelAtPeriodEnd, reason });
+      await syncAllSubscriptionData();
+      setCancelModalOpen(false);
+      addToast(res.message || 'Subscription cancellation updated.', 'success');
+    } catch (err) {
+      setCancelError(err);
+    } finally {
+      setIsCancelling(false);
+    }
   };
 
   const handleScrollToPlans = () => {
@@ -75,7 +139,7 @@ export const SubscriptionPage = () => {
         }
       : null);
 
-  const isRefreshing = fetchingSummary || fetchingPlans;
+  const isRefreshing = fetchingSummary || fetchingPlans || fetchingHistory;
 
   return (
     <div className="space-y-6">
@@ -94,7 +158,7 @@ export const SubscriptionPage = () => {
             </h1>
           </div>
           <p className="text-xs text-text-muted mt-1">
-            Monitor live quota usage across workspaces and compare available LINKORA subscription tiers.
+            Monitor live quota usage across workspaces, manage Razorpay billing, and switch plans.
           </p>
         </div>
 
@@ -136,6 +200,12 @@ export const SubscriptionPage = () => {
           summary={summary}
           plans={plans}
           onUpgradeClick={handleScrollToPlans}
+          onCancelClick={() => {
+            setCancelError(null);
+            setCancelModalOpen(true);
+          }}
+          onReconcileClick={handleReconcilePending}
+          reconciling={reconciling}
         />
       )}
 
@@ -178,14 +248,43 @@ export const SubscriptionPage = () => {
         </>
       )}
 
-      {/* Upgrade / Plan Selection Modal */}
+      {/* Billing & Payment History Table */}
+      <BillingHistoryTable
+        transactions={billingHistory}
+        loading={loadingHistory}
+        fetching={fetchingHistory}
+        error={historyError}
+        onRefresh={() => refetchHistory()}
+      />
+
+      {/* Upgrade / Plan Selection & Razorpay Checkout Modal */}
       <PlanSelectionModal
         isOpen={Boolean(selectedPlan)}
         onClose={() => setSelectedPlan(null)}
         selectedPlan={selectedPlan}
         currentPlan={currentPlanFull}
         billingCycle={billingCycle}
-        onComingSoonAcknowledge={(msg) => addToast(msg, 'info')}
+        user={user}
+        paymentGateway={summary?.paymentGateway}
+        onSubscriptionUpdated={syncAllSubscriptionData}
+        onCancelCurrentPaidClick={() => {
+          setCancelError(null);
+          setCancelModalOpen(true);
+        }}
+      />
+
+      {/* Cancellation Confirmation Modal */}
+      <CancelSubscriptionModal
+        isOpen={cancelModalOpen}
+        onClose={() => {
+          if (!isCancelling) {
+            setCancelModalOpen(false);
+          }
+        }}
+        subscriptionSummary={summary}
+        onConfirmCancel={handleConfirmCancel}
+        isCancelling={isCancelling}
+        error={cancelError}
       />
     </div>
   );

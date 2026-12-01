@@ -1317,12 +1317,46 @@ export class UsageService {
         price: plan.pricing
       },
       subscription: {
+        subscribedPlan: subscription.plan,
         status: subscription.status,
         billingCycle: subscription.billingCycle,
         currentPeriodStart: subscription.currentPeriodStart,
         currentPeriodEnd: subscription.currentPeriodEnd,
         cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
-        gateway: subscription.gateway
+        gateway: subscription.gateway,
+        gatewaySubscriptionId: subscription.gatewaySubscriptionId || null,
+        paymentStatus: subscription.paymentStatus || 'none',
+        billingWarning: subscription.billingWarning || null,
+        lastPayment: subscription.lastPayment?.paymentId
+          ? {
+              paymentId: subscription.lastPayment.paymentId,
+              amountPaise: subscription.lastPayment.amountPaise,
+              currency: subscription.lastPayment.currency || 'INR',
+              status: subscription.lastPayment.status,
+              paidAt: subscription.lastPayment.paidAt,
+              invoiceId: subscription.lastPayment.invoiceId || null
+            }
+          : null,
+        cancellation: subscription.cancellation?.requestedAt
+          ? {
+              requestedAt: subscription.cancellation.requestedAt,
+              effectiveAt: subscription.cancellation.effectiveAt,
+              cancelAtPeriodEnd: Boolean(subscription.cancellation.cancelAtPeriodEnd)
+            }
+          : null,
+        pendingCheckout:
+          subscription.pendingCheckout?.razorpaySubscriptionId &&
+          subscription.pendingCheckout.status !== 'none'
+            ? {
+                plan: subscription.pendingCheckout.plan,
+                billingCycle: subscription.pendingCheckout.billingCycle,
+                razorpaySubscriptionId: subscription.pendingCheckout.razorpaySubscriptionId,
+                expectedAmountPaise: subscription.pendingCheckout.expectedAmountPaise,
+                currency: subscription.pendingCheckout.currency || 'INR',
+                status: subscription.pendingCheckout.status,
+                updatedAt: subscription.pendingCheckout.updatedAt
+              }
+            : null
       },
       period: {
         start: period.start,

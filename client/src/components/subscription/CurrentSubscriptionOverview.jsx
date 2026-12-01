@@ -5,7 +5,10 @@ import {
   Calendar,
   ShieldCheck,
   ArrowUpRight,
-  Clock
+  Clock,
+  AlertTriangle,
+  RefreshCw,
+  Ban
 } from 'lucide-react';
 import { formatDateSafe, formatInr } from '../../utils/quotaErrors';
 
@@ -13,6 +16,8 @@ const STATUS_STYLES = {
   active: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
   pending: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
   past_due: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+  paused: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+  halted: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
   cancelled: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
   expired: 'bg-rose-500/15 text-rose-400 border-rose-500/30'
 };
@@ -20,18 +25,27 @@ const STATUS_STYLES = {
 export const CurrentSubscriptionOverview = ({
   summary,
   plans = [],
-  onUpgradeClick
+  onUpgradeClick,
+  onCancelClick,
+  onReconcileClick,
+  reconciling = false
 }) => {
   if (!summary) return null;
 
   const { plan, subscription, period, features } = summary;
   const planId = (plan?.id || 'free').toLowerCase();
+  const subscribedPlanId = (subscription?.subscribedPlan || planId).toLowerCase();
   const matchedPlan = plans.find((p) => p.id === planId);
   const status = (subscription?.status || 'active').toLowerCase();
   const statusClass = STATUS_STYLES[status] || STATUS_STYLES.active;
+  const cancelAtPeriodEnd = Boolean(subscription?.cancelAtPeriodEnd);
+  const pendingCheckout = subscription?.pendingCheckout;
+  const billingWarning = subscription?.billingWarning;
+
+  const isFreeFallbackActive = subscribedPlanId !== 'free' && planId === 'free';
 
   const cycleLabel =
-    planId === 'free'
+    planId === 'free' && !isFreeFallbackActive
       ? 'Free Tier'
       : subscription?.billingCycle === 'annual'
         ? 'Annual Billing'
@@ -58,12 +72,89 @@ export const CurrentSubscriptionOverview = ({
   ];
 
   const isTopPlan = planId === 'agency';
+  const canCancelRecurring =
+    subscribedPlanId !== 'free' &&
+    subscription?.gateway === 'razorpay' &&
+    Boolean(subscription?.gatewaySubscriptionId) &&
+    ['active', 'pending', 'past_due', 'halted', 'paused'].includes(status);
 
   return (
     <section
       aria-label="Current Subscription Overview"
-      className="bg-[#15191E] border border-white/[0.07] rounded-2xl p-5 sm:p-6 shadow-card"
+      className="bg-[#15191E] border border-white/[0.07] rounded-2xl p-5 sm:p-6 shadow-card space-y-4"
     >
+      {/* Pending Checkout Awaiting Webhook Confirmation Banner (survives page refresh) */}
+      {pendingCheckout && ['authenticated', 'pending', 'created'].includes(pendingCheckout.status) && (
+        <div
+          role="status"
+          className="p-3.5 rounded-xl bg-amber-500/[0.08] border border-amber-500/25 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <Clock className="w-4 h-4 text-amber-300 flex-shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold text-amber-200">
+                {pendingCheckout.status === 'authenticated' || pendingCheckout.status === 'pending'
+                  ? `Pending Razorpay Confirmation (${pendingCheckout.plan} • ${pendingCheckout.billingCycle})`
+                  : `Checkout Initiated (${pendingCheckout.plan} • ${pendingCheckout.billingCycle})`}
+              </div>
+              <p className="text-text-secondary mt-0.5">
+                {pendingCheckout.status === 'authenticated' || pendingCheckout.status === 'pending'
+                  ? 'Your authorization was received. Paid limits activate automatically once Razorpay confirms the charge.'
+                  : 'Complete checkout authorization to activate this subscription.'}
+              </p>
+            </div>
+          </div>
+          {onReconcileClick && (
+            <button
+              type="button"
+              onClick={onReconcileClick}
+              disabled={reconciling}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-semibold whitespace-nowrap transition-colors self-start sm:self-auto disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${reconciling ? 'animate-spin' : ''}`} />
+              <span>{reconciling ? 'Checking...' : 'Check Status'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Halted / Past Due / Billing Warning Banner */}
+      {(billingWarning || ['halted', 'past_due', 'paused'].includes(status)) && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs flex items-start gap-2.5 text-rose-200"
+        >
+          <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5" />
+          <div>
+            <div className="font-semibold capitalize">
+              Subscription {status.replace('_', ' ')} — Action Needed
+            </div>
+            <p className="text-rose-200/90 mt-0.5 leading-relaxed">
+              {billingWarning ||
+                'Your recurring payment could not be processed. Free plan quotas apply while your workspace data remains preserved.'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Scheduled Cancellation Notice */}
+      {cancelAtPeriodEnd && status === 'active' && (
+        <div
+          role="status"
+          className="p-3.5 rounded-xl bg-amber-500/[0.08] border border-amber-500/25 text-xs flex items-start gap-2.5 text-amber-200"
+        >
+          <Ban className="w-4 h-4 text-amber-300 flex-shrink-0 mt-0.5" />
+          <div>
+            <div className="font-semibold">Cancellation Scheduled for Period End</div>
+            <p className="text-text-secondary mt-0.5">
+              Your {plan?.name} benefits remain active until{' '}
+              <span className="font-mono text-text-primary">{endDate || 'period end'}</span>, then
+              your account will revert to Free limits without deleting any data.
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-6">
         {/* Left: Active Plan Summary */}
         <div className="space-y-4 flex-1">
@@ -77,6 +168,11 @@ export const CurrentSubscriptionOverview = ({
             >
               {status.replace('_', ' ')}
             </span>
+            {cancelAtPeriodEnd && (
+              <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                Cancels at Period End
+              </span>
+            )}
             {cycleLabel && (
               <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#101318] text-text-secondary border border-white/[0.08]">
                 {cycleLabel}
@@ -94,6 +190,12 @@ export const CurrentSubscriptionOverview = ({
                   {formatInr(displayedPrice)}
                   {planId !== 'free' &&
                     (subscription?.billingCycle === 'annual' ? ' / year' : ' / month')}
+                </span>
+              )}
+              {isFreeFallbackActive && (
+                <span className="text-xs text-rose-300 font-medium">
+                  (Free fallback active — previous {subscribedPlanId} subscription is{' '}
+                  {status.replace('_', ' ')})
                 </span>
               )}
             </div>
@@ -118,7 +220,11 @@ export const CurrentSubscriptionOverview = ({
                 <div className="flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-emerald-400" />
                   <span className="text-text-muted">
-                    {planId === 'free' ? 'Monthly Quota Resets:' : 'Period End:'}
+                    {planId === 'free'
+                      ? 'Monthly Quota Resets:'
+                      : cancelAtPeriodEnd
+                        ? 'Access Ends:'
+                        : 'Renews / Period End:'}
                   </span>
                   <span className="font-mono text-text-primary">{endDate}</span>
                 </div>
@@ -153,8 +259,8 @@ export const CurrentSubscriptionOverview = ({
           </div>
         </div>
 
-        {/* Right: Upgrade Action */}
-        <div className="flex flex-col sm:flex-row lg:flex-col items-stretch sm:items-center lg:items-end justify-between gap-3 pt-4 lg:pt-0 border-t lg:border-t-0 lg:border-l border-white/[0.06] lg:pl-6 lg:min-w-[220px]">
+        {/* Right: Upgrade & Cancel Actions */}
+        <div className="flex flex-col sm:flex-row lg:flex-col items-stretch sm:items-center lg:items-end justify-between gap-3 pt-4 lg:pt-0 border-t lg:border-t-0 lg:border-l border-white/[0.06] lg:pl-6 lg:min-w-[230px]">
           <div className="text-left lg:text-right">
             <div className="text-xs font-semibold text-text-primary">
               {isTopPlan ? 'Highest Plan Active' : 'Need Higher Capacity?'}
@@ -165,16 +271,27 @@ export const CurrentSubscriptionOverview = ({
                 : 'Compare paid plans below to increase websites, AI credits, and exports.'}
             </p>
           </div>
-          {!isTopPlan && (
-            <button
-              type="button"
-              onClick={onUpgradeClick}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-semibold text-xs transition-colors shadow-glow-brand whitespace-nowrap"
-            >
-              <span>Upgrade Plan</span>
-              <ArrowUpRight className="w-4 h-4" />
-            </button>
-          )}
+          <div className="flex flex-wrap items-center lg:flex-col lg:items-end gap-2">
+            {!isTopPlan && (
+              <button
+                type="button"
+                onClick={onUpgradeClick}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-semibold text-xs transition-colors shadow-glow-brand whitespace-nowrap"
+              >
+                <span>Upgrade Plan</span>
+                <ArrowUpRight className="w-4 h-4" />
+              </button>
+            )}
+            {canCancelRecurring && onCancelClick && (
+              <button
+                type="button"
+                onClick={onCancelClick}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#101318] hover:bg-rose-500/10 border border-white/[0.08] hover:border-rose-500/30 text-text-secondary hover:text-rose-300 font-medium text-xs transition-colors whitespace-nowrap"
+              >
+                <span>Cancel Subscription</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </section>

@@ -154,18 +154,22 @@ export class SubscriptionService {
 
     const now = new Date();
     const isExpired = subscription.currentPeriodEnd && new Date(subscription.currentPeriodEnd) <= now;
-    const isPastDueOrCancelled = [
+    const isNonEntitledStatus = [
       SUBSCRIPTION_STATUSES.EXPIRED,
       SUBSCRIPTION_STATUSES.CANCELLED,
-      SUBSCRIPTION_STATUSES.PAST_DUE
+      SUBSCRIPTION_STATUSES.PAST_DUE,
+      SUBSCRIPTION_STATUSES.HALTED,
+      SUBSCRIPTION_STATUSES.PAUSED
     ].includes(subscription.status);
 
-    if (subscription.plan !== PLAN_KEYS.FREE && (isExpired || isPastDueOrCancelled)) {
+    if (subscription.plan !== PLAN_KEYS.FREE && (isExpired || isNonEntitledStatus)) {
       return {
         plan: getPlan(PLAN_KEYS.FREE),
         subscription,
         isFreeFallback: true,
-        status: subscription.status
+        status: isExpired && subscription.status === SUBSCRIPTION_STATUSES.ACTIVE
+          ? SUBSCRIPTION_STATUSES.EXPIRED
+          : subscription.status
       };
     }
 

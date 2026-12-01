@@ -17,11 +17,15 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
   let vite;
   let quotaErrors;
   let subscriptionServiceMod;
+  let razorpayCheckoutMod;
+  let AuthProviderComp;
   let OverviewComp;
   let UsageComp;
   let PricingComp;
   let ComparisonComp;
   let SelectionModalComp;
+  let CancelModalComp;
+  let BillingHistoryComp;
   let UpgradePromptComp;
   let ToastProviderComp;
   let SubscriptionPageComp;
@@ -88,6 +92,8 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
 
     quotaErrors = await vite.ssrLoadModule('/src/utils/quotaErrors.js');
     subscriptionServiceMod = await vite.ssrLoadModule('/src/api/subscriptionService.js');
+    razorpayCheckoutMod = await vite.ssrLoadModule('/src/utils/razorpayCheckout.js');
+    ({ AuthProvider: AuthProviderComp } = await vite.ssrLoadModule('/src/context/AuthContext.jsx'));
     ({ CurrentSubscriptionOverview: OverviewComp } = await vite.ssrLoadModule(
       '/src/components/subscription/CurrentSubscriptionOverview.jsx'
     ));
@@ -102,6 +108,12 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
     ));
     ({ PlanSelectionModal: SelectionModalComp } = await vite.ssrLoadModule(
       '/src/components/subscription/PlanSelectionModal.jsx'
+    ));
+    ({ CancelSubscriptionModal: CancelModalComp } = await vite.ssrLoadModule(
+      '/src/components/subscription/CancelSubscriptionModal.jsx'
+    ));
+    ({ BillingHistoryTable: BillingHistoryComp } = await vite.ssrLoadModule(
+      '/src/components/subscription/BillingHistoryTable.jsx'
     ));
     ({ QuotaUpgradePrompt: UpgradePromptComp } = await vite.ssrLoadModule(
       '/src/components/subscription/QuotaUpgradePrompt.jsx'
@@ -296,7 +308,7 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
     }
   });
 
-  it('7. PlanSelectionModal presents price, billing cycle, plan diff, and payment-unavailable notice without mutating plan', () => {
+  it('7. PlanSelectionModal renders Razorpay checkout summary cleanly without coming-soon placeholder', () => {
     const modalHtml = renderToStaticMarkup(
       wrapProviders(
         React.createElement(SelectionModalComp, {
@@ -304,13 +316,15 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
           onClose: () => {},
           selectedPlan: PLANS.growth,
           currentPlan: PLANS.free,
-          billingCycle: 'annual'
+          billingCycle: 'annual',
+          paymentGateway: { checkoutConfigured: true, testMode: true }
         })
       )
     );
     assert.ok(modalHtml.includes('Selected Plan: Growth'));
     assert.ok(modalHtml.includes('₹9,588'));
-    assert.ok(modalHtml.includes('Payment Integration Unavailable'));
+    assert.ok(!modalHtml.includes('Payment Integration Unavailable'));
+    assert.ok(modalHtml.includes('Test Mode'));
     assert.ok(modalHtml.includes('Proceed to Checkout'));
     assert.ok(modalHtml.includes('CSV Export'));
     assert.ok(modalHtml.includes('Executive PDF Export'));
@@ -398,12 +412,28 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
     }
   });
 
-  it('10. SubscriptionPage renders hydrated overview, usage meters, pricing tiers, and comparison table cleanly', () => {
+  it('10. SubscriptionPage renders hydrated overview, usage meters, pricing tiers, comparison table, and billing history cleanly', () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } }
     });
     qc.setQueryData(['subscription', 'summary'], sampleFreeSummary);
     qc.setQueryData(['subscription', 'plans'], backendPlans);
+    qc.setQueryData(['subscription', 'billing-history'], [
+      {
+        id: 'tx_1',
+        internalPlan: 'growth',
+        planName: 'Growth',
+        billingCycle: 'monthly',
+        amountInr: 999,
+        currency: 'INR',
+        status: 'captured',
+        verified: true,
+        razorpayPaymentId: 'pay_test_101',
+        razorpaySubscriptionId: 'sub_test_101',
+        paidAt: '2026-12-01T00:00:00.000Z',
+        createdAt: '2026-12-01T00:00:00.000Z'
+      }
+    ]);
 
     const pageHtml = renderToStaticMarkup(
       React.createElement(
@@ -413,9 +443,13 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
           ToastProviderComp,
           null,
           React.createElement(
-            MemoryRouter,
-            { initialEntries: ['/subscription'] },
-            React.createElement(SubscriptionPageComp)
+            AuthProviderComp,
+            null,
+            React.createElement(
+              MemoryRouter,
+              { initialEntries: ['/subscription'] },
+              React.createElement(SubscriptionPageComp)
+            )
           )
         )
       )
@@ -425,7 +459,151 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
     assert.ok(pageHtml.includes('Usage &amp; Quota Consumption'));
     assert.ok(pageHtml.includes('Available Plans &amp; Pricing'));
     assert.ok(pageHtml.includes('Plan Comparison'));
+    assert.ok(pageHtml.includes('Billing &amp; Payment History'));
+    assert.ok(pageHtml.includes('pay_test_101'));
     assert.ok(pageHtml.includes('₹499'));
     assert.ok(pageHtml.includes('₹2,499'));
+  });
+
+  it('11. Overview, CancelModal, and BillingHistoryTable handle halted, period-end cancellation, and pending confirmation states', () => {
+    const haltedSummary = {
+      ...sampleFreeSummary,
+      plan: { id: 'free', name: 'Free', price: PLANS.free.pricing },
+      subscription: {
+        subscribedPlan: 'growth',
+        status: 'halted',
+        billingCycle: 'monthly',
+        gateway: 'razorpay',
+        gatewaySubscriptionId: 'sub_halted_1',
+        billingWarning: 'Subscription halted due to repeated payment failures.',
+        pendingCheckout: {
+          plan: 'growth',
+          billingCycle: 'monthly',
+          razorpaySubscriptionId: 'sub_pend_1',
+          status: 'authenticated'
+        }
+      }
+    };
+    const haltedHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(OverviewComp, {
+          summary: haltedSummary,
+          plans: backendPlans,
+          onUpgradeClick: () => {},
+          onCancelClick: () => {},
+          onReconcileClick: () => {}
+        })
+      )
+    );
+    assert.ok(haltedHtml.includes('Subscription halted due to repeated payment failures.'));
+    assert.ok(haltedHtml.includes('Pending Razorpay Confirmation'));
+    assert.ok(haltedHtml.includes('Check Status'));
+    assert.ok(haltedHtml.includes('Cancel Subscription'));
+
+    const cancelHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(CancelModalComp, {
+          isOpen: true,
+          onClose: () => {},
+          subscriptionSummary: {
+            plan: { id: 'growth', name: 'Growth' },
+            subscription: { currentPeriodEnd: '2026-12-31T00:00:00.000Z', cancelAtPeriodEnd: false }
+          },
+          onConfirmCancel: () => {}
+        })
+      )
+    );
+    assert.ok(cancelHtml.includes('Cancel Growth Subscription'));
+    assert.ok(cancelHtml.includes('Cancel at End of Billing Period'));
+    assert.ok(cancelHtml.includes('Cancel Immediately'));
+
+    const emptyHistoryHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(BillingHistoryComp, {
+          transactions: [],
+          loading: false
+        })
+      )
+    );
+    assert.ok(emptyHistoryHtml.includes('No subscription payments have been recorded'));
+  });
+
+  it('12. Razorpay checkout helper & subscriptionService handle dismissal, failure, pending confirmation, and no premature plan activation', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      // Simulate user dismissing Razorpay modal
+      razorpayCheckoutMod.setRazorpayCheckoutOpener(async () => ({ status: 'dismissed' }));
+      const dismissedOutcome = await razorpayCheckoutMod.openRazorpaySubscriptionCheckout({
+        keyId: 'rzp_test_123',
+        subscriptionId: 'sub_123',
+        planName: 'Growth',
+        billingCycle: 'monthly'
+      });
+      assert.equal(dismissedOutcome.status, 'dismissed');
+
+      // Simulate Razorpay payment failure inside modal
+      razorpayCheckoutMod.setRazorpayCheckoutOpener(async () => ({
+        status: 'failed',
+        error: { code: 'BAD_REQUEST_ERROR', description: 'Card declined by issuer' }
+      }));
+      const failedOutcome = await razorpayCheckoutMod.openRazorpaySubscriptionCheckout({
+        keyId: 'rzp_test_123',
+        subscriptionId: 'sub_123',
+        planName: 'Growth',
+        billingCycle: 'monthly'
+      });
+      assert.equal(failedOutcome.status, 'failed');
+      assert.equal(failedOutcome.error.description, 'Card declined by issuer');
+
+      // Simulate authorized payment whose backend verification reports state='pending' (delayed webhook)
+      let currentPlanSnapshot = 'free';
+      globalThis.fetch = async (url, init) => {
+        if (url.endsWith('/subscription/checkout')) {
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({
+              success: true,
+              data: { subscriptionId: 'sub_pend_1', keyId: 'rzp_test_123', status: 'created' }
+            })
+          };
+        }
+        if (url.endsWith('/subscription/verify')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              success: true,
+              data: {
+                verified: true,
+                activated: false,
+                state: 'pending',
+                subscriptionSummary: { plan: { id: currentPlanSnapshot } }
+              }
+            })
+          };
+        }
+        return { ok: false, status: 400, json: async () => ({ message: 'Unexpected call' }) };
+      };
+
+      const checkout = await subscriptionServiceMod.subscriptionService.createCheckout({
+        planId: 'growth',
+        billingCycle: 'monthly'
+      });
+      assert.equal(checkout.subscriptionId, 'sub_pend_1');
+
+      const verifyRes = await subscriptionServiceMod.subscriptionService.verifyPayment({
+        razorpay_payment_id: 'pay_pend_1',
+        razorpay_subscription_id: 'sub_pend_1',
+        razorpay_signature: 'sig_valid'
+      });
+      assert.equal(verifyRes.verified, true);
+      assert.equal(verifyRes.activated, false);
+      assert.equal(verifyRes.state, 'pending');
+      assert.equal(verifyRes.subscriptionSummary.plan.id, 'free');
+    } finally {
+      razorpayCheckoutMod.setRazorpayCheckoutOpener(null);
+      globalThis.fetch = origFetch;
+    }
   });
 });

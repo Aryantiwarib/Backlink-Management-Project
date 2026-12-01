@@ -19,6 +19,8 @@ export const SUBSCRIPTION_STATUSES = Object.freeze({
   ACTIVE: 'active',
   PENDING: 'pending',
   PAST_DUE: 'past_due',
+  HALTED: 'halted',
+  PAUSED: 'paused',
   CANCELLED: 'cancelled',
   EXPIRED: 'expired'
 });
@@ -236,6 +238,32 @@ export function getPlanFeature(planKey, featureKey) {
   const plan = getPlan(planKey);
   if (!plan || !plan.features) return null;
   return Object.prototype.hasOwnProperty.call(plan.features, featureKey) ? plan.features[featureKey] : null;
+}
+
+/**
+ * Derive authoritative billing amount in INR and paise (smallest INR currency unit)
+ * exclusively from backend PLANS configuration. Never trust client-supplied prices.
+ */
+export function getPlanPricePaise(planKey, billingCycle) {
+  if (!isValidPlan(planKey) || planKey.toLowerCase() === PLAN_KEYS.FREE) {
+    return null;
+  }
+  const normalizedCycle = typeof billingCycle === 'string' ? billingCycle.toLowerCase() : '';
+  if (![BILLING_CYCLES.MONTHLY, BILLING_CYCLES.ANNUAL].includes(normalizedCycle)) {
+    return null;
+  }
+
+  const plan = getPlan(planKey, false);
+  const amountInr = plan?.pricing?.[normalizedCycle];
+  if (typeof amountInr !== 'number' || !Number.isFinite(amountInr) || amountInr <= 0) {
+    return null;
+  }
+
+  return {
+    amountInr,
+    amountPaise: Math.round(amountInr * 100),
+    currency: plan.pricing.currency || 'INR'
+  };
 }
 
 export default PLANS;

@@ -30,7 +30,7 @@ const subscriptionSchema = new mongoose.Schema(
       type: String,
       enum: {
         values: Object.values(SUBSCRIPTION_STATUSES),
-        message: 'Invalid subscription status: {VALUE}. Must be one of active, pending, past_due, cancelled, expired.'
+        message: 'Invalid subscription status: {VALUE}. Must be one of active, pending, past_due, halted, paused, cancelled, expired.'
       },
       default: SUBSCRIPTION_STATUSES.ACTIVE,
       required: true,
@@ -81,7 +81,68 @@ const subscriptionSchema = new mongoose.Schema(
     gatewaySubscriptionId: {
       type: String,
       default: null,
+      trim: true,
+      index: true
+    },
+    razorpayPlanId: {
+      type: String,
+      default: null,
       trim: true
+    },
+    paymentStatus: {
+      type: String,
+      enum: [
+        'none',
+        'created',
+        'authenticated',
+        'authorized',
+        'captured',
+        'paid',
+        'pending',
+        'failed',
+        'halted',
+        'cancelled'
+      ],
+      default: 'none'
+    },
+    billingWarning: {
+      type: String,
+      default: null,
+      trim: true
+    },
+    lastPayment: {
+      paymentId: { type: String, default: null, trim: true },
+      amountPaise: { type: Number, default: null, min: 0 },
+      currency: { type: String, default: 'INR', trim: true },
+      status: { type: String, default: null, trim: true },
+      paidAt: { type: Date, default: null },
+      invoiceId: { type: String, default: null, trim: true }
+    },
+    cancellation: {
+      requestedAt: { type: Date, default: null },
+      effectiveAt: { type: Date, default: null },
+      cancelAtPeriodEnd: { type: Boolean, default: false },
+      reason: { type: String, default: null, trim: true, maxlength: 500 }
+    },
+    pendingCheckout: {
+      plan: { type: String, default: null, lowercase: true, trim: true },
+      billingCycle: { type: String, default: null, lowercase: true, trim: true },
+      razorpaySubscriptionId: { type: String, default: null, trim: true },
+      razorpayPlanId: { type: String, default: null, trim: true },
+      expectedAmountPaise: { type: Number, default: null, min: 0 },
+      currency: { type: String, default: 'INR', trim: true },
+      status: {
+        type: String,
+        enum: ['none', 'created', 'authenticated', 'pending', 'failed', 'cancelled'],
+        default: 'none'
+      },
+      razorpayPaymentId: { type: String, default: null, trim: true },
+      createdAt: { type: Date, default: null },
+      updatedAt: { type: Date, default: null }
+    },
+    lastEventAt: {
+      type: Date,
+      default: null
     },
     cumulativeUsage: {
       websites: {
@@ -122,6 +183,8 @@ const subscriptionSchema = new mongoose.Schema(
     timestamps: true
   }
 );
+
+subscriptionSchema.index({ 'pendingCheckout.razorpaySubscriptionId': 1 }, { sparse: true });
 
 // Pre-validation default for currentPeriodEnd if not explicitly provided
 subscriptionSchema.pre('validate', function () {

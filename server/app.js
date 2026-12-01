@@ -19,6 +19,7 @@ import assistantRoutes from './routes/assistantRoutes.js';
 import analyticsRoutes from './routes/analyticsRoutes.js';
 import aiEmailRoutes from './routes/aiEmailRoutes.js';
 import subscriptionRoutes from './routes/subscriptionRoutes.js';
+import webhookRoutes from './routes/webhookRoutes.js';
 import { ensureAuthenticated } from './middleware/authMiddleware.js';
 
 const app = express();
@@ -56,6 +57,9 @@ app.use(
     exposedHeaders: ['Set-Cookie']
   })
 );
+
+// Webhook route MUST be mounted before express.json() to preserve raw body bytes for HMAC signature verification
+app.use('/api/webhooks', webhookRoutes);
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
