@@ -13,3 +13,18 @@ export const authLimiter = rateLimit({
     message: 'Too many authentication attempts from this IP. Please try again after 15 minutes.'
   }
 });
+
+/**
+ * Rate limiter for discount token validation and redemption endpoints to prevent brute-force code guessing
+ */
+export const discountTokenLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    code: 'RATE_LIMIT_EXCEEDED',
+    message: 'Too many discount token attempts. Please wait a few minutes before trying again.'
+  }
+});

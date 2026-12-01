@@ -1,17 +1,25 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { CreditCard, RefreshCw, AlertCircle, Loader2 } from 'lucide-react';
+import { CreditCard, RefreshCw, AlertCircle, Loader2, Ticket } from 'lucide-react';
 import { subscriptionService } from '../api/subscriptionService';
+import { discountTokenService } from '../api/discountTokenService';
 import { useToast } from '../context/ToastContext';
 import { useAuth } from '../context/AuthContext';
-import { invalidateSubscriptionUsage } from '../utils/quotaErrors';
+import { invalidateSubscriptionUsage, formatDateSafe } from '../utils/quotaErrors';
 import { CurrentSubscriptionOverview } from '../components/subscription/CurrentSubscriptionOverview';
 import { UsageDashboard } from '../components/subscription/UsageDashboard';
 import { PricingPlansSection } from '../components/subscription/PricingPlansSection';
 import { PlanComparisonTable } from '../components/subscription/PlanComparisonTable';
+import { DiscountTokenRedemptionCard } from '../components/subscription/DiscountTokenRedemptionCard';
 import { PlanSelectionModal } from '../components/subscription/PlanSelectionModal';
 import { CancelSubscriptionModal } from '../components/subscription/CancelSubscriptionModal';
 import { BillingHistoryTable } from '../components/subscription/BillingHistoryTable';
+
+const REDEMPTION_BADGE = {
+  active: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+  expired: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+  revoked: 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+};
 
 export const SubscriptionPage = () => {
   const { addToast } = useToast();
@@ -62,6 +70,15 @@ export const SubscriptionPage = () => {
     staleTime: 1000 * 60
   });
 
+  const {
+    data: myRedemptions = [],
+    refetch: refetchRedemptions
+  } = useQuery({
+    queryKey: ['discount-tokens', 'my-redemptions'],
+    queryFn: () => discountTokenService.getMyRedemptions(),
+    staleTime: 1000 * 60
+  });
+
   useEffect(() => {
     if (!cycleInitialized && summary?.subscription?.billingCycle) {
       if (summary.subscription.billingCycle === 'annual') {
@@ -73,13 +90,15 @@ export const SubscriptionPage = () => {
 
   const syncAllSubscriptionData = useCallback(async () => {
     invalidateSubscriptionUsage(queryClient);
-    await Promise.all([refetchSummary(), refetchHistory()]);
-  }, [queryClient, refetchSummary, refetchHistory]);
+    queryClient.invalidateQueries({ queryKey: ['discount-tokens', 'my-redemptions'] });
+    await Promise.all([refetchSummary(), refetchHistory(), refetchRedemptions()]);
+  }, [queryClient, refetchSummary, refetchHistory, refetchRedemptions]);
 
   const handleRefresh = () => {
     refetchSummary();
     refetchPlans();
     refetchHistory();
+    refetchRedemptions();
   };
 
   const handleReconcilePending = async () => {
@@ -158,7 +177,7 @@ export const SubscriptionPage = () => {
             </h1>
           </div>
           <p className="text-xs text-text-muted mt-1">
-            Monitor live quota usage across workspaces, manage Razorpay billing, and switch plans.
+            Monitor live quota usage across workspaces, manage Razorpay billing, and redeem discount tokens.
           </p>
         </div>
 
@@ -218,6 +237,18 @@ export const SubscriptionPage = () => {
         onRetry={() => refetchSummary()}
       />
 
+      {/* Discount Token Redemption Card */}
+      <DiscountTokenRedemptionCard
+        plans={plans}
+        onRedemptionSuccess={async (res) => {
+          await syncAllSubscriptionData();
+          addToast(
+            `${res.planName || 'Plan'} activated with 100% complimentary access!`,
+            'success'
+          );
+        }}
+      />
+
       {/* Plans API Error */}
       {plansError && plans.length === 0 ? (
         <div className="p-5 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -257,7 +288,71 @@ export const SubscriptionPage = () => {
         onRefresh={() => refetchHistory()}
       />
 
-      {/* Upgrade / Plan Selection & Razorpay Checkout Modal */}
+      {/* Complimentary Token Redemption History */}
+      {myRedemptions.length > 0 && (
+        <section
+          aria-label="Complimentary Token Redemptions"
+          className="bg-[#15191E] border border-white/[0.07] rounded-2xl p-5 sm:p-6 shadow-card space-y-4"
+        >
+          <div className="flex items-center gap-2 border-b border-white/[0.06] pb-3">
+            <Ticket className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-base font-bold text-text-primary">
+              Complimentary Token Redemptions
+            </h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-white/[0.07] text-[11px] uppercase tracking-wider text-text-muted">
+                  <th className="py-2 pr-4 font-semibold">Token</th>
+                  <th className="py-2 px-3 font-semibold">Plan</th>
+                  <th className="py-2 px-3 font-semibold">Duration</th>
+                  <th className="py-2 px-3 font-semibold">Start</th>
+                  <th className="py-2 px-3 font-semibold">End</th>
+                  <th className="py-2 pl-3 font-semibold">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.05]">
+                {myRedemptions.map((r) => (
+                  <tr key={r.id}>
+                    <td className="py-2.5 pr-4 font-mono text-emerald-300">{r.tokenCode}</td>
+                    <td className="py-2.5 px-3 font-medium text-text-primary">
+                      {r.planName || r.plan} ({r.discountPercentage}%)
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-text-secondary">
+                      {r.durationType === 'permanent' ? 'Permanent' : `${r.durationDays} days`}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-text-secondary">
+                      {formatDateSafe(r.accessStartsAt) || '—'}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-text-secondary">
+                      {r.durationType === 'permanent'
+                        ? 'No Expiry'
+                        : formatDateSafe(r.accessEndsAt) || '—'}
+                    </td>
+                    <td className="py-2.5 pl-3">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border capitalize ${
+                          REDEMPTION_BADGE[r.status] || REDEMPTION_BADGE.expired
+                        }`}
+                      >
+                        {r.status}
+                      </span>
+                      {r.revocationReason && (
+                        <div className="text-[11px] text-rose-400 mt-0.5">
+                          {r.revocationReason}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Upgrade / Plan Selection & Razorpay / Token Checkout Modal */}
       <PlanSelectionModal
         isOpen={Boolean(selectedPlan)}
         onClose={() => setSelectedPlan(null)}

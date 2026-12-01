@@ -1,10 +1,13 @@
 import Subscription from '../models/Subscription.js';
 import User from '../models/User.js';
+import DiscountTokenRedemption, { REDEMPTION_STATUSES } from '../models/DiscountTokenRedemption.js';
+import DiscountTokenAuditLog, { TOKEN_AUDIT_ACTIONS } from '../models/DiscountTokenAuditLog.js';
 import {
   PLAN_KEYS,
   SUBSCRIPTION_STATUSES,
   BILLING_CYCLES,
   GATEWAYS,
+  SUBSCRIPTION_SOURCES,
   getPlan
 } from '../config/plans.js';
 
@@ -149,11 +152,96 @@ export class SubscriptionService {
    * @param {string|mongoose.Types.ObjectId} userId
    * @returns {Promise<{ plan: Object, subscription: Subscription, isFreeFallback: boolean, status: string }>}
    */
+  /**
+   * Idempotently expire a fixed-duration complimentary subscription once accessEndsAt elapses,
+   * restoring Free plan quotas without altering user data or touching Razorpay subscriptions.
+   */
+  async expireComplimentaryIfDue(subscription, now = new Date()) {
+    if (
+      !subscription ||
+      subscription.subscriptionSource !== SUBSCRIPTION_SOURCES.COMPLIMENTARY_TOKEN ||
+      !subscription.complimentary?.active ||
+      subscription.complimentary?.durationType !== 'fixed' ||
+      !subscription.complimentary?.accessEndsAt ||
+      new Date(subscription.complimentary.accessEndsAt) > now
+    ) {
+      return false;
+    }
+
+    const redemptionId = subscription.complimentary.redemptionId;
+    if (redemptionId) {
+      const expiredRedemption = await DiscountTokenRedemption.findOneAndUpdate(
+        { _id: redemptionId, status: REDEMPTION_STATUSES.ACTIVE },
+        { $set: { status: REDEMPTION_STATUSES.EXPIRED, expiredAt: now } },
+        { returnDocument: 'after' }
+      );
+
+      if (expiredRedemption) {
+        await DiscountTokenAuditLog.create({
+          action: TOKEN_AUDIT_ACTIONS.ENTITLEMENT_EXPIRED,
+          tokenId: expiredRedemption.tokenId,
+          tokenCode: expiredRedemption.tokenCode,
+          redemptionId: expiredRedemption._id,
+          actorUserId: null,
+          actorRole: 'system',
+          targetUserId: subscription.userId,
+          plan: expiredRedemption.plan,
+          reason: 'Fixed-duration complimentary entitlement reached end date.',
+          metadata: { accessEndsAt: expiredRedemption.accessEndsAt }
+        }).catch(() => {});
+      }
+    }
+
+    // Never overwrite if subscription was upgraded to Razorpay concurrently
+    const updated = await Subscription.findOneAndUpdate(
+      {
+        _id: subscription._id,
+        subscriptionSource: SUBSCRIPTION_SOURCES.COMPLIMENTARY_TOKEN,
+        'complimentary.active': true,
+        ...(redemptionId ? { 'complimentary.redemptionId': redemptionId } : {})
+      },
+      {
+        $set: {
+          plan: PLAN_KEYS.FREE,
+          status: SUBSCRIPTION_STATUSES.ACTIVE,
+          billingCycle: BILLING_CYCLES.MONTHLY,
+          subscriptionSource: SUBSCRIPTION_SOURCES.FREE,
+          gateway: GATEWAYS.NONE,
+          cancelAtPeriodEnd: false,
+          'complimentary.active': false
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (updated) {
+      subscription.plan = updated.plan;
+      subscription.status = updated.status;
+      subscription.billingCycle = updated.billingCycle;
+      subscription.subscriptionSource = updated.subscriptionSource;
+      subscription.gateway = updated.gateway;
+      subscription.complimentary = updated.complimentary;
+    }
+
+    return true;
+  }
+
   async getUserPlan(userId) {
     const subscription = await this.getOrCreateUserSubscription(userId);
 
     const now = new Date();
-    const isExpired = subscription.currentPeriodEnd && new Date(subscription.currentPeriodEnd) <= now;
+    await this.expireComplimentaryIfDue(subscription, now);
+
+    const isPermanentComplimentary =
+      subscription.subscriptionSource === SUBSCRIPTION_SOURCES.COMPLIMENTARY_TOKEN &&
+      subscription.complimentary?.active === true &&
+      subscription.complimentary?.durationType === 'permanent' &&
+      !subscription.complimentary?.revokedAt &&
+      subscription.status === SUBSCRIPTION_STATUSES.ACTIVE;
+
+    const isExpired =
+      !isPermanentComplimentary &&
+      Boolean(subscription.currentPeriodEnd && new Date(subscription.currentPeriodEnd) <= now);
     const isNonEntitledStatus = [
       SUBSCRIPTION_STATUSES.EXPIRED,
       SUBSCRIPTION_STATUSES.CANCELLED,

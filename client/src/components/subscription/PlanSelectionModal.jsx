@@ -9,16 +9,19 @@ import {
   Clock,
   Loader2,
   RefreshCw,
-  ShieldCheck
+  ShieldCheck,
+  Ticket
 } from 'lucide-react';
 import {
   formatInr,
   formatLimitNumber,
   calculateAnnualSavings,
   METRIC_METADATA,
-  FEATURE_LABELS
+  FEATURE_LABELS,
+  formatDateSafe
 } from '../../utils/quotaErrors';
 import { subscriptionService } from '../../api/subscriptionService';
+import { discountTokenService } from '../../api/discountTokenService';
 import { openRazorpaySubscriptionCheckout } from '../../utils/razorpayCheckout';
 
 const ALL_COMPARE_METRICS = [
@@ -44,14 +47,23 @@ export const PlanSelectionModal = ({
   onCancelCurrentPaidClick
 }) => {
   const [flowState, setFlowState] = useState('idle');
-  // 'idle' | 'creating' | 'awaiting_checkout' | 'verifying' | 'pending_confirmation' | 'confirmed' | 'dismissed' | 'error'
+  // 'idle' | 'creating' | 'awaiting_checkout' | 'verifying' | 'redeeming_token' | 'pending_confirmation' | 'confirmed' | 'dismissed' | 'error'
   const [statusMessage, setStatusMessage] = useState('');
   const [activeSubId, setActiveSubId] = useState(null);
+
+  const [tokenInput, setTokenInput] = useState('');
+  const [validatingToken, setValidatingToken] = useState(false);
+  const [tokenError, setTokenError] = useState('');
+  const [appliedToken, setAppliedToken] = useState(null);
 
   useEffect(() => {
     setFlowState('idle');
     setStatusMessage('');
     setActiveSubId(null);
+    setTokenInput('');
+    setValidatingToken(false);
+    setTokenError('');
+    setAppliedToken(null);
   }, [isOpen, selectedPlan?.id, billingCycle]);
 
   const handleCheckActivation = useCallback(async () => {
@@ -96,6 +108,9 @@ export const PlanSelectionModal = ({
   const annualSavings =
     billingCycle === 'annual' ? calculateAnnualSavings(monthlyPrice, annualPrice) : null;
 
+  const isFullComplimentaryToken =
+    Boolean(appliedToken?.valid && appliedToken?.discountPercentage === 100);
+
   const currentLimits = currentPlan?.limits || {};
   const nextLimits = selectedPlan.limits || {};
   const currentFeatures = currentPlan?.features || {};
@@ -116,10 +131,62 @@ export const PlanSelectionModal = ({
   }));
 
   const isBusy =
-    flowState === 'creating' || flowState === 'awaiting_checkout' || flowState === 'verifying';
+    flowState === 'creating' ||
+    flowState === 'awaiting_checkout' ||
+    flowState === 'verifying' ||
+    flowState === 'redeeming_token';
+
+  const handleApplyToken = async () => {
+    const cleaned = tokenInput.trim().toUpperCase();
+    if (!cleaned || validatingToken || isBusy) return;
+
+    setValidatingToken(true);
+    setTokenError('');
+    try {
+      const preview = await discountTokenService.validateToken({
+        token: cleaned,
+        plan: selectedPlan.id
+      });
+      setAppliedToken(preview);
+    } catch (err) {
+      setAppliedToken(null);
+      setTokenError(err.message || 'Invalid discount token for this plan.');
+    } finally {
+      setValidatingToken(false);
+    }
+  };
+
+  const handleRemoveToken = () => {
+    setTokenInput('');
+    setTokenError('');
+    setAppliedToken(null);
+  };
 
   const handleCheckoutClick = async () => {
     if (isBusy || isFreeSelection) return;
+
+    // 100% complimentary token flow -> bypasses Razorpay checkout completely
+    if (isFullComplimentaryToken) {
+      setFlowState('redeeming_token');
+      setStatusMessage(`Activating ${selectedPlan.name} complimentary access...`);
+      try {
+        const res = await discountTokenService.redeemToken({
+          token: appliedToken.token,
+          plan: selectedPlan.id
+        });
+        setFlowState('confirmed');
+        setStatusMessage(
+          `${selectedPlan.name} plan activated via 100% discount token (${appliedToken.token})! Payable: ₹0.`
+        );
+        if (onSubscriptionUpdated) {
+          await onSubscriptionUpdated(res);
+        }
+      } catch (err) {
+        setFlowState('error');
+        setStatusMessage(err.message || 'Unable to redeem discount token.');
+      }
+      return;
+    }
 
     setFlowState('creating');
     setStatusMessage('Initializing recurring Razorpay subscription...');
@@ -168,7 +235,6 @@ export const PlanSelectionModal = ({
         return;
       }
 
-      // Never trust client modal handler alone — verify signature & state on backend
       setFlowState('verifying');
       setStatusMessage('Verifying payment signature with LINKORA server...');
 
@@ -213,21 +279,27 @@ export const PlanSelectionModal = ({
         <div className="px-6 py-4 border-b border-white/[0.06] flex items-center justify-between bg-[#101318]">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-center text-emerald-400">
-              <CreditCard className="w-4 h-4" />
+              {isFullComplimentaryToken ? (
+                <Ticket className="w-4 h-4" />
+              ) : (
+                <CreditCard className="w-4 h-4" />
+              )}
             </div>
             <div>
               <h3 id="plan-selection-modal-title" className="text-sm font-bold text-text-primary">
                 Selected Plan: {selectedPlan.name}
               </h3>
               <p className="text-[11px] text-text-muted">
-                Review plan differences and authorize recurring billing via Razorpay
+                {isFullComplimentaryToken
+                  ? 'Activate complimentary access with your 100% discount token'
+                  : 'Review plan differences and authorize recurring billing via Razorpay'}
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            disabled={flowState === 'verifying'}
+            disabled={flowState === 'verifying' || flowState === 'redeeming_token'}
             className="p-1.5 rounded-lg text-text-muted hover:text-text-primary hover:bg-white/[0.05] transition-colors disabled:opacity-50"
             aria-label="Close modal"
           >
@@ -241,26 +313,51 @@ export const PlanSelectionModal = ({
           <div className="p-4 rounded-xl bg-[#101318] border border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <div className="text-[11px] uppercase tracking-wider text-text-muted font-semibold flex items-center gap-2">
-                <span>Billing Summary ({billingCycle === 'annual' ? 'Annual' : 'Monthly'})</span>
-                {paymentGateway?.testMode && (
+                <span>
+                  {isFullComplimentaryToken
+                    ? 'Complimentary Token Summary'
+                    : `Billing Summary (${billingCycle === 'annual' ? 'Annual' : 'Monthly'})`}
+                </span>
+                {!isFullComplimentaryToken && paymentGateway?.testMode && (
                   <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-mono">
                     Test Mode
                   </span>
                 )}
               </div>
-              <div className="mt-1 flex items-baseline gap-2">
-                <span className="text-2xl font-extrabold font-mono text-emerald-400">
-                  {formatInr(selectedPrice)}
-                </span>
-                <span className="text-text-muted">
-                  {billingCycle === 'annual' ? '/ year' : '/ month'}
-                </span>
-              </div>
-              {annualSavings && (
-                <div className="text-[11px] text-emerald-300 font-mono mt-0.5">
-                  {formatInr(annualSavings.equivalentMonthly)}/mo • Saves{' '}
-                  {formatInr(annualSavings.savingsAmount)} ({annualSavings.discountPercent}%)
+              {isFullComplimentaryToken ? (
+                <div className="mt-1 space-y-0.5">
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-2xl font-extrabold font-mono text-emerald-400">₹0</span>
+                    <span className="text-text-muted line-through font-mono">
+                      {formatInr(appliedToken.originalPriceInr ?? monthlyPrice)}
+                    </span>
+                    <span className="text-[11px] font-mono text-emerald-300">
+                      (100% Discount Applied)
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-emerald-300 font-mono">
+                    {appliedToken.durationType === 'permanent'
+                      ? 'Permanent access (until revoked by admin)'
+                      : `Fixed ${appliedToken.durationDays} days (Ends ${formatDateSafe(appliedToken.accessEndsAt) || 'auto'})`}
+                  </div>
                 </div>
+              ) : (
+                <>
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span className="text-2xl font-extrabold font-mono text-emerald-400">
+                      {formatInr(selectedPrice)}
+                    </span>
+                    <span className="text-text-muted">
+                      {billingCycle === 'annual' ? '/ year' : '/ month'}
+                    </span>
+                  </div>
+                  {annualSavings && (
+                    <div className="text-[11px] text-emerald-300 font-mono mt-0.5">
+                      {formatInr(annualSavings.equivalentMonthly)}/mo • Saves{' '}
+                      {formatInr(annualSavings.savingsAmount)} ({annualSavings.discountPercent}%)
+                    </div>
+                  )}
+                </>
               )}
             </div>
             <div className="text-left sm:text-right">
@@ -272,6 +369,74 @@ export const PlanSelectionModal = ({
               </div>
             </div>
           </div>
+
+          {/* Discount Token Box Inside Modal (for paid plans) */}
+          {!isFreeSelection && flowState !== 'confirmed' && (
+            <div className="p-3.5 rounded-xl bg-[#101318] border border-white/[0.06] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="modal-discount-token-input"
+                  className="text-[11px] font-semibold text-text-secondary flex items-center gap-1.5"
+                >
+                  <Ticket className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Have a discount token?</span>
+                </label>
+                {isFullComplimentaryToken && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveToken}
+                    disabled={isBusy}
+                    className="text-[11px] text-rose-300 hover:text-rose-200 underline"
+                  >
+                    Remove token
+                  </button>
+                )}
+              </div>
+
+              {!isFullComplimentaryToken ? (
+                <div className="flex gap-2">
+                  <input
+                    id="modal-discount-token-input"
+                    type="text"
+                    value={tokenInput}
+                    onChange={(e) => {
+                      setTokenInput(e.target.value.toUpperCase());
+                      if (tokenError) setTokenError('');
+                    }}
+                    placeholder="LNK-XXXX-XXXX-XXXX"
+                    disabled={validatingToken || isBusy}
+                    className="flex-1 px-3 py-2 rounded-lg bg-[#15191E] border border-white/[0.08] font-mono text-xs text-text-primary placeholder:text-text-subtle focus:outline-none focus:border-emerald-500/50"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyToken}
+                    disabled={validatingToken || isBusy || !tokenInput.trim()}
+                    className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#15191E] hover:bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-semibold text-xs transition-colors disabled:opacity-50"
+                  >
+                    {validatingToken && <Loader2 className="w-3 h-3 animate-spin" />}
+                    <span>Apply</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-mono">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                    <span>{appliedToken.token}</span>
+                  </div>
+                  <span className="text-[11px] font-semibold text-emerald-300">
+                    100% Off • Razorpay Skipped
+                  </span>
+                </div>
+              )}
+
+              {tokenError && (
+                <p className="text-[11px] text-rose-300 flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 text-rose-400 flex-shrink-0" />
+                  <span>{tokenError}</span>
+                </p>
+              )}
+            </div>
+          )}
 
           {/* What Changes */}
           <div className="space-y-2.5">
@@ -354,24 +519,28 @@ export const PlanSelectionModal = ({
             </div>
           )}
 
-          {/* Backend Gateway Not Configured Warning */}
-          {!isFreeSelection && paymentGateway && !paymentGateway.checkoutConfigured && (
-            <div className="p-3.5 rounded-xl bg-amber-500/[0.08] border border-amber-500/25 flex items-start gap-2.5 text-amber-200">
-              <Info className="w-4 h-4 text-amber-300 flex-shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <div className="font-semibold">Razorpay Configuration Pending</div>
-                <p className="text-text-secondary leading-relaxed">
-                  Server Razorpay test credentials or plan IDs have not been configured in the
-                  environment yet. Your active plan cannot be upgraded until gateway keys are set.
-                </p>
+          {/* Backend Gateway Not Configured Warning (only relevant when paying via Razorpay) */}
+          {!isFreeSelection &&
+            !isFullComplimentaryToken &&
+            paymentGateway &&
+            !paymentGateway.checkoutConfigured && (
+              <div className="p-3.5 rounded-xl bg-amber-500/[0.08] border border-amber-500/25 flex items-start gap-2.5 text-amber-200">
+                <Info className="w-4 h-4 text-amber-300 flex-shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-semibold">Razorpay Configuration Pending</div>
+                  <p className="text-text-secondary leading-relaxed">
+                    Server Razorpay test credentials or plan IDs have not been configured in the
+                    environment yet. You can still activate a plan using a 100% discount token above.
+                  </p>
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
           {/* Interactive Checkout Status States */}
           {(flowState === 'creating' ||
             flowState === 'awaiting_checkout' ||
-            flowState === 'verifying') && (
+            flowState === 'verifying' ||
+            flowState === 'redeeming_token') && (
             <div
               role="status"
               className="p-3.5 rounded-xl bg-emerald-500/[0.07] border border-emerald-500/25 flex items-center gap-2.5 text-emerald-200"
@@ -441,7 +610,7 @@ export const PlanSelectionModal = ({
             >
               <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5" />
               <div>
-                <div className="font-semibold">Checkout Could Not Complete</div>
+                <div className="font-semibold">Action Could Not Complete</div>
                 <p className="text-rose-200/90 mt-0.5 leading-relaxed">{statusMessage}</p>
               </div>
             </div>
@@ -452,8 +621,9 @@ export const PlanSelectionModal = ({
             <div className="flex items-center gap-2 text-[11px] text-text-muted">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
               <span>
-                Pricing is enforced server-side in INR and verified via Razorpay HMAC signature +
-                webhook confirmation.
+                {isFullComplimentaryToken
+                  ? 'Complimentary access is validated server-side with zero Razorpay charges.'
+                  : 'Pricing is enforced server-side in INR and verified via Razorpay HMAC signature + webhook confirmation.'}
               </span>
             </div>
           )}
@@ -464,7 +634,7 @@ export const PlanSelectionModal = ({
           <button
             type="button"
             onClick={onClose}
-            disabled={flowState === 'verifying'}
+            disabled={flowState === 'verifying' || flowState === 'redeeming_token'}
             className="px-4 py-2 rounded-xl text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-white/[0.05] transition-colors disabled:opacity-50"
           >
             {flowState === 'confirmed' ? 'Done' : 'Close'}
@@ -479,13 +649,17 @@ export const PlanSelectionModal = ({
             >
               {isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               <span>
-                {flowState === 'creating'
-                  ? 'Preparing Checkout...'
-                  : flowState === 'verifying'
-                    ? 'Verifying Payment...'
-                    : flowState === 'error' || flowState === 'dismissed'
-                      ? 'Retry Checkout'
-                      : 'Proceed to Checkout'}
+                {flowState === 'redeeming_token'
+                  ? 'Activating Complimentary Access...'
+                  : flowState === 'creating'
+                    ? 'Preparing Checkout...'
+                    : flowState === 'verifying'
+                      ? 'Verifying Payment...'
+                      : isFullComplimentaryToken
+                        ? 'Activate Complimentary Plan (₹0)'
+                        : flowState === 'error' || flowState === 'dismissed'
+                          ? 'Retry Checkout'
+                          : 'Proceed to Checkout'}
               </span>
             </button>
           )}

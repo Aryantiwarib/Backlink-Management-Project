@@ -20,7 +20,9 @@ import analyticsRoutes from './routes/analyticsRoutes.js';
 import aiEmailRoutes from './routes/aiEmailRoutes.js';
 import subscriptionRoutes from './routes/subscriptionRoutes.js';
 import webhookRoutes from './routes/webhookRoutes.js';
-import { ensureAuthenticated } from './middleware/authMiddleware.js';
+import adminDiscountTokenRoutes from './routes/adminDiscountTokenRoutes.js';
+import discountTokenRoutes from './routes/discountTokenRoutes.js';
+import { ensureAuthenticated, ensureAdmin } from './middleware/authMiddleware.js';
 
 const app = express();
 
@@ -131,6 +133,8 @@ app.use('/api/reports', ensureAuthenticated, analyticsRoutes);
 app.use('/api/ai-email', ensureAuthenticated, aiEmailRoutes);
 app.use('/api/outreach/ai', ensureAuthenticated, aiEmailRoutes);
 app.use('/api/subscription', ensureAuthenticated, subscriptionRoutes);
+app.use('/api/discount-tokens', ensureAuthenticated, discountTokenRoutes);
+app.use('/api/admin/discount-tokens', ensureAuthenticated, ensureAdmin, adminDiscountTokenRoutes);
 
 // 404 Handler for undefined API routes
 app.use('/api/*', (req, res) => {

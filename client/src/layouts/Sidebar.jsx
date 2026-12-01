@@ -22,7 +22,8 @@ import {
   Rocket,
   Mail,
   BarChart3,
-  CreditCard
+  CreditCard,
+  Ticket
 } from 'lucide-react';
 import { useDashboard } from '../context/DashboardContext';
 import { useAuth } from '../context/AuthContext';
@@ -101,7 +102,22 @@ export const Sidebar = () => {
         { label: 'Subscription & Billing', path: '/subscription', icon: CreditCard },
         { label: 'Settings', path: '/settings', icon: Settings }
       ]
-    }
+    },
+    ...(user?.role === 'admin'
+      ? [
+          {
+            group: 'ADMIN',
+            items: [
+              {
+                label: 'Discount Tokens',
+                path: '/admin/discount-tokens',
+                icon: Ticket,
+                badge: 'Admin'
+              }
+            ]
+          }
+        ]
+      : [])
   ];
 
   const handleLinkClick = () => {

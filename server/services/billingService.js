@@ -7,6 +7,7 @@ import {
   BILLING_CYCLES,
   SUBSCRIPTION_STATUSES,
   GATEWAYS,
+  SUBSCRIPTION_SOURCES,
   getPlan,
   getPlanPricePaise
 } from '../config/plans.js';
@@ -293,6 +294,10 @@ async function activatePaidSubscription({
   subscription.currentPeriodEnd = periodEnd;
   subscription.cancelAtPeriodEnd = Boolean(rzpSub?.has_scheduled_changes);
   subscription.gateway = GATEWAYS.RAZORPAY;
+  subscription.subscriptionSource = SUBSCRIPTION_SOURCES.RAZORPAY;
+  if (subscription.complimentary?.active) {
+    subscription.complimentary.active = false;
+  }
   subscription.gatewaySubscriptionId = razorpaySubscriptionId;
   subscription.razorpayPlanId = razorpayPlanId || rzpSub?.plan_id || subscription.razorpayPlanId;
   subscription.paymentStatus = paymentId && isPaidPayment ? 'captured' : 'authenticated';
@@ -997,14 +1002,27 @@ export class BillingService {
       internalPlan: tx.internalPlan,
       planName: getPlan(tx.internalPlan)?.name || tx.internalPlan,
       billingCycle: tx.billingCycle,
+      subscriptionSource:
+        tx.subscriptionSource ||
+        (tx.gateway === GATEWAYS.COMPLIMENTARY_TOKEN
+          ? SUBSCRIPTION_SOURCES.COMPLIMENTARY_TOKEN
+          : SUBSCRIPTION_SOURCES.RAZORPAY),
+      paymentMethod:
+        tx.paymentMethod ||
+        (tx.gateway === GATEWAYS.COMPLIMENTARY_TOKEN ? 'complimentary' : 'razorpay'),
       amountInr: tx.amountInr,
       amountPaise: tx.amountPaise,
+      originalAmountInr: tx.originalAmountInr ?? null,
+      discountPercentage: tx.discountPercentage ?? 0,
+      discountTokenCode: tx.discountTokenCode || null,
+      durationType: tx.durationType || null,
+      durationDays: tx.durationDays ?? null,
       currency: tx.currency || 'INR',
       status: tx.status,
       verified: Boolean(tx.verified),
       verificationSource: tx.verificationSource,
       razorpayPaymentId: tx.razorpayPaymentId || null,
-      razorpaySubscriptionId: tx.razorpaySubscriptionId,
+      razorpaySubscriptionId: tx.razorpaySubscriptionId || null,
       razorpayInvoiceId: tx.razorpayInvoiceId || null,
       failureReason: tx.failureReason || null,
       paidAt: tx.paidAt || null,

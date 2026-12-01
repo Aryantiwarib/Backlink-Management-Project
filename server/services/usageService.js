@@ -1324,6 +1324,29 @@ export class UsageService {
         currentPeriodEnd: subscription.currentPeriodEnd,
         cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
         gateway: subscription.gateway,
+        subscriptionSource:
+          subscription.subscriptionSource ||
+          (subscription.gateway === 'razorpay'
+            ? 'razorpay'
+            : subscription.gateway === 'complimentary_token'
+              ? 'complimentary_token'
+              : 'free'),
+        complimentary: subscription.complimentary?.tokenId
+          ? {
+              active: Boolean(subscription.complimentary.active),
+              redemptionId: subscription.complimentary.redemptionId
+                ? String(subscription.complimentary.redemptionId)
+                : null,
+              tokenCode: subscription.complimentary.tokenCode || null,
+              discountPercentage: subscription.complimentary.discountPercentage ?? null,
+              durationType: subscription.complimentary.durationType || null,
+              durationDays: subscription.complimentary.durationDays ?? null,
+              accessStartsAt: subscription.complimentary.accessStartsAt || null,
+              accessEndsAt: subscription.complimentary.accessEndsAt || null,
+              revokedAt: subscription.complimentary.revokedAt || null,
+              revocationReason: subscription.complimentary.revocationReason || null
+            }
+          : null,
         gatewaySubscriptionId: subscription.gatewaySubscriptionId || null,
         paymentStatus: subscription.paymentStatus || 'none',
         billingWarning: subscription.billingWarning || null,

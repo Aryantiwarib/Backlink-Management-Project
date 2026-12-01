@@ -17,6 +17,7 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
   let vite;
   let quotaErrors;
   let subscriptionServiceMod;
+  let discountTokenServiceMod;
   let razorpayCheckoutMod;
   let AuthProviderComp;
   let OverviewComp;
@@ -26,6 +27,8 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
   let SelectionModalComp;
   let CancelModalComp;
   let BillingHistoryComp;
+  let DiscountRedeemCardComp;
+  let AdminDiscountPageComp;
   let UpgradePromptComp;
   let ToastProviderComp;
   let SubscriptionPageComp;
@@ -92,6 +95,7 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
 
     quotaErrors = await vite.ssrLoadModule('/src/utils/quotaErrors.js');
     subscriptionServiceMod = await vite.ssrLoadModule('/src/api/subscriptionService.js');
+    discountTokenServiceMod = await vite.ssrLoadModule('/src/api/discountTokenService.js');
     razorpayCheckoutMod = await vite.ssrLoadModule('/src/utils/razorpayCheckout.js');
     ({ AuthProvider: AuthProviderComp } = await vite.ssrLoadModule('/src/context/AuthContext.jsx'));
     ({ CurrentSubscriptionOverview: OverviewComp } = await vite.ssrLoadModule(
@@ -114,6 +118,12 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
     ));
     ({ BillingHistoryTable: BillingHistoryComp } = await vite.ssrLoadModule(
       '/src/components/subscription/BillingHistoryTable.jsx'
+    ));
+    ({ DiscountTokenRedemptionCard: DiscountRedeemCardComp } = await vite.ssrLoadModule(
+      '/src/components/subscription/DiscountTokenRedemptionCard.jsx'
+    ));
+    ({ AdminDiscountTokensPage: AdminDiscountPageComp } = await vite.ssrLoadModule(
+      '/src/pages/AdminDiscountTokensPage.jsx'
     ));
     ({ QuotaUpgradePrompt: UpgradePromptComp } = await vite.ssrLoadModule(
       '/src/components/subscription/QuotaUpgradePrompt.jsx'
@@ -525,7 +535,7 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
         })
       )
     );
-    assert.ok(emptyHistoryHtml.includes('No subscription payments have been recorded'));
+    assert.ok(emptyHistoryHtml.includes('No subscription payments or complimentary token activations recorded yet.'));
   });
 
   it('12. Razorpay checkout helper & subscriptionService handle dismissal, failure, pending confirmation, and no premature plan activation', async () => {
@@ -603,6 +613,176 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
       assert.equal(verifyRes.subscriptionSummary.plan.id, 'free');
     } finally {
       razorpayCheckoutMod.setRazorpayCheckoutOpener(null);
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('13. Complimentary token overview, ₹0 billing ledger, redemption card, and admin dashboard render accurately', () => {
+    const permSummary = {
+      ...sampleFreeSummary,
+      plan: { id: 'growth', name: 'Growth', price: PLANS.growth.pricing },
+      subscription: {
+        subscribedPlan: 'growth',
+        status: 'active',
+        billingCycle: 'monthly',
+        subscriptionSource: 'complimentary_token',
+        gateway: 'complimentary_token',
+        currentPeriodStart: '2026-12-01T00:00:00.000Z',
+        currentPeriodEnd: null,
+        complimentary: {
+          active: true,
+          tokenCode: 'VIP_GROWTH_PERM',
+          discountPercentage: 100,
+          durationType: 'permanent',
+          durationDays: null,
+          accessStartsAt: '2026-12-01T00:00:00.000Z',
+          accessEndsAt: null
+        }
+      }
+    };
+
+    const overviewHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(OverviewComp, {
+          summary: permSummary,
+          plans: backendPlans,
+          onUpgradeClick: () => {},
+          onCancelClick: () => {}
+        })
+      )
+    );
+    assert.ok(overviewHtml.includes('Source: Complimentary Token'));
+    assert.ok(overviewHtml.includes('VIP_GROWTH_PERM'));
+    assert.ok(overviewHtml.includes('Permanent (No Auto-Expiry)'));
+    assert.ok(overviewHtml.includes('₹0'));
+    assert.ok(!overviewHtml.includes('Cancel Subscription'));
+
+    const ledgerHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(BillingHistoryComp, {
+          transactions: [
+            {
+              id: 'tx_comp_1',
+              internalPlan: 'growth',
+              planName: 'Growth',
+              billingCycle: 'monthly',
+              subscriptionSource: 'complimentary_token',
+              paymentMethod: 'complimentary',
+              amountInr: 0,
+              originalAmountInr: 999,
+              discountPercentage: 100,
+              discountTokenCode: 'VIP_GROWTH_PERM',
+              durationType: 'permanent',
+              status: 'complimentary_activated',
+              paidAt: '2026-12-01T00:00:00.000Z',
+              createdAt: '2026-12-01T00:00:00.000Z'
+            }
+          ]
+        })
+      )
+    );
+    assert.ok(ledgerHtml.includes('Complimentary Activation'));
+    assert.ok(ledgerHtml.includes('Token: VIP_GROWTH_PERM'));
+    assert.ok(ledgerHtml.includes('₹0'));
+    assert.ok(ledgerHtml.includes('100% off'));
+
+    const redeemCardHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(DiscountRedeemCardComp, {
+          plans: backendPlans
+        })
+      )
+    );
+    assert.ok(redeemCardHtml.includes('Have a discount token?'));
+    assert.ok(redeemCardHtml.includes('Apply'));
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(
+      ['admin', 'discount-tokens', { page: 1, search: '', statusFilter: '', planFilter: '' }],
+      {
+        tokens: [
+          {
+            _id: 'tok_admin_1',
+            token: 'ADMIN_QA_90',
+            name: 'QA Cohort',
+            discountPercentage: 100,
+            applicablePlans: ['growth'],
+            audience: 'all_users',
+            durationType: 'fixed',
+            durationDays: 90,
+            redeemedCount: 1,
+            maxRedemptions: 10,
+            status: 'active',
+            createdAt: '2026-12-01T00:00:00.000Z'
+          }
+        ],
+        pagination: { page: 1, totalPages: 1, total: 1 }
+      }
+    );
+    const adminHtml = renderToStaticMarkup(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(
+          ToastProviderComp,
+          null,
+          React.createElement(
+            MemoryRouter,
+            { initialEntries: ['/admin/discount-tokens'] },
+            React.createElement(AdminDiscountPageComp)
+          )
+        )
+      )
+    );
+    assert.ok(adminHtml.includes('Discount Token Management'));
+    assert.ok(adminHtml.includes('ADMIN_QA_90'));
+    assert.ok(adminHtml.includes('Generate Token'));
+  });
+
+  it('14. discountTokenService validates and redeems complimentary tokens cleanly via backend endpoints', async () => {
+    const origFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url, init });
+      if (url.endsWith('/discount-tokens/validate')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: { valid: true, token: 'PROMO_100', discountPercentage: 100, payableAmountInr: 0 }
+          })
+        };
+      }
+      if (url.endsWith('/discount-tokens/redeem')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: { redeemed: true, plan: 'growth', payableAmountInr: 0 }
+          })
+        };
+      }
+      return { ok: false, status: 400, json: async () => ({ message: 'Unexpected URL' }) };
+    };
+
+    try {
+      const valRes = await discountTokenServiceMod.discountTokenService.validateToken({
+        token: 'PROMO_100',
+        plan: 'growth'
+      });
+      assert.equal(valRes.valid, true);
+      assert.equal(valRes.payableAmountInr, 0);
+
+      const redRes = await discountTokenServiceMod.discountTokenService.redeemToken({
+        token: 'PROMO_100',
+        plan: 'growth'
+      });
+      assert.equal(redRes.redeemed, true);
+      assert.equal(redRes.plan, 'growth');
+      assert.equal(calls.length, 2);
+    } finally {
       globalThis.fetch = origFetch;
     }
   });

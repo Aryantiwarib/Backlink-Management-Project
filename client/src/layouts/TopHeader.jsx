@@ -113,6 +113,8 @@ export const TopHeader = () => {
       case '/subscription':
       case '/billing':
         return { section: 'System', page: 'Subscription & Billing' };
+      case '/admin/discount-tokens':
+        return { section: 'Admin', page: 'Discount Tokens' };
       case '/settings':
         return { section: 'System', page: 'Settings' };
       default:

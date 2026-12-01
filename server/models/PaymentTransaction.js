@@ -1,5 +1,10 @@
 import mongoose from 'mongoose';
-import { PLAN_KEYS, BILLING_CYCLES, GATEWAYS } from '../config/plans.js';
+import {
+  PLAN_KEYS,
+  BILLING_CYCLES,
+  GATEWAYS,
+  SUBSCRIPTION_SOURCES
+} from '../config/plans.js';
 
 const paymentTransactionSchema = new mongoose.Schema(
   {
@@ -29,6 +34,21 @@ const paymentTransactionSchema = new mongoose.Schema(
       lowercase: true,
       trim: true
     },
+    subscriptionSource: {
+      type: String,
+      enum: [SUBSCRIPTION_SOURCES.RAZORPAY, SUBSCRIPTION_SOURCES.COMPLIMENTARY_TOKEN],
+      default: SUBSCRIPTION_SOURCES.RAZORPAY,
+      lowercase: true,
+      trim: true,
+      index: true
+    },
+    paymentMethod: {
+      type: String,
+      enum: ['razorpay', 'complimentary'],
+      default: 'razorpay',
+      lowercase: true,
+      trim: true
+    },
     gateway: {
       type: String,
       enum: Object.values(GATEWAYS),
@@ -38,7 +58,8 @@ const paymentTransactionSchema = new mongoose.Schema(
     },
     razorpaySubscriptionId: {
       type: String,
-      required: true,
+      required: false,
+      default: null,
       trim: true,
       index: true
     },
@@ -67,6 +88,43 @@ const paymentTransactionSchema = new mongoose.Schema(
       required: true,
       min: 0
     },
+    originalAmountInr: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+    discountPercentage: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 100
+    },
+    discountTokenId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'DiscountToken',
+      default: null,
+      index: true
+    },
+    discountTokenCode: {
+      type: String,
+      default: null,
+      trim: true
+    },
+    redemptionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'DiscountTokenRedemption',
+      default: null
+    },
+    durationType: {
+      type: String,
+      enum: ['fixed', 'permanent', null],
+      default: null
+    },
+    durationDays: {
+      type: Number,
+      default: null,
+      min: 1
+    },
     currency: {
       type: String,
       default: 'INR',
@@ -83,7 +141,8 @@ const paymentTransactionSchema = new mongoose.Schema(
         'pending',
         'failed',
         'refunded',
-        'cancelled'
+        'cancelled',
+        'complimentary_activated'
       ],
       default: 'created',
       index: true
@@ -98,7 +157,7 @@ const paymentTransactionSchema = new mongoose.Schema(
     },
     verificationSource: {
       type: String,
-      enum: ['checkout_create', 'checkout_verify', 'webhook', 'reconcile'],
+      enum: ['checkout_create', 'checkout_verify', 'webhook', 'reconcile', 'complimentary_token'],
       default: 'checkout_create'
     },
     failureReason: {

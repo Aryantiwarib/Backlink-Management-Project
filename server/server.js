@@ -3,6 +3,10 @@ import app from './app.js';
 import { connectDB, disconnectDB } from './config/db.js';
 import { startMonitoringScheduler, stopMonitoringScheduler } from './services/monitoring/monitoringScheduler.js';
 import { emailQueueService } from './services/email/emailQueueService.js';
+import {
+  startDiscountTokenScheduler,
+  stopDiscountTokenScheduler
+} from './services/discountTokenScheduler.js';
 // import 'dotenv/config';
 
 const PORT = parseInt(process.env.PORT, 10) || 5002;
@@ -16,6 +20,7 @@ const startServer = async () => {
     if (process.env.NODE_ENV !== 'test') {
       startMonitoringScheduler();
       emailQueueService.startScheduler();
+      startDiscountTokenScheduler();
     }
 
     const server = app.listen(PORT, '0.0.0.0', () => {
@@ -72,6 +77,7 @@ const startServer = async () => {
     const shutdown = async (signal) => {
       console.log(`\n${signal} received: closing HTTP server and database...`);
       stopMonitoringScheduler();
+      stopDiscountTokenScheduler();
       server.close(async () => {
         for (const s of secondaryServers) {
           try {

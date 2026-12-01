@@ -3,7 +3,8 @@ import {
   PLAN_KEYS,
   SUBSCRIPTION_STATUSES,
   BILLING_CYCLES,
-  GATEWAYS
+  GATEWAYS,
+  SUBSCRIPTION_SOURCES
 } from '../config/plans.js';
 
 const subscriptionSchema = new mongoose.Schema(
@@ -56,8 +57,43 @@ const subscriptionSchema = new mongoose.Schema(
     },
     currentPeriodEnd: {
       type: Date,
-      required: true,
+      required: function () {
+        return !(
+          this.subscriptionSource === SUBSCRIPTION_SOURCES.COMPLIMENTARY_TOKEN &&
+          this.complimentary?.durationType === 'permanent'
+        );
+      },
       index: true
+    },
+    subscriptionSource: {
+      type: String,
+      enum: Object.values(SUBSCRIPTION_SOURCES),
+      default: SUBSCRIPTION_SOURCES.FREE,
+      lowercase: true,
+      trim: true,
+      index: true
+    },
+    complimentary: {
+      active: { type: Boolean, default: false },
+      redemptionId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'DiscountTokenRedemption',
+        default: null
+      },
+      tokenId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'DiscountToken',
+        default: null
+      },
+      tokenCode: { type: String, default: null, trim: true },
+      discountPercentage: { type: Number, default: null, min: 0, max: 100 },
+      durationType: { type: String, enum: ['fixed', 'permanent', null], default: null },
+      durationDays: { type: Number, default: null, min: 1 },
+      accessStartsAt: { type: Date, default: null },
+      accessEndsAt: { type: Date, default: null },
+      revokedAt: { type: Date, default: null },
+      revokedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      revocationReason: { type: String, default: null, trim: true, maxlength: 500 }
     },
     cancelAtPeriodEnd: {
       type: Boolean,
@@ -190,6 +226,15 @@ subscriptionSchema.index({ 'pendingCheckout.razorpaySubscriptionId': 1 }, { spar
 subscriptionSchema.pre('validate', function () {
   if (!this.currentPeriodStart) {
     this.currentPeriodStart = new Date();
+  }
+
+  const isPermanentComplimentary =
+    this.subscriptionSource === SUBSCRIPTION_SOURCES.COMPLIMENTARY_TOKEN &&
+    this.complimentary?.durationType === 'permanent';
+
+  if (isPermanentComplimentary) {
+    this.currentPeriodEnd = null;
+    return;
   }
 
   if (!this.currentPeriodEnd) {

@@ -28,7 +28,14 @@ export const SUBSCRIPTION_STATUSES = Object.freeze({
 export const GATEWAYS = Object.freeze({
   NONE: 'none',
   RAZORPAY: 'razorpay',
-  STRIPE: 'stripe'
+  STRIPE: 'stripe',
+  COMPLIMENTARY_TOKEN: 'complimentary_token'
+});
+
+export const SUBSCRIPTION_SOURCES = Object.freeze({
+  FREE: 'free',
+  RAZORPAY: 'razorpay',
+  COMPLIMENTARY_TOKEN: 'complimentary_token'
 });
 
 /**

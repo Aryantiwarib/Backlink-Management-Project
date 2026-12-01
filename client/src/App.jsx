@@ -8,6 +8,7 @@ import { WebsiteProvider } from './context/WebsiteContext';
 import { DashboardProvider } from './context/DashboardContext';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
+import { AdminRoute } from './components/auth/AdminRoute';
 import { MainLayout } from './layouts/MainLayout';
 import { DashboardPage } from './pages/DashboardPage';
 import { WebsiteManagementPage } from './pages/WebsiteManagementPage';
@@ -21,6 +22,7 @@ import { SeoToolsPage } from './pages/SeoToolsPage';
 import { AiAssistantPage } from './pages/AiAssistantPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SubscriptionPage } from './pages/SubscriptionPage';
+import { AdminDiscountTokensPage } from './pages/AdminDiscountTokensPage';
 import { ComingSoonPage } from './pages/ComingSoonPage';
 import { LoginPage } from './pages/LoginPage';
 import { SignupPage } from './pages/SignupPage';
@@ -62,6 +64,9 @@ function App() {
                       <Route path="reports" element={<AnalyticsPage />} />
                       <Route path="subscription" element={<SubscriptionPage />} />
                       <Route path="billing" element={<Navigate to="/subscription" replace />} />
+                      <Route element={<AdminRoute />}>
+                        <Route path="admin/discount-tokens" element={<AdminDiscountTokensPage />} />
+                      </Route>
                       <Route path="settings" element={<ComingSoonPage />} />
                     </Route>
                   </Route>

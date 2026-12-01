@@ -1,5 +1,5 @@
 import React from 'react';
-import { Receipt, AlertCircle, RefreshCw, CheckCircle2, Clock, XCircle } from 'lucide-react';
+import { Receipt, AlertCircle, RefreshCw, CheckCircle2, Clock, XCircle, Ticket } from 'lucide-react';
 import { formatDateSafe, formatInr } from '../../utils/quotaErrors';
 
 const TX_STATUS_BADGE = {
@@ -12,6 +12,11 @@ const TX_STATUS_BADGE = {
     label: 'Paid',
     classes: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
     Icon: CheckCircle2
+  },
+  complimentary_activated: {
+    label: 'Complimentary Activation',
+    classes: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+    Icon: Ticket
   },
   authorized: {
     label: 'Authorized (Pending)',
@@ -64,7 +69,7 @@ export const BillingHistoryTable = ({
             <h3 className="text-base font-bold text-text-primary">Billing & Payment History</h3>
           </div>
           <p className="text-xs text-text-muted mt-0.5">
-            Verified subscription charges, authorizations, and Razorpay invoice references.
+            Paid Razorpay transactions, complimentary 100% token activations, and invoice references.
           </p>
         </div>
 
@@ -108,7 +113,7 @@ export const BillingHistoryTable = ({
         </div>
       ) : transactions.length === 0 ? (
         <div className="p-6 text-center text-xs text-text-muted bg-[#101318] rounded-xl border border-white/[0.05]">
-          No subscription payments have been recorded for your account yet.
+          No subscription payments or complimentary token activations recorded yet.
         </div>
       ) : (
         <div className="overflow-x-auto">
@@ -116,31 +121,61 @@ export const BillingHistoryTable = ({
             <thead>
               <tr className="border-b border-white/[0.07] text-[11px] uppercase tracking-wider text-text-muted">
                 <th className="py-2.5 pr-4 font-semibold">Date</th>
-                <th className="py-2.5 px-3 font-semibold">Plan & Cycle</th>
+                <th className="py-2.5 px-3 font-semibold">Plan & Source</th>
                 <th className="py-2.5 px-3 font-semibold">Amount</th>
                 <th className="py-2.5 px-3 font-semibold">Status</th>
-                <th className="py-2.5 pl-3 font-semibold">Payment / Reference ID</th>
+                <th className="py-2.5 pl-3 font-semibold">Reference / Token</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.05]">
               {transactions.map((tx) => {
+                const isComplimentary =
+                  tx.subscriptionSource === 'complimentary_token' ||
+                  tx.paymentMethod === 'complimentary' ||
+                  tx.status === 'complimentary_activated';
                 const badge = TX_STATUS_BADGE[tx.status] || TX_STATUS_BADGE.created;
                 const StatusIcon = badge.Icon;
                 const displayDate = formatDateSafe(tx.paidAt || tx.createdAt) || '—';
 
                 return (
-                  <tr key={tx.id || `${tx.razorpaySubscriptionId}-${tx.createdAt}`} className="hover:bg-white/[0.02]">
+                  <tr
+                    key={tx.id || `${tx.razorpaySubscriptionId || tx.discountTokenCode}-${tx.createdAt}`}
+                    className="hover:bg-white/[0.02]"
+                  >
                     <td className="py-3 pr-4 font-mono text-text-secondary whitespace-nowrap">
                       {displayDate}
                     </td>
                     <td className="py-3 px-3 text-text-primary font-medium whitespace-nowrap">
-                      <span className="capitalize">{tx.planName || tx.internalPlan}</span>
-                      <span className="text-text-muted font-normal ml-1.5 capitalize">
-                        ({tx.billingCycle})
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="capitalize">{tx.planName || tx.internalPlan}</span>
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-white/[0.05] text-text-muted border border-white/[0.07]">
+                          {isComplimentary ? 'Complimentary' : 'Razorpay'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-text-muted font-normal mt-0.5 capitalize">
+                        {isComplimentary
+                          ? tx.durationType === 'permanent'
+                            ? 'Permanent Access'
+                            : `${tx.durationDays} days duration`
+                          : `${tx.billingCycle} billing`}
+                      </div>
                     </td>
                     <td className="py-3 px-3 font-mono font-semibold text-text-primary whitespace-nowrap">
-                      {formatInr(tx.amountInr)}
+                      {isComplimentary ? (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-emerald-400">₹0</span>
+                          {tx.originalAmountInr > 0 && (
+                            <span className="text-[11px] text-text-muted line-through font-normal">
+                              {formatInr(tx.originalAmountInr)}
+                            </span>
+                          )}
+                          <span className="text-[10px] text-emerald-300">
+                            ({tx.discountPercentage || 100}% off)
+                          </span>
+                        </div>
+                      ) : (
+                        formatInr(tx.amountInr)
+                      )}
                     </td>
                     <td className="py-3 px-3 whitespace-nowrap">
                       <span
@@ -156,11 +191,17 @@ export const BillingHistoryTable = ({
                       )}
                     </td>
                     <td className="py-3 pl-3 font-mono text-[11px] text-text-muted whitespace-nowrap">
-                      <div>{tx.razorpayPaymentId || tx.razorpaySubscriptionId}</div>
-                      {tx.razorpayInvoiceId && (
-                        <div className="text-[10px] text-text-subtle">
-                          Inv: {tx.razorpayInvoiceId}
-                        </div>
+                      {isComplimentary ? (
+                        <div>Token: {tx.discountTokenCode || '—'}</div>
+                      ) : (
+                        <>
+                          <div>{tx.razorpayPaymentId || tx.razorpaySubscriptionId || '—'}</div>
+                          {tx.razorpayInvoiceId && (
+                            <div className="text-[10px] text-text-subtle">
+                              Inv: {tx.razorpayInvoiceId}
+                            </div>
+                          )}
+                        </>
                       )}
                     </td>
                   </tr>

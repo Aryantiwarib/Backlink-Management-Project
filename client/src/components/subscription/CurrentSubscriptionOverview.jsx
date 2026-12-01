@@ -8,7 +8,9 @@ import {
   Clock,
   AlertTriangle,
   RefreshCw,
-  Ban
+  Ban,
+  Ticket,
+  Infinity as InfinityIcon
 } from 'lucide-react';
 import { formatDateSafe, formatInr } from '../../utils/quotaErrors';
 
@@ -41,11 +43,29 @@ export const CurrentSubscriptionOverview = ({
   const cancelAtPeriodEnd = Boolean(subscription?.cancelAtPeriodEnd);
   const pendingCheckout = subscription?.pendingCheckout;
   const billingWarning = subscription?.billingWarning;
+  const complimentary = subscription?.complimentary;
+
+  const isComplimentaryActive =
+    subscription?.subscriptionSource === 'complimentary_token' &&
+    Boolean(complimentary?.active) &&
+    planId !== 'free';
+
+  const isPermanentComplimentary =
+    isComplimentaryActive && complimentary?.durationType === 'permanent';
+
+  const sourceLabel = isComplimentaryActive
+    ? 'Complimentary Token'
+    : subscription?.gateway === 'razorpay' || subscription?.subscriptionSource === 'razorpay'
+      ? 'Razorpay Recurring'
+      : 'Free Tier';
 
   const isFreeFallbackActive = subscribedPlanId !== 'free' && planId === 'free';
 
-  const cycleLabel =
-    planId === 'free' && !isFreeFallbackActive
+  const cycleLabel = isComplimentaryActive
+    ? isPermanentComplimentary
+      ? 'Permanent Access'
+      : `${complimentary?.durationDays || 30}-Day Complimentary`
+    : planId === 'free' && !isFreeFallbackActive
       ? 'Free Tier'
       : subscription?.billingCycle === 'annual'
         ? 'Annual Billing'
@@ -53,13 +73,26 @@ export const CurrentSubscriptionOverview = ({
           ? 'Monthly Billing'
           : null;
 
-  const startDate = formatDateSafe(subscription?.currentPeriodStart || period?.start);
-  const endDate = formatDateSafe(subscription?.currentPeriodEnd || period?.end);
+  const startDate = formatDateSafe(
+    isComplimentaryActive
+      ? complimentary?.accessStartsAt || subscription?.currentPeriodStart
+      : subscription?.currentPeriodStart || period?.start
+  );
+  const endDate = isPermanentComplimentary
+    ? null
+    : formatDateSafe(
+        isComplimentaryActive
+          ? complimentary?.accessEndsAt || subscription?.currentPeriodEnd
+          : subscription?.currentPeriodEnd || period?.end
+      );
 
   const monthlyPrice = plan?.price?.monthly ?? matchedPlan?.pricing?.monthly;
   const annualPrice = plan?.price?.annual ?? matchedPlan?.pricing?.annual;
-  const displayedPrice =
-    subscription?.billingCycle === 'annual' ? annualPrice : monthlyPrice;
+  const displayedPrice = isComplimentaryActive
+    ? 0
+    : subscription?.billingCycle === 'annual'
+      ? annualPrice
+      : monthlyPrice;
 
   const featureItems = [
     {
@@ -73,6 +106,7 @@ export const CurrentSubscriptionOverview = ({
 
   const isTopPlan = planId === 'agency';
   const canCancelRecurring =
+    !isComplimentaryActive &&
     subscribedPlanId !== 'free' &&
     subscription?.gateway === 'razorpay' &&
     Boolean(subscription?.gatewaySubscriptionId) &&
@@ -83,7 +117,7 @@ export const CurrentSubscriptionOverview = ({
       aria-label="Current Subscription Overview"
       className="bg-[#15191E] border border-white/[0.07] rounded-2xl p-5 sm:p-6 shadow-card space-y-4"
     >
-      {/* Pending Checkout Awaiting Webhook Confirmation Banner (survives page refresh) */}
+      {/* Pending Checkout Awaiting Webhook Confirmation Banner */}
       {pendingCheckout && ['authenticated', 'pending', 'created'].includes(pendingCheckout.status) && (
         <div
           role="status"
@@ -155,6 +189,31 @@ export const CurrentSubscriptionOverview = ({
         </div>
       )}
 
+      {/* Complimentary Token Notice Banner */}
+      {isComplimentaryActive && (
+        <div
+          role="status"
+          className="p-3.5 rounded-xl bg-emerald-500/[0.08] border border-emerald-500/25 text-xs flex flex-wrap items-center justify-between gap-2 text-emerald-200"
+        >
+          <div className="flex items-center gap-2">
+            <Ticket className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+            <span>
+              Activated via <strong>100% Discount Token</strong>{' '}
+              <code className="px-1.5 py-0.5 rounded bg-black/30 font-mono text-emerald-300">
+                {complimentary?.tokenCode}
+              </code>{' '}
+              — no recurring Razorpay charges are scheduled.
+            </span>
+          </div>
+          {isPermanentComplimentary && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 font-mono text-[11px] text-emerald-300">
+              <InfinityIcon className="w-3.5 h-3.5" />
+              <span>Permanent Until Revoked</span>
+            </span>
+          )}
+        </div>
+      )}
+
       <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-6">
         {/* Left: Active Plan Summary */}
         <div className="space-y-4 flex-1">
@@ -167,6 +226,9 @@ export const CurrentSubscriptionOverview = ({
               className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border capitalize ${statusClass}`}
             >
               {status.replace('_', ' ')}
+            </span>
+            <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#101318] text-emerald-300 border border-white/[0.08]">
+              Source: {sourceLabel}
             </span>
             {cancelAtPeriodEnd && (
               <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
@@ -187,9 +249,18 @@ export const CurrentSubscriptionOverview = ({
               </h2>
               {displayedPrice !== undefined && displayedPrice !== null && (
                 <span className="text-sm font-mono font-semibold text-emerald-400">
-                  {formatInr(displayedPrice)}
-                  {planId !== 'free' &&
-                    (subscription?.billingCycle === 'annual' ? ' / year' : ' / month')}
+                  {isComplimentaryActive ? (
+                    <>
+                      <span>₹0</span>{' '}
+                      <span className="text-xs text-emerald-300/80">(100% Complimentary)</span>
+                    </>
+                  ) : (
+                    <>
+                      {formatInr(displayedPrice)}
+                      {planId !== 'free' &&
+                        (subscription?.billingCycle === 'annual' ? ' / year' : ' / month')}
+                    </>
+                  )}
                 </span>
               )}
               {isFreeFallbackActive && (
@@ -206,28 +277,42 @@ export const CurrentSubscriptionOverview = ({
             )}
           </div>
 
-          {/* Dates row - render strictly when provided by backend */}
-          {(startDate || endDate) && (
+          {/* Dates row */}
+          {(startDate || endDate || isPermanentComplimentary) && (
             <div className="flex flex-wrap items-center gap-4 text-xs text-text-secondary pt-1">
               {startDate && (
                 <div className="flex items-center gap-1.5">
                   <Calendar className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-text-muted">Period Start:</span>
+                  <span className="text-text-muted">
+                    {isComplimentaryActive ? 'Access Start:' : 'Period Start:'}
+                  </span>
                   <span className="font-mono text-text-primary">{startDate}</span>
                 </div>
               )}
-              {endDate && (
+              {isPermanentComplimentary ? (
                 <div className="flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-text-muted">
-                    {planId === 'free'
-                      ? 'Monthly Quota Resets:'
-                      : cancelAtPeriodEnd
-                        ? 'Access Ends:'
-                        : 'Renews / Period End:'}
+                  <InfinityIcon className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-text-muted">Access Expiry:</span>
+                  <span className="font-mono text-emerald-300 font-semibold">
+                    Permanent (No Auto-Expiry)
                   </span>
-                  <span className="font-mono text-text-primary">{endDate}</span>
                 </div>
+              ) : (
+                endDate && (
+                  <div className="flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-emerald-400" />
+                    <span className="text-text-muted">
+                      {isComplimentaryActive
+                        ? 'Access Ends:'
+                        : planId === 'free'
+                          ? 'Monthly Quota Resets:'
+                          : cancelAtPeriodEnd
+                            ? 'Access Ends:'
+                            : 'Renews / Period End:'}
+                    </span>
+                    <span className="font-mono text-text-primary">{endDate}</span>
+                  </div>
+                )
               )}
             </div>
           )}
@@ -268,7 +353,7 @@ export const CurrentSubscriptionOverview = ({
             <p className="text-[11px] text-text-muted mt-0.5">
               {isTopPlan
                 ? 'You have full access to Agency tier quotas and features.'
-                : 'Compare paid plans below to increase websites, AI credits, and exports.'}
+                : 'Compare paid plans below or redeem a discount token to unlock higher limits.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center lg:flex-col lg:items-end gap-2">
