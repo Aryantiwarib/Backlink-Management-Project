@@ -20,6 +20,7 @@ import {
 } from '../config/razorpay.js';
 import { subscriptionService } from './subscriptionService.js';
 import { razorpayService } from './razorpayService.js';
+import { logWebhookEvent } from '../utils/webhookLogger.js';
 
 const PENDING_CHECKOUT_REUSE_WINDOW_MS = 30 * 60 * 1000;
 const STALE_WEBHOOK_LOCK_MS = 60 * 1000;
@@ -1016,9 +1017,20 @@ export class BillingService {
    * Verifies HMAC against exact raw request body bytes, enforces strict event idempotency,
    * and applies out-of-order-safe lifecycle transitions.
    */
-  async processRazorpayWebhook({ rawBody, signature, eventIdHeader }) {
+  async processRazorpayWebhook({ rawBody, signature, eventIdHeader, logContext = {} }) {
+    const requestId = logContext?.requestId || null;
+    const headerEventId =
+      typeof eventIdHeader === 'string' && eventIdHeader.trim() ? eventIdHeader.trim() : null;
+
     const { webhookSecret } = getRazorpayCredentials();
     if (!webhookSecret) {
+      logWebhookEvent('error', 'webhook.failed', {
+        requestId,
+        eventId: headerEventId,
+        outcome: 'failed',
+        errorCode: 'WEBHOOK_SECRET_NOT_CONFIGURED',
+        errorMessage: 'Razorpay webhook secret is not configured on the server.'
+      });
       throw createBillingError(
         'Razorpay webhook secret is not configured on the server.',
         'WEBHOOK_SECRET_NOT_CONFIGURED',
@@ -1027,6 +1039,14 @@ export class BillingService {
     }
 
     if (!verifyWebhookSignature({ rawBody, signature, secret: webhookSecret })) {
+      logWebhookEvent('warn', 'webhook.signature_failed', {
+        requestId,
+        eventId: headerEventId,
+        signatureVerified: false,
+        outcome: 'failed',
+        errorCode: 'INVALID_WEBHOOK_SIGNATURE',
+        errorMessage: 'Invalid Razorpay webhook signature.'
+      });
       throw createBillingError(
         'Invalid Razorpay webhook signature.',
         'INVALID_WEBHOOK_SIGNATURE',
@@ -1034,16 +1054,38 @@ export class BillingService {
       );
     }
 
+    logWebhookEvent('info', 'webhook.signature_verified', {
+      requestId,
+      eventId: headerEventId,
+      signatureVerified: true
+    });
+
     let payload;
     try {
       const bodyStr = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : String(rawBody);
       payload = JSON.parse(bodyStr);
     } catch {
+      logWebhookEvent('warn', 'webhook.failed', {
+        requestId,
+        eventId: headerEventId,
+        signatureVerified: true,
+        outcome: 'failed',
+        errorCode: 'INVALID_WEBHOOK_PAYLOAD',
+        errorMessage: 'Malformed JSON webhook payload.'
+      });
       throw createBillingError('Malformed JSON webhook payload.', 'INVALID_WEBHOOK_PAYLOAD', 400);
     }
 
     const eventName = typeof payload?.event === 'string' ? payload.event.trim() : '';
     if (!eventName) {
+      logWebhookEvent('warn', 'webhook.failed', {
+        requestId,
+        eventId: headerEventId,
+        signatureVerified: true,
+        outcome: 'failed',
+        errorCode: 'MISSING_WEBHOOK_EVENT',
+        errorMessage: 'Missing Razorpay event name.'
+      });
       throw createBillingError('Missing Razorpay event name.', 'MISSING_WEBHOOK_EVENT', 400);
     }
 
@@ -1051,10 +1093,7 @@ export class BillingService {
       .createHash('sha256')
       .update(Buffer.isBuffer(rawBody) ? rawBody : String(rawBody))
       .digest('hex');
-    const eventId =
-      typeof eventIdHeader === 'string' && eventIdHeader.trim()
-        ? eventIdHeader.trim()
-        : `hash_${rawDigest}`;
+    const eventId = headerEventId || `hash_${rawDigest}`;
 
     const rzpSub = payload?.payload?.subscription?.entity || null;
     const rzpPayment = payload?.payload?.payment?.entity || null;
@@ -1067,9 +1106,35 @@ export class BillingService {
       fromRazorpayTimestamp(rzpPayment?.created_at) ||
       new Date();
 
+    if (logContext && typeof logContext === 'object') {
+      logContext.event = eventName;
+      logContext.eventId = eventId;
+      logContext.razorpaySubscriptionId = subId;
+    }
+
+    logWebhookEvent('info', 'webhook.parsed', {
+      requestId,
+      event: eventName,
+      eventId,
+      signatureVerified: true,
+      razorpaySubscriptionId: subId
+    });
+
     // Acquire atomic idempotency lock in WebhookEvent collection (fast lookup + unique index race guard)
     const resolveExistingEvent = async (existing) => {
       if (['processed', 'ignored'].includes(existing.processingStatus)) {
+        if (logContext && typeof logContext === 'object') {
+          logContext.outcome = 'duplicate';
+        }
+        logWebhookEvent('info', 'webhook.duplicate', {
+          requestId,
+          event: eventName,
+          eventId,
+          signatureVerified: true,
+          outcome: 'duplicate',
+          razorpaySubscriptionId: subId,
+          attempts: existing.attempts
+        });
         return { duplicateResponse: { received: true, duplicate: true, eventId, event: eventName } };
       }
 
@@ -1136,11 +1201,27 @@ export class BillingService {
     }
 
     try {
-      if (!subId) {
+      const markIgnored = async (reason) => {
         eventRecord.processingStatus = 'ignored';
         eventRecord.processedAt = new Date();
         await eventRecord.save();
-        return { received: true, ignored: true, reason: 'No subscription ID in event payload.' };
+        if (logContext && typeof logContext === 'object') {
+          logContext.outcome = 'ignored';
+        }
+        logWebhookEvent('info', 'webhook.ignored', {
+          requestId,
+          event: eventName,
+          eventId,
+          signatureVerified: true,
+          outcome: 'ignored',
+          razorpaySubscriptionId: subId,
+          reason
+        });
+        return { received: true, ignored: true, ...(reason ? { reason } : {}) };
+      };
+
+      if (!subId) {
+        return await markIgnored('No subscription ID in event payload.');
       }
 
       const subscription = await Subscription.findOne({
@@ -1151,29 +1232,20 @@ export class BillingService {
       });
 
       if (!subscription) {
-        eventRecord.processingStatus = 'ignored';
-        eventRecord.processedAt = new Date();
-        await eventRecord.save();
-        return { received: true, ignored: true, reason: 'Unrecognized Razorpay subscription ID.' };
+        return await markIgnored('Unrecognized Razorpay subscription ID.');
       }
 
       return await withUserBillingLock(subscription.userId, async () => {
         const freshSub = await Subscription.findById(subscription._id);
         if (!freshSub) {
-          eventRecord.processingStatus = 'ignored';
-          eventRecord.processedAt = new Date();
-          await eventRecord.save();
-          return { received: true, ignored: true };
+          return await markIgnored();
         }
 
         const isPendingTarget = freshSub.pendingCheckout?.razorpaySubscriptionId === subId;
         const isActiveTarget = freshSub.gatewaySubscriptionId === subId;
 
         if (!isPendingTarget && !isActiveTarget) {
-          eventRecord.processingStatus = 'ignored';
-          eventRecord.processedAt = new Date();
-          await eventRecord.save();
-          return { received: true, ignored: true, reason: 'Superseded subscription reference.' };
+          return await markIgnored('Superseded subscription reference.');
         }
 
         const resolved = resolvePlanAndCycleFromGateway({
@@ -1449,6 +1521,18 @@ export class BillingService {
             eventRecord.processingStatus = 'ignored';
             eventRecord.processedAt = new Date();
             await eventRecord.save();
+            if (logContext && typeof logContext === 'object') {
+              logContext.outcome = 'ignored';
+            }
+            logWebhookEvent('info', 'webhook.ignored', {
+              requestId,
+              event: eventName,
+              eventId,
+              signatureVerified: true,
+              outcome: 'ignored',
+              razorpaySubscriptionId: subId,
+              reason: `Unhandled event type: ${eventName}`
+            });
             return { received: true, ignored: true, event: eventName };
           }
         }
@@ -1456,6 +1540,19 @@ export class BillingService {
         eventRecord.processingStatus = 'processed';
         eventRecord.processedAt = new Date();
         await eventRecord.save();
+
+        if (logContext && typeof logContext === 'object') {
+          logContext.outcome = 'processed';
+        }
+        logWebhookEvent('info', 'webhook.processed', {
+          requestId,
+          event: eventName,
+          eventId,
+          signatureVerified: true,
+          outcome: 'processed',
+          razorpaySubscriptionId: subId,
+          attempts: eventRecord.attempts
+        });
 
         return {
           received: true,
@@ -1469,6 +1566,22 @@ export class BillingService {
       eventRecord.processingStatus = 'failed';
       eventRecord.lastError = err.message;
       await eventRecord.save().catch(() => {});
+
+      if (logContext && typeof logContext === 'object') {
+        logContext.outcome = 'failed';
+      }
+      logWebhookEvent('error', 'webhook.failed', {
+        requestId,
+        event: eventName,
+        eventId,
+        signatureVerified: true,
+        outcome: 'failed',
+        razorpaySubscriptionId: subId,
+        errorCode: err.code || 'WEBHOOK_PROCESSING_FAILED',
+        errorMessage: err.message,
+        attempts: eventRecord.attempts
+      });
+
       throw err;
     }
   }

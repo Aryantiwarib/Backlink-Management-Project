@@ -15,6 +15,7 @@ import PaymentTransaction from '../models/PaymentTransaction.js';
 import WebhookEvent from '../models/WebhookEvent.js';
 import { createAuthToken } from '../utils/tokenHelper.js';
 import { setRazorpayClientOverride } from '../services/razorpayService.js';
+import { setWebhookLogSink } from '../utils/webhookLogger.js';
 import { usageService } from '../services/usageService.js';
 import { subscriptionService } from '../services/subscriptionService.js';
 
@@ -892,5 +893,207 @@ describe('LINKORA — Phase 5: Razorpay Recurring Subscription Integration (Mong
     const afterCancelWebhook = await subscriptionService.getUserPlan(userA._id);
     assert.equal(afterCancelWebhook.plan.id, 'free');
     assert.equal(afterCancelWebhook.status, 'cancelled');
+  });
+
+  it('9. emits structured logs for webhook arrival, signature verification, processed/duplicate/ignored outcomes, and HTTP status without leaking secrets or PII', async () => {
+    const checkout = await request(app)
+      .post('/api/subscription/checkout')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ plan: 'growth', billingCycle: 'monthly' })
+      .expect(201);
+    const subId = checkout.body.data.subscriptionId;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const payloadRaw = JSON.stringify({
+      event: 'subscription.charged',
+      created_at: nowSec,
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: TEST_PLANS_MAP.RAZORPAY_PLAN_GROWTH_MONTHLY,
+            status: 'active',
+            current_start: nowSec,
+            current_end: nowSec + 30 * 86400
+          }
+        },
+        payment: {
+          entity: {
+            id: 'pay_log_pii_guard_1',
+            subscription_id: subId,
+            amount: 99900,
+            currency: 'INR',
+            status: 'captured',
+            email: 'sensitive.buyer@example.com',
+            contact: '+919876543210',
+            vpa: 'buyer@okaxis',
+            card: { last4: '4242', network: 'Visa' },
+            created_at: nowSec
+          }
+        }
+      }
+    });
+
+    const validSig = signWebhook(payloadRaw);
+    const capturedLogs = [];
+    setWebhookLogSink((entry) => capturedLogs.push(entry));
+
+    try {
+      // 1) Processed delivery
+      await request(app)
+        .post('/api/webhooks/razorpay')
+        .set('Content-Type', 'application/json')
+        .set('x-razorpay-signature', validSig)
+        .set('x-razorpay-event-id', 'evt_log_processed_1')
+        .send(payloadRaw)
+        .expect(200);
+
+      const sigVerifiedLog = capturedLogs.find((l) => l.stage === 'webhook.signature_verified');
+      const processedLog = capturedLogs.find((l) => l.stage === 'webhook.processed');
+      const responseLog = capturedLogs.find((l) => l.stage === 'webhook.response');
+      assert.ok(capturedLogs.some((l) => l.stage === 'webhook.received'));
+      assert.equal(sigVerifiedLog?.signatureVerified, true);
+      assert.equal(processedLog?.event, 'subscription.charged');
+      assert.equal(processedLog?.eventId, 'evt_log_processed_1');
+      assert.equal(processedLog?.outcome, 'processed');
+      assert.equal(responseLog?.httpStatus, 200);
+      assert.equal(responseLog?.outcome, 'processed');
+
+      // Ensure zero secrets, signatures, full payment details, phone numbers, or emails leaked
+      const serialized = JSON.stringify(capturedLogs);
+      for (const forbidden of [
+        TEST_KEY_ID,
+        TEST_KEY_SECRET,
+        TEST_WEBHOOK_SECRET,
+        validSig,
+        'pay_log_pii_guard_1',
+        'sensitive.buyer@example.com',
+        '9876543210',
+        '4242',
+        'buyer@okaxis'
+      ]) {
+        assert.ok(
+          !serialized.includes(forbidden),
+          `Webhook logs must never include sensitive value: ${forbidden}`
+        );
+      }
+
+      // 2) Duplicate delivery
+      capturedLogs.length = 0;
+      await request(app)
+        .post('/api/webhooks/razorpay')
+        .set('Content-Type', 'application/json')
+        .set('x-razorpay-signature', validSig)
+        .set('x-razorpay-event-id', 'evt_log_processed_1')
+        .send(payloadRaw)
+        .expect(200);
+
+      const dupLog = capturedLogs.find((l) => l.stage === 'webhook.duplicate');
+      const dupResp = capturedLogs.find((l) => l.stage === 'webhook.response');
+      assert.equal(dupLog?.outcome, 'duplicate');
+      assert.equal(dupLog?.eventId, 'evt_log_processed_1');
+      assert.equal(dupResp?.httpStatus, 200);
+      assert.equal(dupResp?.outcome, 'duplicate');
+
+      // 3) Invalid signature rejection log
+      capturedLogs.length = 0;
+      await request(app)
+        .post('/api/webhooks/razorpay')
+        .set('Content-Type', 'application/json')
+        .set('x-razorpay-signature', 'bad_sig_0000')
+        .set('x-razorpay-event-id', 'evt_log_bad_sig')
+        .send(payloadRaw)
+        .expect(401);
+
+      const badSigLog = capturedLogs.find((l) => l.stage === 'webhook.signature_failed');
+      const badSigResp = capturedLogs.find((l) => l.stage === 'webhook.response');
+      assert.equal(badSigLog?.signatureVerified, false);
+      assert.equal(badSigLog?.outcome, 'failed');
+      assert.equal(badSigResp?.httpStatus, 401);
+      assert.equal(badSigResp?.errorCode, 'INVALID_WEBHOOK_SIGNATURE');
+      assert.ok(!JSON.stringify(capturedLogs).includes('bad_sig_0000'));
+    } finally {
+      setWebhookLogSink(null);
+    }
+  });
+
+  it('10. logs sanitized error details and final 500 status when webhook processing fails, then recovers on retry', async () => {
+    const checkout = await request(app)
+      .post('/api/subscription/checkout')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ plan: 'starter', billingCycle: 'monthly' })
+      .expect(201);
+    const subId = checkout.body.data.subscriptionId;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const rawEvent = JSON.stringify({
+      event: 'subscription.activated',
+      created_at: nowSec,
+      payload: {
+        subscription: {
+          entity: {
+            id: subId,
+            plan_id: TEST_PLANS_MAP.RAZORPAY_PLAN_STARTER_MONTHLY,
+            status: 'active',
+            current_start: nowSec,
+            current_end: nowSec + 30 * 86400
+          }
+        }
+      }
+    });
+    const sig = signWebhook(rawEvent);
+    const capturedLogs = [];
+    setWebhookLogSink((entry) => capturedLogs.push(entry));
+
+    const origFindById = Subscription.findById;
+    try {
+      // Simulate transient DB error during webhook subscription lookup (including an accidental email to test scrubber)
+      Subscription.findById = async () => {
+        throw new Error(`Transient Mongo outage affecting owner alice@linkora-test.io +919876543210 ${TEST_WEBHOOK_SECRET}`);
+      };
+
+      await request(app)
+        .post('/api/webhooks/razorpay')
+        .set('Content-Type', 'application/json')
+        .set('x-razorpay-signature', sig)
+        .set('x-razorpay-event-id', 'evt_log_retry_1')
+        .send(rawEvent)
+        .expect(500);
+
+      const failedLog = capturedLogs.find((l) => l.stage === 'webhook.failed');
+      const errRespLog = capturedLogs.find((l) => l.stage === 'webhook.response');
+      assert.equal(failedLog?.outcome, 'failed');
+      assert.equal(failedLog?.event, 'subscription.activated');
+      assert.equal(failedLog?.eventId, 'evt_log_retry_1');
+      assert.ok(failedLog?.errorMessage?.includes('Transient Mongo outage'));
+      assert.ok(!failedLog?.errorMessage?.includes('alice@linkora-test.io'));
+      assert.ok(!failedLog?.errorMessage?.includes('9876543210'));
+      assert.ok(!failedLog?.errorMessage?.includes(TEST_WEBHOOK_SECRET));
+      assert.ok(!failedLog?.errorMessage?.includes('_secret_123456'));
+      assert.equal(errRespLog?.httpStatus, 500);
+      assert.equal(errRespLog?.outcome, 'failed');
+
+      // Restore DB method and confirm retry succeeds seamlessly with processed status
+      Subscription.findById = origFindById;
+      capturedLogs.length = 0;
+
+      const retryRes = await request(app)
+        .post('/api/webhooks/razorpay')
+        .set('Content-Type', 'application/json')
+        .set('x-razorpay-signature', sig)
+        .set('x-razorpay-event-id', 'evt_log_retry_1')
+        .send(rawEvent)
+        .expect(200);
+      assert.equal(retryRes.body.processed, true);
+
+      const retryProcessed = capturedLogs.find((l) => l.stage === 'webhook.processed');
+      const retryResp = capturedLogs.find((l) => l.stage === 'webhook.response');
+      assert.equal(retryProcessed?.attempts, 2);
+      assert.equal(retryProcessed?.outcome, 'processed');
+      assert.equal(retryResp?.httpStatus, 200);
+    } finally {
+      Subscription.findById = origFindById;
+      setWebhookLogSink(null);
+    }
   });
 });
