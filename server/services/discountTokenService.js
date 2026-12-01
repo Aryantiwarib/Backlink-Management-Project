@@ -54,6 +54,70 @@ async function withUserRedemptionLock(userId, fn) {
   }
 }
 
+export function calculateDiscountPricing({
+  plan,
+  billingCycle = BILLING_CYCLES.MONTHLY,
+  discountPercentage
+}) {
+  const normalizedPlan = typeof plan === 'string' ? plan.trim().toLowerCase() : '';
+  const rawCycle =
+    typeof billingCycle === 'string' && billingCycle.trim()
+      ? billingCycle.trim().toLowerCase()
+      : BILLING_CYCLES.MONTHLY;
+
+  if (!Object.values(BILLING_CYCLES).includes(rawCycle)) {
+    throw createTokenError(
+      'Billing cycle must be either monthly or annual.',
+      'INVALID_BILLING_CYCLE',
+      400
+    );
+  }
+
+  const pricing = getPlanPricePaise(normalizedPlan, rawCycle);
+  if (!pricing || !Number.isInteger(pricing.amountPaise) || pricing.amountPaise <= 0) {
+    throw createTokenError(
+      'Unable to resolve plan pricing for the selected plan and billing cycle.',
+      'INVALID_PLAN_PRICING',
+      400
+    );
+  }
+
+  const pct = Number(discountPercentage);
+  if (!Number.isInteger(pct) || pct < 1 || pct > 100) {
+    throw createTokenError('Invalid discount percentage.', 'INVALID_DISCOUNT_PERCENTAGE', 400);
+  }
+
+  const originalAmountPaise = pricing.amountPaise;
+  const discountAmountPaise =
+    pct === 100 ? originalAmountPaise : Math.round((originalAmountPaise * pct) / 100);
+  const payableAmountPaise = originalAmountPaise - discountAmountPaise;
+
+  if (pct < 100 && payableAmountPaise <= 0) {
+    throw createTokenError(
+      'Discounted payable amount must be greater than zero for Razorpay checkout.',
+      'INVALID_PAYABLE_AMOUNT',
+      400
+    );
+  }
+
+  return {
+    plan: normalizedPlan,
+    billingCycle: rawCycle,
+    discountPercentage: pct,
+    originalAmountPaise,
+    originalPriceInr: Number((originalAmountPaise / 100).toFixed(2)),
+    discountAmountPaise,
+    discountAmountInr: Number((discountAmountPaise / 100).toFixed(2)),
+    payableAmountPaise,
+    payableAmountInr: Number((payableAmountPaise / 100).toFixed(2)),
+    recurringAmountPaise: originalAmountPaise,
+    recurringAmountInr: Number((originalAmountPaise / 100).toFixed(2)),
+    currency: pricing.currency || 'INR',
+    isFullDiscount: pct === 100,
+    requiresPayment: pct < 100
+  };
+}
+
 export function generateSecureTokenCode(prefix = 'LNK') {
   const bytes = crypto.randomBytes(12);
   let raw = '';
@@ -705,9 +769,10 @@ export class DiscountTokenService {
   }
 
   /**
-   * User: Validate a discount token purely server-side without modifying redemption counters.
+   * User: Validate a discount token (both 100% complimentary and 1%–99% partial)
+   * purely server-side without modifying redemption counters.
    */
-  async validateToken({ userId, tokenCode, plan }) {
+  async validateToken({ userId, tokenCode, plan, billingCycle = BILLING_CYCLES.MONTHLY }) {
     if (!userId) {
       throw createTokenError('Authentication required.', 'UNAUTHORIZED', 401);
     }
@@ -748,14 +813,6 @@ export class DiscountTokenService {
       );
     }
 
-    if (tokenDoc.discountPercentage !== 100) {
-      throw createTokenError(
-        `This token offers a ${tokenDoc.discountPercentage}% discount. Only 100% complimentary discount tokens can activate a plan without Razorpay checkout.`,
-        'PARTIAL_DISCOUNT_UNSUPPORTED',
-        400
-      );
-    }
-
     if (tokenDoc.audience === TOKEN_AUDIENCES.SPECIFIC_USERS) {
       const allowed = tokenDoc.allowedUserIds.some((id) => String(id) === String(userId));
       if (!allowed) {
@@ -775,12 +832,32 @@ export class DiscountTokenService {
       );
     }
 
+    const subscription = await checkUserEligibilityForComplimentary(userId);
+
     if (!tokenDoc.allowMultiplePerUser) {
-      const priorRedemption = await DiscountTokenRedemption.exists({
+      const ownCreatedPendingRedemptionId =
+        subscription?.pendingCheckout?.status === 'created' &&
+        subscription?.pendingCheckout?.redemptionId
+          ? String(subscription.pendingCheckout.redemptionId)
+          : null;
+
+      const priorQuery = {
         tokenId: tokenDoc._id,
         userId,
-        status: { $ne: REDEMPTION_STATUSES.ROLLED_BACK }
-      });
+        status: {
+          $in: [
+            REDEMPTION_STATUSES.PENDING_PAYMENT,
+            REDEMPTION_STATUSES.ACTIVE,
+            REDEMPTION_STATUSES.EXPIRED,
+            REDEMPTION_STATUSES.REVOKED
+          ]
+        }
+      };
+      if (ownCreatedPendingRedemptionId) {
+        priorQuery._id = { $ne: ownCreatedPendingRedemptionId };
+      }
+
+      const priorRedemption = await DiscountTokenRedemption.exists(priorQuery);
       if (priorRedemption) {
         throw createTokenError(
           'You have already redeemed this discount token.',
@@ -790,40 +867,379 @@ export class DiscountTokenService {
       }
     }
 
-    await checkUserEligibilityForComplimentary(userId);
-
     const previewPlanKey = normalizedPlan || tokenDoc.applicablePlans[0];
     const previewPlanConfig = getPlan(previewPlanKey);
-    const pricing = getPlanPricePaise(previewPlanKey, BILLING_CYCLES.MONTHLY);
-    const originalPriceInr = pricing?.amountInr ?? 0;
+    const pricing = calculateDiscountPricing({
+      plan: previewPlanKey,
+      billingCycle: billingCycle || BILLING_CYCLES.MONTHLY,
+      discountPercentage: tokenDoc.discountPercentage
+    });
 
-    const accessStartsAt = now;
+    const accessStartsAt = pricing.isFullDiscount ? now : null;
     const accessEndsAt =
-      tokenDoc.durationType === TOKEN_DURATION_TYPES.PERMANENT
-        ? null
-        : new Date(now.getTime() + tokenDoc.durationDays * 86400_000);
+      pricing.isFullDiscount && tokenDoc.durationType !== TOKEN_DURATION_TYPES.PERMANENT
+        ? new Date(now.getTime() + tokenDoc.durationDays * 86400_000)
+        : null;
 
     return {
       valid: true,
       tokenId: String(tokenDoc._id),
       token: tokenDoc.token,
       label: tokenDoc.name || null,
-      discountPercentage: tokenDoc.discountPercentage,
+      discountPercentage: pricing.discountPercentage,
+      isFullDiscount: pricing.isFullDiscount,
+      requiresPayment: pricing.requiresPayment,
+      discountScope: pricing.isFullDiscount ? 'complimentary_access' : 'first_billing_period',
       applicablePlans: tokenDoc.applicablePlans,
       selectedPlan: previewPlanKey,
       selectedPlanName: previewPlanConfig?.name || previewPlanKey,
+      billingCycle: pricing.billingCycle,
       audience: tokenDoc.audience,
       durationType: tokenDoc.durationType,
       durationDays: tokenDoc.durationDays,
       accessStartsAt,
       accessEndsAt,
-      originalPriceInr,
-      discountAmountInr: originalPriceInr,
-      payableAmountInr: 0,
-      currency: 'INR',
+      originalAmountPaise: pricing.originalAmountPaise,
+      originalPriceInr: pricing.originalPriceInr,
+      discountAmountPaise: pricing.discountAmountPaise,
+      discountAmountInr: pricing.discountAmountInr,
+      payableAmountPaise: pricing.payableAmountPaise,
+      payableAmountInr: pricing.payableAmountInr,
+      recurringAmountPaise: pricing.recurringAmountPaise,
+      recurringAmountInr: pricing.recurringAmountInr,
+      currency: pricing.currency,
       maxRedemptions: tokenDoc.maxRedemptions,
       redeemedCount: tokenDoc.redeemedCount
     };
+  }
+
+  /**
+   * Reserve a 1%–99% partial discount token slot for Razorpay checkout (`pending_payment`).
+   * Never grants access directly and releases cleanly if checkout creation or payment fails.
+   */
+  async reserveTokenForRazorpayCheckout({
+    userId,
+    tokenCode,
+    plan,
+    billingCycle = BILLING_CYCLES.MONTHLY
+  }) {
+    if (!userId) {
+      throw createTokenError('Authentication required.', 'UNAUTHORIZED', 401);
+    }
+
+    const targetPlan = typeof plan === 'string' ? plan.trim().toLowerCase() : '';
+    if (!PAID_PLAN_KEYS.includes(targetPlan)) {
+      throw createTokenError(
+        'A valid paid plan (starter, growth, or agency) is required.',
+        'INVALID_PLAN',
+        400
+      );
+    }
+
+    return withUserRedemptionLock(userId, async () => {
+      const validation = await this.validateToken({
+        userId,
+        tokenCode,
+        plan: targetPlan,
+        billingCycle
+      });
+
+      if (validation.discountPercentage === 100 || !validation.requiresPayment) {
+        throw createTokenError(
+          'This 100% complimentary token activates your plan directly without Razorpay payment.',
+          'FULL_DISCOUNT_NO_PAYMENT_REQUIRED',
+          400
+        );
+      }
+
+      if (!Number.isInteger(validation.payableAmountPaise) || validation.payableAmountPaise <= 0) {
+        throw createTokenError(
+          'Discounted payable amount must be positive for Razorpay checkout.',
+          'INVALID_PAYABLE_AMOUNT',
+          400
+        );
+      }
+
+      const now = new Date();
+      const reservedToken = await DiscountToken.findOneAndUpdate(
+        {
+          _id: validation.tokenId,
+          status: TOKEN_STATUSES.ACTIVE,
+          discountPercentage: { $lt: 100, $gte: 1 },
+          applicablePlans: targetPlan,
+          $and: [
+            { $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }] },
+            {
+              $or: [
+                { maxRedemptions: null },
+                { $expr: { $lt: ['$redeemedCount', '$maxRedemptions'] } }
+              ]
+            }
+          ]
+        },
+        [
+          {
+            $set: {
+              redeemedCount: { $add: ['$redeemedCount', 1] },
+              status: {
+                $cond: [
+                  {
+                    $and: [
+                      { $ne: ['$maxRedemptions', null] },
+                      { $gte: [{ $add: ['$redeemedCount', 1] }, '$maxRedemptions'] }
+                    ]
+                  },
+                  TOKEN_STATUSES.EXHAUSTED,
+                  TOKEN_STATUSES.ACTIVE
+                ]
+              }
+            }
+          }
+        ],
+        { returnDocument: 'after', updatePipeline: true }
+      );
+
+      if (!reservedToken) {
+        throw createTokenError(
+          'Discount token is no longer available or reached its redemption limit.',
+          'TOKEN_EXHAUSTED',
+          409
+        );
+      }
+
+      let createdRedemption = null;
+      try {
+        try {
+          createdRedemption = await DiscountTokenRedemption.create({
+            tokenId: reservedToken._id,
+            tokenCode: reservedToken.token,
+            userId,
+            plan: targetPlan,
+            discountPercentage: reservedToken.discountPercentage,
+            billingCycle: validation.billingCycle,
+            originalAmountPaise: validation.originalAmountPaise,
+            discountAmountPaise: validation.discountAmountPaise,
+            payableAmountPaise: validation.payableAmountPaise,
+            durationType: reservedToken.durationType,
+            durationDays: reservedToken.durationDays,
+            singleUsePerUser: !reservedToken.allowMultiplePerUser,
+            redeemedAt: now,
+            accessStartsAt: null,
+            accessEndsAt: null,
+            status: REDEMPTION_STATUSES.PENDING_PAYMENT
+          });
+        } catch (err) {
+          if (err.code === 11000) {
+            throw createTokenError(
+              'You already have an active or pending redemption for this discount token.',
+              'TOKEN_ALREADY_REDEEMED',
+              409
+            );
+          }
+          throw err;
+        }
+
+        await DiscountTokenAuditLog.create({
+          action: TOKEN_AUDIT_ACTIONS.TOKEN_RESERVED,
+          tokenId: reservedToken._id,
+          tokenCode: reservedToken.token,
+          redemptionId: createdRedemption._id,
+          actorUserId: userId,
+          actorRole: 'user',
+          targetUserId: userId,
+          plan: targetPlan,
+          metadata: {
+            billingCycle: validation.billingCycle,
+            discountPercentage: validation.discountPercentage,
+            originalAmountPaise: validation.originalAmountPaise,
+            discountAmountPaise: validation.discountAmountPaise,
+            payableAmountPaise: validation.payableAmountPaise
+          }
+        });
+
+        return {
+          tokenId: String(reservedToken._id),
+          tokenCode: reservedToken.token,
+          discountPercentage: validation.discountPercentage,
+          billingCycle: validation.billingCycle,
+          originalAmountPaise: validation.originalAmountPaise,
+          originalPriceInr: validation.originalPriceInr,
+          discountAmountPaise: validation.discountAmountPaise,
+          discountAmountInr: validation.discountAmountInr,
+          payableAmountPaise: validation.payableAmountPaise,
+          payableAmountInr: validation.payableAmountInr,
+          recurringAmountPaise: validation.recurringAmountPaise,
+          recurringAmountInr: validation.recurringAmountInr,
+          currency: validation.currency,
+          redemptionId: String(createdRedemption._id),
+          redemption: createdRedemption
+        };
+      } catch (err) {
+        await DiscountToken.findOneAndUpdate(
+          { _id: reservedToken._id, redeemedCount: { $gt: 0 } },
+          [
+            {
+              $set: {
+                redeemedCount: { $subtract: ['$redeemedCount', 1] },
+                status: {
+                  $cond: [
+                    { $eq: ['$status', TOKEN_STATUSES.EXHAUSTED] },
+                    TOKEN_STATUSES.ACTIVE,
+                    '$status'
+                  ]
+                }
+              }
+            }
+          ],
+          { updatePipeline: true }
+        ).catch(() => {});
+
+        if (createdRedemption) {
+          await DiscountTokenRedemption.updateOne(
+            { _id: createdRedemption._id },
+            {
+              $set: {
+                status: REDEMPTION_STATUSES.RELEASED,
+                releasedAt: new Date(),
+                releaseReason: err.message
+              }
+            }
+          ).catch(() => {});
+        }
+
+        throw err;
+      }
+    });
+  }
+
+  /**
+   * Link created Razorpay subscription ID onto an active pending_payment reservation.
+   */
+  async attachRazorpaySubscriptionToReservation({ redemptionId, razorpaySubscriptionId }) {
+    if (!redemptionId || !razorpaySubscriptionId) return null;
+    return DiscountTokenRedemption.findOneAndUpdate(
+      { _id: redemptionId, status: REDEMPTION_STATUSES.PENDING_PAYMENT },
+      { $set: { razorpaySubscriptionId } },
+      { returnDocument: 'after' }
+    );
+  }
+
+  /**
+   * Idempotently finalize a pending_payment partial-discount token reservation once Razorpay
+   * payment is verified & captured. Safe against concurrent verify + webhook retries.
+   */
+  async finalizeTokenRedemptionPayment({
+    redemptionId,
+    subscriptionId = null,
+    paymentTransactionId = null,
+    razorpaySubscriptionId = null,
+    periodStart = new Date(),
+    periodEnd = null
+  }) {
+    if (!redemptionId) return null;
+
+    const updated = await DiscountTokenRedemption.findOneAndUpdate(
+      { _id: redemptionId, status: REDEMPTION_STATUSES.PENDING_PAYMENT },
+      {
+        $set: {
+          status: REDEMPTION_STATUSES.ACTIVE,
+          subscriptionId,
+          paymentTransactionId,
+          ...(razorpaySubscriptionId ? { razorpaySubscriptionId } : {}),
+          redeemedAt: periodStart || new Date(),
+          accessStartsAt: periodStart || new Date(),
+          accessEndsAt: periodEnd || null
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!updated) {
+      return DiscountTokenRedemption.findById(redemptionId);
+    }
+
+    await DiscountTokenAuditLog.create({
+      action: TOKEN_AUDIT_ACTIONS.TOKEN_REDEEMED,
+      tokenId: updated.tokenId,
+      tokenCode: updated.tokenCode,
+      redemptionId: updated._id,
+      actorUserId: updated.userId,
+      actorRole: 'system',
+      targetUserId: updated.userId,
+      plan: updated.plan,
+      metadata: {
+        billingCycle: updated.billingCycle,
+        discountPercentage: updated.discountPercentage,
+        originalAmountPaise: updated.originalAmountPaise,
+        discountAmountPaise: updated.discountAmountPaise,
+        payableAmountPaise: updated.payableAmountPaise,
+        razorpaySubscriptionId: updated.razorpaySubscriptionId,
+        discountScope: 'first_billing_period'
+      }
+    }).catch(() => {});
+
+    return updated;
+  }
+
+  /**
+   * Idempotently release a pending_payment token reservation and restore 1 slot on DiscountToken.
+   */
+  async releasePendingTokenReservation({
+    redemptionId,
+    reason = 'checkout_abandoned_or_failed',
+    actorRole = 'user',
+    actorUserId = null
+  }) {
+    if (!redemptionId) return { released: false };
+
+    const released = await DiscountTokenRedemption.findOneAndUpdate(
+      { _id: redemptionId, status: REDEMPTION_STATUSES.PENDING_PAYMENT },
+      {
+        $set: {
+          status: REDEMPTION_STATUSES.RELEASED,
+          releasedAt: new Date(),
+          releaseReason: reason
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!released) {
+      return { released: false };
+    }
+
+    await DiscountToken.findOneAndUpdate(
+      { _id: released.tokenId, redeemedCount: { $gt: 0 } },
+      [
+        {
+          $set: {
+            redeemedCount: { $subtract: ['$redeemedCount', 1] },
+            status: {
+              $cond: [
+                { $eq: ['$status', TOKEN_STATUSES.EXHAUSTED] },
+                TOKEN_STATUSES.ACTIVE,
+                '$status'
+              ]
+            }
+          }
+        }
+      ],
+      { updatePipeline: true }
+    );
+
+    await DiscountTokenAuditLog.create({
+      action: TOKEN_AUDIT_ACTIONS.TOKEN_RESERVATION_RELEASED,
+      tokenId: released.tokenId,
+      tokenCode: released.tokenCode,
+      redemptionId: released._id,
+      actorUserId: actorUserId || released.userId,
+      actorRole,
+      targetUserId: released.userId,
+      plan: released.plan,
+      reason
+    }).catch(() => {});
+
+    return { released: true, redemption: released };
   }
 
   /**
@@ -851,6 +1267,14 @@ export class DiscountTokenService {
         tokenCode,
         plan: targetPlan
       });
+
+      if (validation.discountPercentage !== 100) {
+        throw createTokenError(
+          `This token provides a ${validation.discountPercentage}% discount and must be redeemed through Razorpay Checkout (₹${validation.payableAmountInr} payable).`,
+          'PARTIAL_DISCOUNT_REQUIRES_CHECKOUT',
+          400
+        );
+      }
 
       const now = new Date();
       const tokenId = validation.tokenId;
@@ -943,6 +1367,18 @@ export class DiscountTokenService {
 
         // 4) Guarded atomic Subscription activation — NEVER overwrites an active Razorpay subscription
         const subscriptionDoc = await subscriptionService.getOrCreateUserSubscription(userId);
+        if (
+          subscriptionDoc.pendingCheckout?.status === 'created' &&
+          subscriptionDoc.pendingCheckout?.redemptionId
+        ) {
+          await this.releasePendingTokenReservation({
+            redemptionId: subscriptionDoc.pendingCheckout.redemptionId,
+            reason: 'superseded_by_complimentary_token',
+            actorRole: 'user',
+            actorUserId: userId
+          });
+        }
+
         const updatedSub = await Subscription.findOneAndUpdate(
           {
             _id: subscriptionDoc._id,
@@ -973,6 +1409,15 @@ export class DiscountTokenService {
                 razorpaySubscriptionId: null,
                 razorpayPlanId: null,
                 expectedAmountPaise: null,
+                originalAmountPaise: null,
+                discountAmountPaise: 0,
+                discountPercentage: 0,
+                discountTokenId: null,
+                discountTokenCode: null,
+                redemptionId: null,
+                isDiscountedFirstPeriod: false,
+                firstCycleStartAt: null,
+                firstCycleEndAt: null,
                 currency: 'INR',
                 status: 'none',
                 razorpayPaymentId: null,
@@ -1022,6 +1467,8 @@ export class DiscountTokenService {
           amountPaise: 0,
           amountInr: 0,
           originalAmountInr,
+          discountAmountPaise: pricing?.amountPaise ?? 0,
+          discountAmountInr: originalAmountInr,
           discountPercentage: 100,
           discountTokenId: reservedToken._id,
           discountTokenCode: reservedToken.token,
@@ -1133,7 +1580,13 @@ export class DiscountTokenService {
 
     const records = await DiscountTokenRedemption.find({
       userId,
-      status: { $ne: REDEMPTION_STATUSES.ROLLED_BACK }
+      status: {
+        $nin: [
+          REDEMPTION_STATUSES.ROLLED_BACK,
+          REDEMPTION_STATUSES.RELEASED,
+          REDEMPTION_STATUSES.PENDING_PAYMENT
+        ]
+      }
     })
       .sort({ redeemedAt: -1 })
       .limit(50)
@@ -1145,6 +1598,10 @@ export class DiscountTokenService {
       plan: r.plan,
       planName: getPlan(r.plan)?.name || r.plan,
       discountPercentage: r.discountPercentage,
+      billingCycle: r.billingCycle || null,
+      originalAmountPaise: r.originalAmountPaise ?? null,
+      discountAmountPaise: r.discountAmountPaise ?? null,
+      payableAmountPaise: r.payableAmountPaise ?? null,
       durationType: r.durationType,
       durationDays: r.durationDays,
       redeemedAt: r.redeemedAt,

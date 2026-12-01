@@ -43,13 +43,30 @@ export const subscriptionService = {
 
   /**
    * Create recurring Razorpay subscription on backend.
-   * Sends ONLY internal planId and billingCycle; server derives pricing and Razorpay Plan ID.
+   * Sends internal planId, billingCycle, and optional partial-discount token code;
+   * server derives pricing, discount amounts, and Razorpay Plan ID.
    * POST /api/subscription/checkout
    */
-  async createCheckout({ planId, billingCycle }) {
+  async createCheckout({ planId, billingCycle, token = null }) {
     const res = await subscriptionFetch('/subscription/checkout', {
       method: 'POST',
-      body: JSON.stringify({ plan: planId, billingCycle })
+      body: JSON.stringify({
+        plan: planId,
+        billingCycle,
+        ...(token ? { token } : {})
+      })
+    });
+    return res.data || res;
+  },
+
+  /**
+   * Release an unpaid pending checkout and any reserved partial discount token slot.
+   * POST /api/subscription/checkout/release
+   */
+  async releaseCheckout(reason = 'checkout_dismissed_or_failed') {
+    const res = await subscriptionFetch('/subscription/checkout/release', {
+      method: 'POST',
+      body: JSON.stringify({ reason })
     });
     return res.data || res;
   },

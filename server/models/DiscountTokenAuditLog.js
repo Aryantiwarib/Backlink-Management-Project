@@ -4,6 +4,8 @@ export const TOKEN_AUDIT_ACTIONS = Object.freeze({
   TOKEN_CREATED: 'token_created',
   TOKEN_ENABLED: 'token_enabled',
   TOKEN_DISABLED: 'token_disabled',
+  TOKEN_RESERVED: 'token_reserved',
+  TOKEN_RESERVATION_RELEASED: 'token_reservation_released',
   TOKEN_REDEEMED: 'token_redeemed',
   TOKEN_REDEMPTION_ROLLED_BACK: 'token_redemption_rolled_back',
   ENTITLEMENT_REVOKED: 'entitlement_revoked',

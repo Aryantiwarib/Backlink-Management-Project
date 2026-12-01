@@ -34,17 +34,35 @@ export function getRazorpayClient() {
 export const razorpayService = {
   /**
    * Create a recurring Razorpay subscription for a pre-configured Razorpay plan ID.
+   * Optionally defers first regular cycle via `startAt` (unix seconds) and charges an
+   * upfront positive amount via `addons` (used for 1%–99% discounted first period).
    */
-  async createSubscription({ razorpayPlanId, billingCycle, notes = {} }) {
+  async createSubscription({
+    razorpayPlanId,
+    billingCycle,
+    startAt = null,
+    addons = null,
+    notes = {}
+  }) {
     const client = getRazorpayClient();
     const totalCount = billingCycle === BILLING_CYCLES.ANNUAL ? 20 : 120;
 
-    return client.subscriptions.create({
+    const payload = {
       plan_id: razorpayPlanId,
       total_count: totalCount,
       customer_notify: 1,
       notes
-    });
+    };
+
+    if (Number.isInteger(startAt) && startAt > 0) {
+      payload.start_at = startAt;
+    }
+
+    if (Array.isArray(addons) && addons.length > 0) {
+      payload.addons = addons;
+    }
+
+    return client.subscriptions.create(payload);
   },
 
   /**

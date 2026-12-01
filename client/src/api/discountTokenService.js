@@ -24,10 +24,14 @@ async function tokenFetch(endpoint, options = {}) {
 
 export const discountTokenService = {
   // User endpoints
-  async validateToken({ token, plan } = {}) {
+  async validateToken({ token, plan, billingCycle } = {}) {
     const res = await tokenFetch('/discount-tokens/validate', {
       method: 'POST',
-      body: JSON.stringify({ token, ...(plan ? { plan } : {}) })
+      body: JSON.stringify({
+        token,
+        ...(plan ? { plan } : {}),
+        ...(billingCycle ? { billingCycle } : {})
+      })
     });
     return res.data || res;
   },

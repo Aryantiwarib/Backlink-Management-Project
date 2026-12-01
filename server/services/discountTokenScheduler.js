@@ -2,6 +2,8 @@ import DiscountToken from '../models/DiscountToken.js';
 import { TOKEN_STATUSES } from '../models/DiscountToken.js';
 import DiscountTokenRedemption, { REDEMPTION_STATUSES } from '../models/DiscountTokenRedemption.js';
 import { subscriptionService } from './subscriptionService.js';
+import { discountTokenService } from './discountTokenService.js';
+import Subscription from '../models/Subscription.js';
 
 let schedulerIntervalId = null;
 let isSweepRunning = false;
@@ -62,7 +64,40 @@ export async function runComplimentaryExpirySweep(now = new Date()) {
       );
     }
 
-    return { expiredEntitlements, expiredTokens };
+    // Release stale pending_payment partial-token reservations older than 30 minutes whose checkout stayed unpaid
+    const staleCutoff = new Date(now.getTime() - 30 * 60 * 1000);
+    const staleReservations = await DiscountTokenRedemption.find({
+      status: REDEMPTION_STATUSES.PENDING_PAYMENT,
+      redeemedAt: { $lte: staleCutoff }
+    })
+      .limit(50)
+      .lean();
+
+    let releasedReservations = 0;
+    for (const pending of staleReservations) {
+      try {
+        const sub = await Subscription.findOne({ userId: pending.userId }).lean();
+        const matchesActiveGateway =
+          sub?.pendingCheckout?.redemptionId &&
+          String(sub.pendingCheckout.redemptionId) === String(pending._id) &&
+          ['authenticated', 'pending'].includes(sub.pendingCheckout.status);
+        if (!matchesActiveGateway) {
+          const res = await discountTokenService.releasePendingTokenReservation({
+            redemptionId: pending._id,
+            reason: 'pending_checkout_timeout',
+            actorRole: 'system'
+          });
+          if (res?.released) releasedReservations += 1;
+        }
+      } catch (err) {
+        console.error(
+          `[DiscountTokenScheduler] Failed releasing stale pending reservation ${pending._id}:`,
+          err.message
+        );
+      }
+    }
+
+    return { expiredEntitlements, expiredTokens, releasedReservations };
   } finally {
     isSweepRunning = false;
   }

@@ -43,6 +43,7 @@ export const PlanSelectionModal = ({
   billingCycle = 'monthly',
   user = null,
   paymentGateway = null,
+  initialAppliedToken = null,
   onSubscriptionUpdated,
   onCancelCurrentPaidClick
 }) => {
@@ -51,20 +52,20 @@ export const PlanSelectionModal = ({
   const [statusMessage, setStatusMessage] = useState('');
   const [activeSubId, setActiveSubId] = useState(null);
 
-  const [tokenInput, setTokenInput] = useState('');
+  const [tokenInput, setTokenInput] = useState(initialAppliedToken?.token || '');
   const [validatingToken, setValidatingToken] = useState(false);
   const [tokenError, setTokenError] = useState('');
-  const [appliedToken, setAppliedToken] = useState(null);
+  const [appliedToken, setAppliedToken] = useState(initialAppliedToken || null);
 
   useEffect(() => {
     setFlowState('idle');
     setStatusMessage('');
     setActiveSubId(null);
-    setTokenInput('');
+    setTokenInput(initialAppliedToken?.token || '');
     setValidatingToken(false);
     setTokenError('');
-    setAppliedToken(null);
-  }, [isOpen, selectedPlan?.id, billingCycle]);
+    setAppliedToken(initialAppliedToken || null);
+  }, [isOpen, selectedPlan?.id, billingCycle, initialAppliedToken]);
 
   const handleCheckActivation = useCallback(async () => {
     setFlowState('verifying');
@@ -110,6 +111,12 @@ export const PlanSelectionModal = ({
 
   const isFullComplimentaryToken =
     Boolean(appliedToken?.valid && appliedToken?.discountPercentage === 100);
+  const isPartialDiscountToken = Boolean(
+    appliedToken?.valid &&
+      appliedToken?.discountPercentage > 0 &&
+      appliedToken?.discountPercentage < 100
+  );
+  const hasAnyValidToken = isFullComplimentaryToken || isPartialDiscountToken;
 
   const currentLimits = currentPlan?.limits || {};
   const nextLimits = selectedPlan.limits || {};
@@ -145,7 +152,8 @@ export const PlanSelectionModal = ({
     try {
       const preview = await discountTokenService.validateToken({
         token: cleaned,
-        plan: selectedPlan.id
+        plan: selectedPlan.id,
+        billingCycle
       });
       setAppliedToken(preview);
     } catch (err) {
@@ -194,12 +202,17 @@ export const PlanSelectionModal = ({
     try {
       const checkout = await subscriptionService.createCheckout({
         planId: selectedPlan.id,
-        billingCycle
+        billingCycle,
+        ...(isPartialDiscountToken && appliedToken?.token ? { token: appliedToken.token } : {})
       });
 
       setActiveSubId(checkout.subscriptionId);
       setFlowState('awaiting_checkout');
-      setStatusMessage('Complete payment authorization in Razorpay Checkout...');
+      setStatusMessage(
+        isPartialDiscountToken
+          ? `Complete discounted first-period payment (${formatInr(checkout.amountInr ?? appliedToken.payableAmountInr)}) in Razorpay Checkout...`
+          : 'Complete payment authorization in Razorpay Checkout...'
+      );
 
       const rzpOutcome = await openRazorpaySubscriptionCheckout({
         keyId: checkout.keyId,
@@ -213,18 +226,24 @@ export const PlanSelectionModal = ({
       });
 
       if (rzpOutcome.status === 'dismissed') {
+        await subscriptionService.releaseCheckout('checkout_dismissed').catch(() => {});
         setFlowState('dismissed');
         setStatusMessage(
-          'Razorpay checkout was closed before authorization completed. Your current plan has not been changed.'
+          isPartialDiscountToken
+            ? 'Razorpay checkout was closed before payment completed. Your discount token reservation was released and your current plan has not been changed.'
+            : 'Razorpay checkout was closed before authorization completed. Your current plan has not been changed.'
         );
         return;
       }
 
       if (rzpOutcome.status === 'failed') {
+        await subscriptionService.releaseCheckout('payment_failed').catch(() => {});
         setFlowState('error');
         setStatusMessage(
           rzpOutcome.error?.description ||
-            'Payment failed inside Razorpay Checkout. No plan changes were applied.'
+            (isPartialDiscountToken
+              ? 'Payment failed inside Razorpay Checkout. Your discount token reservation was released.'
+              : 'Payment failed inside Razorpay Checkout. No plan changes were applied.')
         );
         return;
       }
@@ -341,6 +360,26 @@ export const PlanSelectionModal = ({
                       : `Fixed ${appliedToken.durationDays} days (Ends ${formatDateSafe(appliedToken.accessEndsAt) || 'auto'})`}
                   </div>
                 </div>
+              ) : isPartialDiscountToken ? (
+                <div className="mt-1 space-y-0.5">
+                  <div className="flex flex-wrap items-baseline gap-2">
+                    <span className="text-2xl font-extrabold font-mono text-emerald-400">
+                      {formatInr(appliedToken.payableAmountInr)}
+                    </span>
+                    <span className="text-text-muted line-through font-mono">
+                      {formatInr(appliedToken.originalPriceInr ?? selectedPrice)}
+                    </span>
+                    <span className="text-[11px] font-mono text-emerald-300">
+                      ({appliedToken.discountPercentage}% Off 1st Period • Saves{' '}
+                      {formatInr(appliedToken.discountAmountInr)})
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-text-muted font-mono">
+                    First {billingCycle} period discounted. Renews automatically at{' '}
+                    {formatInr(appliedToken.recurringAmountInr ?? selectedPrice)}{' '}
+                    {billingCycle === 'annual' ? '/ year' : '/ month'}.
+                  </div>
+                </div>
               ) : (
                 <>
                   <div className="mt-1 flex items-baseline gap-2">
@@ -381,7 +420,7 @@ export const PlanSelectionModal = ({
                   <Ticket className="w-3.5 h-3.5 text-emerald-400" />
                   <span>Have a discount token?</span>
                 </label>
-                {isFullComplimentaryToken && (
+                {hasAnyValidToken && (
                   <button
                     type="button"
                     onClick={handleRemoveToken}
@@ -393,7 +432,7 @@ export const PlanSelectionModal = ({
                 )}
               </div>
 
-              {!isFullComplimentaryToken ? (
+              {!hasAnyValidToken ? (
                 <div className="flex gap-2">
                   <input
                     id="modal-discount-token-input"
@@ -424,7 +463,9 @@ export const PlanSelectionModal = ({
                     <span>{appliedToken.token}</span>
                   </div>
                   <span className="text-[11px] font-semibold text-emerald-300">
-                    100% Off • Razorpay Skipped
+                    {isFullComplimentaryToken
+                      ? '100% Off • Razorpay Skipped'
+                      : `${appliedToken.discountPercentage}% Off First Period • Razorpay Checkout`}
                   </span>
                 </div>
               )}
@@ -623,7 +664,9 @@ export const PlanSelectionModal = ({
               <span>
                 {isFullComplimentaryToken
                   ? 'Complimentary access is validated server-side with zero Razorpay charges.'
-                  : 'Pricing is enforced server-side in INR and verified via Razorpay HMAC signature + webhook confirmation.'}
+                  : isPartialDiscountToken
+                    ? 'First-period discount & Razorpay Checkout amounts are calculated strictly server-side; renewals charge regular plan pricing.'
+                    : 'Pricing is enforced server-side in INR and verified via Razorpay HMAC signature + webhook confirmation.'}
               </span>
             </div>
           )}
@@ -659,7 +702,9 @@ export const PlanSelectionModal = ({
                         ? 'Activate Complimentary Plan (₹0)'
                         : flowState === 'error' || flowState === 'dismissed'
                           ? 'Retry Checkout'
-                          : 'Proceed to Checkout'}
+                          : isPartialDiscountToken
+                            ? `Pay ${formatInr(appliedToken.payableAmountInr)} via Razorpay`
+                            : 'Proceed to Checkout'}
               </span>
             </button>
           )}

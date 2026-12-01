@@ -786,4 +786,117 @@ describe('LINKORA — Phase 4: Subscription UI, Pricing, Usage Meters & Upgrade 
       globalThis.fetch = origFetch;
     }
   });
+
+  it('15. renders partial discount previews, Razorpay checkout breakdown, and discounted vs renewal ledger entries', async () => {
+    assert.equal(quotaErrors.formatInr(499.5), '₹499.50');
+    assert.equal(quotaErrors.formatInr(999), '₹999');
+
+    const growthPlan = backendPlans.find((p) => p.id === 'growth');
+    const partialModalHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(SelectionModalComp, {
+          isOpen: true,
+          onClose: () => {},
+          selectedPlan: growthPlan,
+          currentPlan: backendPlans[0],
+          billingCycle: 'monthly',
+          initialAppliedToken: {
+            valid: true,
+            token: 'HALF_OFF_50',
+            discountPercentage: 50,
+            requiresPayment: true,
+            isFullDiscount: false,
+            selectedPlan: 'growth',
+            billingCycle: 'monthly',
+            originalPriceInr: 999,
+            discountAmountInr: 499.5,
+            payableAmountInr: 499.5,
+            recurringAmountInr: 999
+          }
+        })
+      )
+    );
+    assert.ok(partialModalHtml.includes('₹499.50'));
+    assert.ok(partialModalHtml.includes('₹999'));
+    assert.ok(partialModalHtml.includes('50% Off 1st Period'));
+    assert.ok(partialModalHtml.includes('Pay ₹499.50 via Razorpay'));
+    assert.ok(!partialModalHtml.includes('Razorpay Skipped'));
+
+    const ledgerHtml = renderToStaticMarkup(
+      wrapProviders(
+        React.createElement(BillingHistoryComp, {
+          transactions: [
+            {
+              id: 'tx_renewal_full',
+              internalPlan: 'growth',
+              planName: 'Growth',
+              billingCycle: 'monthly',
+              subscriptionSource: 'razorpay',
+              paymentMethod: 'razorpay',
+              amountInr: 999,
+              discountPercentage: 0,
+              status: 'captured',
+              razorpayPaymentId: 'pay_renewal_1',
+              paidAt: '2026-12-31T00:00:00.000Z',
+              createdAt: '2026-12-31T00:00:00.000Z'
+            },
+            {
+              id: 'tx_partial_first',
+              internalPlan: 'growth',
+              planName: 'Growth',
+              billingCycle: 'monthly',
+              subscriptionSource: 'razorpay',
+              paymentMethod: 'razorpay',
+              amountInr: 499.5,
+              originalAmountInr: 999,
+              discountAmountInr: 499.5,
+              discountPercentage: 50,
+              discountTokenCode: 'HALF_OFF_50',
+              status: 'captured',
+              razorpayPaymentId: 'pay_partial_1',
+              paidAt: '2026-12-01T00:00:00.000Z',
+              createdAt: '2026-12-01T00:00:00.000Z'
+            }
+          ]
+        })
+      )
+    );
+    assert.ok(ledgerHtml.includes('₹499.50'));
+    assert.ok(ledgerHtml.includes('50% off 1st period'));
+    assert.ok(ledgerHtml.includes('Token: HALF_OFF_50'));
+    assert.ok(ledgerHtml.includes('pay_renewal_1'));
+    assert.ok(ledgerHtml.includes('₹999'));
+
+    const origFetch = globalThis.fetch;
+    const apiCalls = [];
+    globalThis.fetch = async (url, init) => {
+      apiCalls.push({ url, body: init?.body ? JSON.parse(init.body) : null });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, data: { released: true, subscriptionId: 'sub_1' } })
+      };
+    };
+
+    try {
+      await discountTokenServiceMod.discountTokenService.validateToken({
+        token: 'HALF_OFF_50',
+        plan: 'growth',
+        billingCycle: 'annual'
+      });
+      await subscriptionServiceMod.subscriptionService.createCheckout({
+        planId: 'growth',
+        billingCycle: 'annual',
+        token: 'HALF_OFF_50'
+      });
+      await subscriptionServiceMod.subscriptionService.releaseCheckout('checkout_dismissed');
+
+      assert.equal(apiCalls.length, 3);
+      assert.equal(apiCalls[0].body.billingCycle, 'annual');
+      assert.equal(apiCalls[1].body.token, 'HALF_OFF_50');
+      assert.equal(apiCalls[2].body.reason, 'checkout_dismissed');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

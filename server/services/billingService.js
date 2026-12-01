@@ -21,6 +21,7 @@ import {
 } from '../config/razorpay.js';
 import { subscriptionService } from './subscriptionService.js';
 import { razorpayService } from './razorpayService.js';
+import { discountTokenService } from './discountTokenService.js';
 import { logWebhookEvent } from '../utils/webhookLogger.js';
 
 const PENDING_CHECKOUT_REUSE_WINDOW_MS = 30 * 60 * 1000;
@@ -82,6 +83,15 @@ function clearPendingCheckoutFields() {
     razorpaySubscriptionId: null,
     razorpayPlanId: null,
     expectedAmountPaise: null,
+    originalAmountPaise: null,
+    discountAmountPaise: 0,
+    discountPercentage: 0,
+    discountTokenId: null,
+    discountTokenCode: null,
+    redemptionId: null,
+    isDiscountedFirstPeriod: false,
+    firstCycleStartAt: null,
+    firstCycleEndAt: null,
     currency: 'INR',
     status: 'none',
     razorpayPaymentId: null,
@@ -146,6 +156,13 @@ async function upsertPaymentTransaction({
   razorpayPaymentId,
   razorpayInvoiceId,
   amountPaise,
+  originalAmountInr = null,
+  discountAmountPaise = 0,
+  discountAmountInr = 0,
+  discountPercentage = 0,
+  discountTokenId = null,
+  discountTokenCode = null,
+  redemptionId = null,
   currency = 'INR',
   status,
   verified = false,
@@ -179,6 +196,15 @@ async function upsertPaymentTransaction({
       if (verificationSource && !existingByPayment.checkoutSignatureVerified) {
         existingByPayment.verificationSource = verificationSource;
       }
+      if (discountPercentage > 0 && !(existingByPayment.discountPercentage > 0)) {
+        existingByPayment.originalAmountInr = originalAmountInr;
+        existingByPayment.discountAmountPaise = discountAmountPaise;
+        existingByPayment.discountAmountInr = discountAmountInr;
+        existingByPayment.discountPercentage = discountPercentage;
+        existingByPayment.discountTokenId = discountTokenId;
+        existingByPayment.discountTokenCode = discountTokenCode;
+        existingByPayment.redemptionId = redemptionId;
+      }
       if (razorpayInvoiceId) existingByPayment.razorpayInvoiceId = razorpayInvoiceId;
       if (failureReason) existingByPayment.failureReason = failureReason;
       if (failureCode) existingByPayment.failureCode = failureCode;
@@ -208,6 +234,15 @@ async function upsertPaymentTransaction({
       openCreatedRow.verificationSource = verificationSource;
       openCreatedRow.amountPaise = safeAmountPaise;
       openCreatedRow.amountInr = safeAmountInr;
+      if (discountPercentage > 0) {
+        openCreatedRow.originalAmountInr = originalAmountInr;
+        openCreatedRow.discountAmountPaise = discountAmountPaise;
+        openCreatedRow.discountAmountInr = discountAmountInr;
+        openCreatedRow.discountPercentage = discountPercentage;
+        openCreatedRow.discountTokenId = discountTokenId;
+        openCreatedRow.discountTokenCode = discountTokenCode;
+        openCreatedRow.redemptionId = redemptionId;
+      }
       openCreatedRow.currency = currency;
       if (razorpayInvoiceId) openCreatedRow.razorpayInvoiceId = razorpayInvoiceId;
       if (failureReason) openCreatedRow.failureReason = failureReason;
@@ -232,6 +267,13 @@ async function upsertPaymentTransaction({
     razorpayInvoiceId: razorpayInvoiceId || null,
     amountPaise: safeAmountPaise,
     amountInr: safeAmountInr,
+    originalAmountInr,
+    discountAmountPaise,
+    discountAmountInr,
+    discountPercentage,
+    discountTokenId,
+    discountTokenCode,
+    redemptionId,
     currency,
     status,
     verified,
@@ -265,14 +307,29 @@ async function activatePaidSubscription({
     previousGatewaySubId !== razorpaySubscriptionId &&
     subscription.status === SUBSCRIPTION_STATUSES.ACTIVE;
 
-  const periodStart =
-    fromRazorpayTimestamp(rzpSub?.current_start) ||
-    fromRazorpayTimestamp(rzpSub?.start_at) ||
-    subscription.currentPeriodStart ||
-    new Date();
-  const periodEnd =
-    fromRazorpayTimestamp(rzpSub?.current_end) ||
-    computeFallbackPeriodEnd(periodStart, billingCycle);
+  const isDiscountedPending = Boolean(
+    subscription.pendingCheckout?.razorpaySubscriptionId === razorpaySubscriptionId &&
+      subscription.pendingCheckout?.isDiscountedFirstPeriod
+  );
+
+  const pendingOriginalPaise = isDiscountedPending
+    ? subscription.pendingCheckout?.originalAmountPaise ?? null
+    : null;
+  const pendingDiscountPaise = isDiscountedPending
+    ? subscription.pendingCheckout?.discountAmountPaise ?? 0
+    : 0;
+  const pendingDiscountPct = isDiscountedPending
+    ? subscription.pendingCheckout?.discountPercentage ?? 0
+    : 0;
+  const pendingTokenId = isDiscountedPending
+    ? subscription.pendingCheckout?.discountTokenId || null
+    : null;
+  const pendingTokenCode = isDiscountedPending
+    ? subscription.pendingCheckout?.discountTokenCode || null
+    : null;
+  const pendingRedemptionId = isDiscountedPending
+    ? subscription.pendingCheckout?.redemptionId || null
+    : null;
 
   const paymentId = rzpPayment?.id || null;
   const pricing = getPlanPricePaise(planId, billingCycle);
@@ -286,6 +343,27 @@ async function activatePaidSubscription({
   const paidAt = paymentId
     ? fromRazorpayTimestamp(rzpPayment?.created_at) || eventTimestamp || new Date()
     : null;
+
+  const liveCycleStart = fromRazorpayTimestamp(rzpSub?.current_start);
+  const liveCycleEnd = fromRazorpayTimestamp(rzpSub?.current_end);
+
+  let periodStart;
+  let periodEnd;
+  if (isDiscountedPending && !liveCycleStart) {
+    // Deferred Razorpay start_at subscription: upfront discounted addon covers [firstCycleStartAt, firstCycleEndAt].
+    periodStart = subscription.pendingCheckout?.firstCycleStartAt || paidAt || new Date();
+    periodEnd =
+      subscription.pendingCheckout?.firstCycleEndAt ||
+      fromRazorpayTimestamp(rzpSub?.start_at) ||
+      computeFallbackPeriodEnd(periodStart, billingCycle);
+  } else {
+    periodStart =
+      liveCycleStart ||
+      fromRazorpayTimestamp(rzpSub?.start_at) ||
+      subscription.currentPeriodStart ||
+      new Date();
+    periodEnd = liveCycleEnd || computeFallbackPeriodEnd(periodStart, billingCycle);
+  }
 
   subscription.plan = planId;
   subscription.status = SUBSCRIPTION_STATUSES.ACTIVE;
@@ -327,7 +405,7 @@ async function activatePaidSubscription({
   await subscription.save();
 
   if (paymentId) {
-    await upsertPaymentTransaction({
+    const createdTx = await upsertPaymentTransaction({
       userId: subscription.userId,
       subscriptionId: subscription._id,
       internalPlan: planId,
@@ -337,6 +415,15 @@ async function activatePaidSubscription({
       razorpayPaymentId: paymentId,
       razorpayInvoiceId: rzpPayment?.invoice_id || null,
       amountPaise,
+      originalAmountInr: pendingOriginalPaise
+        ? Math.round((pendingOriginalPaise / 100) * 100) / 100
+        : null,
+      discountAmountPaise: pendingDiscountPaise,
+      discountAmountInr: Math.round((pendingDiscountPaise / 100) * 100) / 100,
+      discountPercentage: pendingDiscountPct,
+      discountTokenId: pendingTokenId,
+      discountTokenCode: pendingTokenCode,
+      redemptionId: pendingRedemptionId,
       currency: rzpPayment?.currency || 'INR',
       status: rzpPayment?.status === 'authorized' ? 'authorized' : 'captured',
       verified: true,
@@ -345,6 +432,26 @@ async function activatePaidSubscription({
       webhookEventId,
       eventTimestamp,
       paidAt
+    });
+
+    if (pendingRedemptionId && isPaidPayment) {
+      await discountTokenService.finalizeTokenRedemptionPayment({
+        redemptionId: pendingRedemptionId,
+        subscriptionId: subscription._id,
+        paymentTransactionId: createdTx?._id || null,
+        razorpaySubscriptionId,
+        periodStart,
+        periodEnd
+      });
+    }
+  } else if (pendingRedemptionId && isPaidPayment) {
+    await discountTokenService.finalizeTokenRedemptionPayment({
+      redemptionId: pendingRedemptionId,
+      subscriptionId: subscription._id,
+      paymentTransactionId: null,
+      razorpaySubscriptionId,
+      periodStart,
+      periodEnd
     });
   }
 
@@ -364,15 +471,18 @@ async function activatePaidSubscription({
 export class BillingService {
   /**
    * Step 1 of checkout: Validate requested internal plan + cycle strictly server-side,
-   * enforce duplicate/pending guards, create Razorpay recurring subscription, and persist
-   * pending checkout metadata WITHOUT granting paid plan access prematurely.
+   * enforce duplicate/pending guards, reserve any optional 1%–99% partial discount token slot,
+   * create Razorpay recurring subscription, and persist pending checkout metadata
+   * WITHOUT granting paid plan access prematurely.
    */
-  async createCheckout({ userId, plan, billingCycle }) {
+  async createCheckout({ userId, plan, billingCycle, token = null }) {
     if (!userId) {
       throw createBillingError('Authentication required.', 'UNAUTHORIZED', 401);
     }
 
     const spec = resolvePaidPlanCheckoutSpec(plan, billingCycle);
+    const normalizedToken =
+      typeof token === 'string' && token.trim() ? token.trim().toUpperCase() : null;
 
     return withUserBillingLock(userId, async () => {
       const subscription = await subscriptionService.getOrCreateUserSubscription(userId);
@@ -426,6 +536,13 @@ export class BillingService {
                 409,
                 { razorpaySubscriptionId: pending.razorpaySubscriptionId }
               );
+            } else if (pending.redemptionId) {
+              await discountTokenService.releasePendingTokenReservation({
+                redemptionId: pending.redemptionId,
+                reason: `gateway_${liveSub?.status || 'ended'}`,
+                actorRole: 'system',
+                actorUserId: userId
+              });
             }
           } catch (err) {
             if (err.code === 'PAYMENT_PENDING_CONFIRMATION') throw err;
@@ -435,59 +552,148 @@ export class BillingService {
           pending.plan === spec.planId &&
           pending.billingCycle === spec.billingCycle &&
           pending.razorpayPlanId === spec.razorpayPlanId &&
+          (pending.discountTokenCode || null) === normalizedToken &&
           pending.createdAt &&
           now.getTime() - new Date(pending.createdAt).getTime() < PENDING_CHECKOUT_REUSE_WINDOW_MS
         ) {
-          // Reuse existing unpaid Razorpay subscription for identical plan+cycle instead of creating duplicates
+          // Reuse existing unpaid Razorpay subscription for identical plan+cycle+token instead of creating duplicates
           try {
             const existingRemote = await razorpayService.fetchSubscription(
               pending.razorpaySubscriptionId
             );
             if (existingRemote?.status === 'created') {
+              const expectedPaise = pending.expectedAmountPaise ?? spec.amountPaise;
+              const origPaise = pending.originalAmountPaise ?? spec.amountPaise;
+              const discPaise = pending.discountAmountPaise ?? 0;
               return {
                 subscriptionId: pending.razorpaySubscriptionId,
                 razorpaySubscriptionId: pending.razorpaySubscriptionId,
                 keyId: spec.keyId,
                 plan: { id: spec.planId, name: spec.planName },
                 billingCycle: spec.billingCycle,
-                amountInr: spec.amountInr,
-                amountPaise: spec.amountPaise,
+                amountInr: Math.round((expectedPaise / 100) * 100) / 100,
+                amountPaise: expectedPaise,
+                originalAmountInr: Math.round((origPaise / 100) * 100) / 100,
+                originalAmountPaise: origPaise,
+                discountAmountInr: Math.round((discPaise / 100) * 100) / 100,
+                discountAmountPaise: discPaise,
+                discountPercentage: pending.discountPercentage || 0,
+                discountTokenCode: pending.discountTokenCode || null,
+                discountApplied: Boolean(pending.isDiscountedFirstPeriod),
+                firstPeriodOnly: Boolean(pending.isDiscountedFirstPeriod),
+                recurringAmountInr: spec.amountInr,
                 currency: spec.currency,
                 status: 'created',
                 reused: true
               };
             }
           } catch {
-            // Fall through to create a fresh Razorpay subscription if old one cannot be fetched
+            // Fall through to release any prior reservation and create a fresh Razorpay subscription
           }
         }
-      }
 
-      const rzpSubscription = await razorpayService.createSubscription({
-        razorpayPlanId: spec.razorpayPlanId,
-        billingCycle: spec.billingCycle,
-        notes: {
-          userId: String(userId),
-          internalPlan: spec.planId,
-          billingCycle: spec.billingCycle,
-          expectedAmountPaise: String(spec.amountPaise)
+        // Release any prior unpaid partial-discount reservation before creating a new checkout
+        if (pending.status === 'created' && pending.redemptionId) {
+          await discountTokenService.releasePendingTokenReservation({
+            redemptionId: pending.redemptionId,
+            reason: 'superseded_by_new_checkout',
+            actorRole: 'user',
+            actorUserId: userId
+          });
+          subscription.pendingCheckout = clearPendingCheckoutFields();
+          await subscription.save();
         }
-      });
-
-      if (!rzpSubscription?.id) {
-        throw createBillingError(
-          'Razorpay did not return a valid subscription ID.',
-          'RAZORPAY_CREATE_FAILED',
-          502
-        );
       }
 
-      if (rzpSubscription.plan_id && rzpSubscription.plan_id !== spec.razorpayPlanId) {
-        throw createBillingError(
-          'Returned Razorpay subscription plan mismatch.',
-          'RAZORPAY_PLAN_MISMATCH',
-          502
-        );
+      let reservation = null;
+      let firstCycleStartAt = null;
+      let firstCycleEndAt = null;
+      let startAtUnix = null;
+      let addons = null;
+
+      if (normalizedToken) {
+        reservation = await discountTokenService.reserveTokenForRazorpayCheckout({
+          userId,
+          tokenCode: normalizedToken,
+          plan: spec.planId,
+          billingCycle: spec.billingCycle
+        });
+
+        firstCycleStartAt = now;
+        firstCycleEndAt = computeFallbackPeriodEnd(firstCycleStartAt, spec.billingCycle);
+        startAtUnix = Math.floor(firstCycleEndAt.getTime() / 1000);
+        addons = [
+          {
+            item: {
+              name: `${spec.planName} First Period (${reservation.discountPercentage}% Off - ${reservation.tokenCode})`,
+              amount: reservation.payableAmountPaise,
+              currency: spec.currency
+            }
+          }
+        ];
+      }
+
+      const checkoutAmountPaise = reservation ? reservation.payableAmountPaise : spec.amountPaise;
+      const checkoutAmountInr = reservation ? reservation.payableAmountInr : spec.amountInr;
+
+      let rzpSubscription;
+      try {
+        rzpSubscription = await razorpayService.createSubscription({
+          razorpayPlanId: spec.razorpayPlanId,
+          billingCycle: spec.billingCycle,
+          startAt: startAtUnix,
+          addons,
+          notes: {
+            userId: String(userId),
+            internalPlan: spec.planId,
+            billingCycle: spec.billingCycle,
+            expectedAmountPaise: String(checkoutAmountPaise),
+            ...(reservation
+              ? {
+                  discountTokenCode: reservation.tokenCode,
+                  discountPercentage: String(reservation.discountPercentage),
+                  originalAmountPaise: String(reservation.originalAmountPaise),
+                  discountAmountPaise: String(reservation.discountAmountPaise),
+                  payableAmountPaise: String(reservation.payableAmountPaise),
+                  redemptionId: reservation.redemptionId,
+                  discountScope: 'first_billing_period'
+                }
+              : {})
+          }
+        });
+
+        if (!rzpSubscription?.id) {
+          throw createBillingError(
+            'Razorpay did not return a valid subscription ID.',
+            'RAZORPAY_CREATE_FAILED',
+            502
+          );
+        }
+
+        if (rzpSubscription.plan_id && rzpSubscription.plan_id !== spec.razorpayPlanId) {
+          throw createBillingError(
+            'Returned Razorpay subscription plan mismatch.',
+            'RAZORPAY_PLAN_MISMATCH',
+            502
+          );
+        }
+      } catch (err) {
+        if (reservation?.redemptionId) {
+          await discountTokenService.releasePendingTokenReservation({
+            redemptionId: reservation.redemptionId,
+            reason: `razorpay_checkout_create_failed: ${err.message}`,
+            actorRole: 'system',
+            actorUserId: userId
+          });
+        }
+        throw err;
+      }
+
+      if (reservation?.redemptionId) {
+        await discountTokenService.attachRazorpaySubscriptionToReservation({
+          redemptionId: reservation.redemptionId,
+          razorpaySubscriptionId: rzpSubscription.id
+        });
       }
 
       subscription.pendingCheckout = {
@@ -495,7 +701,16 @@ export class BillingService {
         billingCycle: spec.billingCycle,
         razorpaySubscriptionId: rzpSubscription.id,
         razorpayPlanId: spec.razorpayPlanId,
-        expectedAmountPaise: spec.amountPaise,
+        expectedAmountPaise: checkoutAmountPaise,
+        originalAmountPaise: spec.amountPaise,
+        discountAmountPaise: reservation ? reservation.discountAmountPaise : 0,
+        discountPercentage: reservation ? reservation.discountPercentage : 0,
+        discountTokenId: reservation ? reservation.tokenId : null,
+        discountTokenCode: reservation ? reservation.tokenCode : null,
+        redemptionId: reservation ? reservation.redemptionId : null,
+        isDiscountedFirstPeriod: Boolean(reservation),
+        firstCycleStartAt,
+        firstCycleEndAt,
         currency: spec.currency,
         status: 'created',
         razorpayPaymentId: null,
@@ -511,7 +726,14 @@ export class BillingService {
         billingCycle: spec.billingCycle,
         razorpaySubscriptionId: rzpSubscription.id,
         razorpayPlanId: spec.razorpayPlanId,
-        amountPaise: spec.amountPaise,
+        amountPaise: checkoutAmountPaise,
+        originalAmountInr: reservation ? reservation.originalPriceInr : null,
+        discountAmountPaise: reservation ? reservation.discountAmountPaise : 0,
+        discountAmountInr: reservation ? reservation.discountAmountInr : 0,
+        discountPercentage: reservation ? reservation.discountPercentage : 0,
+        discountTokenId: reservation ? reservation.tokenId : null,
+        discountTokenCode: reservation ? reservation.tokenCode : null,
+        redemptionId: reservation ? reservation.redemptionId : null,
         currency: spec.currency,
         status: 'created',
         verified: false,
@@ -525,12 +747,68 @@ export class BillingService {
         keyId: spec.keyId,
         plan: { id: spec.planId, name: spec.planName },
         billingCycle: spec.billingCycle,
-        amountInr: spec.amountInr,
-        amountPaise: spec.amountPaise,
+        amountInr: checkoutAmountInr,
+        amountPaise: checkoutAmountPaise,
+        originalAmountInr: spec.amountInr,
+        originalAmountPaise: spec.amountPaise,
+        discountAmountInr: reservation ? reservation.discountAmountInr : 0,
+        discountAmountPaise: reservation ? reservation.discountAmountPaise : 0,
+        discountPercentage: reservation ? reservation.discountPercentage : 0,
+        discountTokenCode: reservation ? reservation.tokenCode : null,
+        discountApplied: Boolean(reservation),
+        firstPeriodOnly: Boolean(reservation),
+        recurringAmountInr: spec.amountInr,
         currency: spec.currency,
         status: 'created',
         reused: false
       };
+    });
+  }
+
+  /**
+   * Release an unpaid pending checkout and any reserved partial discount token slot
+   * (e.g., when user dismisses the Razorpay modal or client checkout fails before capture).
+   */
+  async releaseAbandonedCheckout(userId, { reason = 'checkout_abandoned_or_failed' } = {}) {
+    if (!userId) {
+      throw createBillingError('Authentication required.', 'UNAUTHORIZED', 401);
+    }
+
+    return withUserBillingLock(userId, async () => {
+      const subscription = await Subscription.findOne({ userId });
+      const pending = subscription?.pendingCheckout;
+      if (!subscription || !pending || pending.status !== 'created') {
+        return { released: false };
+      }
+
+      // Guard against client races if Razorpay already moved the subscription to active
+      if (pending.razorpaySubscriptionId) {
+        try {
+          const liveSub = await razorpayService.fetchSubscription(pending.razorpaySubscriptionId);
+          if (liveSub?.status === 'active') {
+            return { released: false, reason: 'already_active' };
+          }
+        } catch {
+          // Best-effort check: proceed to release unpaid local reservation
+        }
+      }
+
+      const redemptionId = pending.redemptionId;
+      subscription.pendingCheckout = clearPendingCheckoutFields();
+      await subscription.save();
+
+      let tokenReleased = false;
+      if (redemptionId) {
+        const res = await discountTokenService.releasePendingTokenReservation({
+          redemptionId,
+          reason,
+          actorRole: 'user',
+          actorUserId: userId
+        });
+        tokenReleased = Boolean(res?.released);
+      }
+
+      return { released: true, tokenReleased };
     });
   }
 
@@ -681,6 +959,17 @@ export class BillingService {
           );
         }
         if (rzpPayment.status === 'failed') {
+          if (matchesPending && subscription.pendingCheckout?.redemptionId) {
+            await discountTokenService.releasePendingTokenReservation({
+              redemptionId: subscription.pendingCheckout.redemptionId,
+              reason: rzpPayment.error_description || 'payment_failed',
+              actorRole: 'system',
+              actorUserId: userId
+            });
+            subscription.pendingCheckout.status = 'failed';
+            subscription.pendingCheckout.updatedAt = new Date();
+            await subscription.save();
+          }
           throw createBillingError(
             rzpPayment.error_description || 'Payment failed at Razorpay.',
             'PAYMENT_FAILED',
@@ -691,6 +980,14 @@ export class BillingService {
 
       if (['halted', 'cancelled', 'expired'].includes(rzpSub.status)) {
         if (matchesPending) {
+          if (subscription.pendingCheckout?.redemptionId) {
+            await discountTokenService.releasePendingTokenReservation({
+              redemptionId: subscription.pendingCheckout.redemptionId,
+              reason: `subscription_${rzpSub.status}`,
+              actorRole: 'system',
+              actorUserId: userId
+            });
+          }
           subscription.pendingCheckout.status = 'failed';
           subscription.pendingCheckout.updatedAt = new Date();
           await subscription.save();
@@ -739,12 +1036,22 @@ export class BillingService {
       }
 
       // Signature verified, but Razorpay subscription is still authenticated/created/pending webhook confirmation
+      const preservedPending = matchesPending ? subscription.pendingCheckout : {};
       subscription.pendingCheckout = {
         plan: resolved.planId,
         billingCycle: resolved.billingCycle,
         razorpaySubscriptionId: subscriptionId,
         razorpayPlanId: resolved.razorpayPlanId,
         expectedAmountPaise,
+        originalAmountPaise: preservedPending?.originalAmountPaise ?? null,
+        discountAmountPaise: preservedPending?.discountAmountPaise ?? 0,
+        discountPercentage: preservedPending?.discountPercentage ?? 0,
+        discountTokenId: preservedPending?.discountTokenId || null,
+        discountTokenCode: preservedPending?.discountTokenCode || null,
+        redemptionId: preservedPending?.redemptionId || null,
+        isDiscountedFirstPeriod: Boolean(preservedPending?.isDiscountedFirstPeriod),
+        firstCycleStartAt: preservedPending?.firstCycleStartAt || null,
+        firstCycleEndAt: preservedPending?.firstCycleEndAt || null,
         currency: 'INR',
         status: rzpSub.status === 'pending' ? 'pending' : 'authenticated',
         razorpayPaymentId: paymentId,
@@ -763,6 +1070,17 @@ export class BillingService {
         razorpayPlanId: resolved.razorpayPlanId,
         razorpayPaymentId: paymentId,
         amountPaise: expectedAmountPaise,
+        originalAmountInr: preservedPending?.originalAmountPaise
+          ? Math.round((preservedPending.originalAmountPaise / 100) * 100) / 100
+          : null,
+        discountAmountPaise: preservedPending?.discountAmountPaise ?? 0,
+        discountAmountInr: preservedPending?.discountAmountPaise
+          ? Math.round((preservedPending.discountAmountPaise / 100) * 100) / 100
+          : 0,
+        discountPercentage: preservedPending?.discountPercentage ?? 0,
+        discountTokenId: preservedPending?.discountTokenId || null,
+        discountTokenCode: preservedPending?.discountTokenCode || null,
+        redemptionId: preservedPending?.redemptionId || null,
         currency: 'INR',
         status: 'authorized',
         verified: true,
@@ -820,18 +1138,23 @@ export class BillingService {
         subId: targetSubId
       });
 
-      if (rzpSub.status === 'active' && resolved) {
-        let rzpPayment = null;
-        if (subscription.pendingCheckout?.razorpayPaymentId) {
-          try {
-            rzpPayment = await razorpayService.fetchPayment(
-              subscription.pendingCheckout.razorpayPaymentId
-            );
-          } catch {
-            rzpPayment = null;
-          }
+      let rzpPayment = null;
+      if (subscription.pendingCheckout?.razorpayPaymentId) {
+        try {
+          rzpPayment = await razorpayService.fetchPayment(
+            subscription.pendingCheckout.razorpayPaymentId
+          );
+        } catch {
+          rzpPayment = null;
         }
+      }
 
+      const canActivateDiscountedUpfront =
+        rzpSub.status === 'authenticated' &&
+        Boolean(subscription.pendingCheckout?.isDiscountedFirstPeriod) &&
+        rzpPayment?.status === 'captured';
+
+      if ((rzpSub.status === 'active' || canActivateDiscountedUpfront) && resolved) {
         await activatePaidSubscription({
           subscription,
           planId: resolved.planId,
@@ -864,6 +1187,14 @@ export class BillingService {
           }
           await subscription.save();
         } else if (subscription.pendingCheckout?.razorpaySubscriptionId === targetSubId) {
+          if (subscription.pendingCheckout.redemptionId) {
+            await discountTokenService.releasePendingTokenReservation({
+              redemptionId: subscription.pendingCheckout.redemptionId,
+              reason: `reconcile_${rzpSub.status}`,
+              actorRole: 'system',
+              actorUserId: userId
+            });
+          }
           subscription.pendingCheckout.status = 'failed';
           subscription.pendingCheckout.updatedAt = new Date();
           await subscription.save();
@@ -1013,6 +1344,8 @@ export class BillingService {
       amountInr: tx.amountInr,
       amountPaise: tx.amountPaise,
       originalAmountInr: tx.originalAmountInr ?? null,
+      discountAmountPaise: tx.discountAmountPaise ?? 0,
+      discountAmountInr: tx.discountAmountInr ?? 0,
       discountPercentage: tx.discountPercentage ?? 0,
       discountTokenCode: tx.discountTokenCode || null,
       durationType: tx.durationType || null,
@@ -1287,6 +1620,39 @@ export class BillingService {
               // Out-of-order authenticated arriving after activated/charged: never downgrade active tier
               break;
             }
+            if (
+              isPendingTarget &&
+              freshSub.pendingCheckout?.isDiscountedFirstPeriod &&
+              rzpPayment?.status === 'captured' &&
+              resolved
+            ) {
+              const expectedPaise = freshSub.pendingCheckout.expectedAmountPaise;
+              if (
+                typeof rzpPayment.amount === 'number' &&
+                expectedPaise &&
+                rzpPayment.amount !== expectedPaise
+              ) {
+                throw createBillingError(
+                  'Payment amount does not match discounted checkout pricing.',
+                  'AMOUNT_MISMATCH',
+                  400
+                );
+              }
+              await activatePaidSubscription({
+                subscription: freshSub,
+                planId: resolved.planId,
+                billingCycle: resolved.billingCycle,
+                razorpayPlanId: resolved.razorpayPlanId,
+                razorpaySubscriptionId: subId,
+                rzpSub,
+                rzpPayment,
+                expectedAmountPaise: expectedPaise,
+                verificationSource: 'webhook',
+                webhookEventId: eventId,
+                eventTimestamp
+              });
+              break;
+            }
             if (isPendingTarget && freshSub.pendingCheckout.status === 'created') {
               freshSub.pendingCheckout.status = 'authenticated';
               freshSub.pendingCheckout.updatedAt = new Date();
@@ -1420,6 +1786,14 @@ export class BillingService {
               freshSub.lastEventAt = eventTimestamp;
               await freshSub.save();
             } else if (isPendingTarget) {
+              if (freshSub.pendingCheckout?.redemptionId) {
+                await discountTokenService.releasePendingTokenReservation({
+                  redemptionId: freshSub.pendingCheckout.redemptionId,
+                  reason: 'webhook_subscription_halted',
+                  actorRole: 'system',
+                  actorUserId: freshSub.userId
+                });
+              }
               freshSub.pendingCheckout.status = 'failed';
               freshSub.pendingCheckout.updatedAt = new Date();
               await freshSub.save();
@@ -1463,8 +1837,76 @@ export class BillingService {
             break;
           }
 
+          case 'payment.failed': {
+            if (isPendingTarget && !isActiveTarget) {
+              const failedRedemptionId = freshSub.pendingCheckout?.redemptionId;
+              const failedOriginalPaise = freshSub.pendingCheckout?.originalAmountPaise ?? null;
+              const failedDiscountPaise = freshSub.pendingCheckout?.discountAmountPaise ?? 0;
+              const failedDiscountPct = freshSub.pendingCheckout?.discountPercentage ?? 0;
+              const failedTokenId = freshSub.pendingCheckout?.discountTokenId || null;
+              const failedTokenCode = freshSub.pendingCheckout?.discountTokenCode || null;
+
+              if (failedRedemptionId) {
+                await discountTokenService.releasePendingTokenReservation({
+                  redemptionId: failedRedemptionId,
+                  reason: rzpPayment?.error_description || 'webhook_payment_failed',
+                  actorRole: 'system',
+                  actorUserId: freshSub.userId
+                });
+              }
+
+              freshSub.pendingCheckout.status = 'failed';
+              freshSub.pendingCheckout.updatedAt = new Date();
+              await freshSub.save();
+
+              if (paymentId && resolved) {
+                await upsertPaymentTransaction({
+                  userId: freshSub.userId,
+                  subscriptionId: freshSub._id,
+                  internalPlan: resolved.planId,
+                  billingCycle: resolved.billingCycle,
+                  razorpaySubscriptionId: subId,
+                  razorpayPlanId: resolved.razorpayPlanId,
+                  razorpayPaymentId: paymentId,
+                  razorpayInvoiceId: rzpPayment?.invoice_id || rzpInvoice?.id || null,
+                  amountPaise:
+                    rzpPayment?.amount ??
+                    freshSub.pendingCheckout?.expectedAmountPaise ??
+                    pricing?.amountPaise ??
+                    0,
+                  originalAmountInr: failedOriginalPaise
+                    ? Math.round((failedOriginalPaise / 100) * 100) / 100
+                    : null,
+                  discountAmountPaise: failedDiscountPaise,
+                  discountAmountInr: Math.round((failedDiscountPaise / 100) * 100) / 100,
+                  discountPercentage: failedDiscountPct,
+                  discountTokenId: failedTokenId,
+                  discountTokenCode: failedTokenCode,
+                  redemptionId: failedRedemptionId || null,
+                  currency: rzpPayment?.currency || 'INR',
+                  status: 'failed',
+                  verified: false,
+                  verificationSource: 'webhook',
+                  failureReason: rzpPayment?.error_description || 'Payment failed at Razorpay.',
+                  failureCode: rzpPayment?.error_code || 'PAYMENT_FAILED',
+                  webhookEventId: eventId,
+                  eventTimestamp
+                });
+              }
+            }
+            break;
+          }
+
           case 'subscription.cancelled': {
             if (isPendingTarget && !isActiveTarget) {
+              if (freshSub.pendingCheckout?.redemptionId) {
+                await discountTokenService.releasePendingTokenReservation({
+                  redemptionId: freshSub.pendingCheckout.redemptionId,
+                  reason: 'webhook_subscription_cancelled',
+                  actorRole: 'system',
+                  actorUserId: freshSub.userId
+                });
+              }
               freshSub.pendingCheckout = clearPendingCheckoutFields();
               await freshSub.save();
               break;

@@ -93,6 +93,16 @@ const paymentTransactionSchema = new mongoose.Schema(
       default: null,
       min: 0
     },
+    discountAmountPaise: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    discountAmountInr: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
     discountPercentage: {
       type: Number,
       default: 0,

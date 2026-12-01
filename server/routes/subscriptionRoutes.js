@@ -3,6 +3,7 @@ import {
   getSubscriptionDetails,
   getAvailablePlans,
   createSubscriptionCheckout,
+  releaseSubscriptionCheckout,
   verifySubscriptionCheckout,
   reconcileSubscription,
   cancelUserSubscription,
@@ -28,6 +29,12 @@ router.get('/plans', getAvailablePlans);
  * Create recurring Razorpay subscription for verified internal plan & cycle
  */
 router.post('/checkout', createSubscriptionCheckout);
+
+/**
+ * POST /api/subscription/checkout/release
+ * Release an unpaid checkout and any reserved partial discount token slot
+ */
+router.post('/checkout/release', releaseSubscriptionCheckout);
 
 /**
  * POST /api/subscription/verify

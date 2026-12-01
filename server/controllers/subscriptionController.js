@@ -80,16 +80,45 @@ export async function createSubscriptionCheckout(req, res, next) {
       });
     }
 
-    const { plan, planId, billingCycle } = req.body || {};
+    const { plan, planId, billingCycle, token, tokenCode } = req.body || {};
     const checkout = await billingService.createCheckout({
       userId,
       plan: plan ?? planId,
-      billingCycle
+      billingCycle,
+      token: token ?? tokenCode ?? null
     });
 
     return res.status(checkout.reused ? 200 : 201).json({
       success: true,
       data: checkout
+    });
+  } catch (err) {
+    return handleControllerBillingError(err, res, next);
+  }
+}
+
+/**
+ * POST /api/subscription/checkout/release
+ * Release an unpaid checkout and any reserved partial discount token slot on dismissal/failure.
+ */
+export async function releaseSubscriptionCheckout(req, res, next) {
+  try {
+    const userId = req.user?._id || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Unauthorized. Authentication required.'
+      });
+    }
+
+    const { reason } = req.body || {};
+    const result = await billingService.releaseAbandonedCheckout(userId, {
+      reason: typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 200) : 'checkout_dismissed_or_failed'
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: result
     });
   } catch (err) {
     return handleControllerBillingError(err, res, next);

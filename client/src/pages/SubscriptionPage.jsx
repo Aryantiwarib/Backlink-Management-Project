@@ -29,6 +29,7 @@ export const SubscriptionPage = () => {
   const [billingCycle, setBillingCycle] = useState('monthly');
   const [cycleInitialized, setCycleInitialized] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState(null);
+  const [modalInitialToken, setModalInitialToken] = useState(null);
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const [cancelError, setCancelError] = useState(null);
@@ -240,12 +241,25 @@ export const SubscriptionPage = () => {
       {/* Discount Token Redemption Card */}
       <DiscountTokenRedemptionCard
         plans={plans}
+        billingCycle={billingCycle}
         onRedemptionSuccess={async (res) => {
           await syncAllSubscriptionData();
           addToast(
             `${res.planName || 'Plan'} activated with 100% complimentary access!`,
             'success'
           );
+        }}
+        onProceedToCheckout={({ planKey, billingCycle: chosenCycle, appliedToken }) => {
+          const matchedPlan = plans.find((p) => p.id === planKey);
+          if (!matchedPlan) {
+            addToast('Unable to locate the selected plan details.', 'error');
+            return;
+          }
+          if (chosenCycle === 'annual' || chosenCycle === 'monthly') {
+            setBillingCycle(chosenCycle);
+          }
+          setModalInitialToken(appliedToken || null);
+          setSelectedPlan(matchedPlan);
         }}
       />
 
@@ -271,7 +285,10 @@ export const SubscriptionPage = () => {
             currentPlanId={currentPlanId}
             billingCycle={billingCycle}
             onBillingCycleChange={setBillingCycle}
-            onSelectPlan={(plan) => setSelectedPlan(plan)}
+            onSelectPlan={(plan) => {
+              setModalInitialToken(null);
+              setSelectedPlan(plan);
+            }}
             loading={loadingPlans}
           />
 
@@ -288,16 +305,16 @@ export const SubscriptionPage = () => {
         onRefresh={() => refetchHistory()}
       />
 
-      {/* Complimentary Token Redemption History */}
+      {/* Discount Token Redemption History */}
       {myRedemptions.length > 0 && (
         <section
-          aria-label="Complimentary Token Redemptions"
+          aria-label="Discount Token Redemptions"
           className="bg-[#15191E] border border-white/[0.07] rounded-2xl p-5 sm:p-6 shadow-card space-y-4"
         >
           <div className="flex items-center gap-2 border-b border-white/[0.06] pb-3">
             <Ticket className="w-4 h-4 text-emerald-400" />
             <h3 className="text-base font-bold text-text-primary">
-              Complimentary Token Redemptions
+              Discount Token Redemptions
             </h3>
           </div>
           <div className="overflow-x-auto">
@@ -306,7 +323,7 @@ export const SubscriptionPage = () => {
                 <tr className="border-b border-white/[0.07] text-[11px] uppercase tracking-wider text-text-muted">
                   <th className="py-2 pr-4 font-semibold">Token</th>
                   <th className="py-2 px-3 font-semibold">Plan</th>
-                  <th className="py-2 px-3 font-semibold">Duration</th>
+                  <th className="py-2 px-3 font-semibold">Scope / Duration</th>
                   <th className="py-2 px-3 font-semibold">Start</th>
                   <th className="py-2 px-3 font-semibold">End</th>
                   <th className="py-2 pl-3 font-semibold">Status</th>
@@ -319,14 +336,18 @@ export const SubscriptionPage = () => {
                     <td className="py-2.5 px-3 font-medium text-text-primary">
                       {r.planName || r.plan} ({r.discountPercentage}%)
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-text-secondary">
-                      {r.durationType === 'permanent' ? 'Permanent' : `${r.durationDays} days`}
+                    <td className="py-2.5 px-3 font-mono text-text-secondary capitalize">
+                      {r.discountPercentage < 100
+                        ? `${r.billingCycle || 'first'} period (1st cycle)`
+                        : r.durationType === 'permanent'
+                          ? 'Permanent'
+                          : `${r.durationDays} days`}
                     </td>
                     <td className="py-2.5 px-3 font-mono text-text-secondary">
                       {formatDateSafe(r.accessStartsAt) || '—'}
                     </td>
                     <td className="py-2.5 px-3 font-mono text-text-secondary">
-                      {r.durationType === 'permanent'
+                      {r.discountPercentage === 100 && r.durationType === 'permanent'
                         ? 'No Expiry'
                         : formatDateSafe(r.accessEndsAt) || '—'}
                     </td>
@@ -355,12 +376,16 @@ export const SubscriptionPage = () => {
       {/* Upgrade / Plan Selection & Razorpay / Token Checkout Modal */}
       <PlanSelectionModal
         isOpen={Boolean(selectedPlan)}
-        onClose={() => setSelectedPlan(null)}
+        onClose={() => {
+          setSelectedPlan(null);
+          setModalInitialToken(null);
+        }}
         selectedPlan={selectedPlan}
         currentPlan={currentPlanFull}
         billingCycle={billingCycle}
         user={user}
         paymentGateway={summary?.paymentGateway}
+        initialAppliedToken={modalInitialToken}
         onSubscriptionUpdated={syncAllSubscriptionData}
         onCancelCurrentPaidClick={() => {
           setCancelError(null);

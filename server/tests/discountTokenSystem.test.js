@@ -1,5 +1,6 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'crypto';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
@@ -11,13 +12,41 @@ import Website from '../models/Website.js';
 import Campaign from '../models/Campaign.js';
 import Prospect from '../models/Prospect.js';
 import PaymentTransaction from '../models/PaymentTransaction.js';
+import WebhookEvent from '../models/WebhookEvent.js';
 import DiscountToken from '../models/DiscountToken.js';
 import DiscountTokenRedemption from '../models/DiscountTokenRedemption.js';
 import DiscountTokenAuditLog from '../models/DiscountTokenAuditLog.js';
 import { createAuthToken } from '../utils/tokenHelper.js';
+import { setRazorpayClientOverride } from '../services/razorpayService.js';
+import { calculateDiscountPricing } from '../services/discountTokenService.js';
+import { getRazorpayConfigStatus } from '../config/razorpay.js';
 import { usageService } from '../services/usageService.js';
 import { subscriptionService } from '../services/subscriptionService.js';
 import { runComplimentaryExpirySweep } from '../services/discountTokenScheduler.js';
+
+const TEST_KEY_ID = 'rzp_test_discount_key';
+const TEST_KEY_SECRET = 'rzp_test_discount_secret_777';
+const TEST_WEBHOOK_SECRET = 'rzp_test_discount_wh_888';
+
+const TEST_RAZORPAY_PLANS = {
+  RAZORPAY_PLAN_STARTER_MONTHLY: 'plan_DtStarterMo',
+  RAZORPAY_PLAN_STARTER_ANNUAL: 'plan_DtStarterYr',
+  RAZORPAY_PLAN_GROWTH_MONTHLY: 'plan_DtGrowthMo',
+  RAZORPAY_PLAN_GROWTH_ANNUAL: 'plan_DtGrowthYr',
+  RAZORPAY_PLAN_AGENCY_MONTHLY: 'plan_DtAgencyMo',
+  RAZORPAY_PLAN_AGENCY_ANNUAL: 'plan_DtAgencyYr'
+};
+
+function signCheckoutCallback(paymentId, subscriptionId, secret = TEST_KEY_SECRET) {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`${paymentId}|${subscriptionId}`, 'utf8')
+    .digest('hex');
+}
+
+function signWebhookBody(rawBody, secret = TEST_WEBHOOK_SECRET) {
+  return crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
+}
 
 describe('LINKORA — 100% Discount Token System (MongoMemoryServer + Supertest)', () => {
   let mongoServer;
@@ -312,7 +341,8 @@ describe('LINKORA — 100% Discount Token System (MongoMemoryServer + Supertest)
       .expect(400);
     assert.equal(exhaustedRes.body.code, 'TOKEN_EXHAUSTED');
 
-    // Partial discount (<100%) rejected cleanly for complimentary bypass
+    // Partial discount (<100%) previews exact integer-paise pricing on /validate,
+    // while attempting to bypass Razorpay via /redeem is strictly blocked
     await DiscountToken.create({
       token: 'HALF_OFF_50',
       discountPercentage: 50,
@@ -325,9 +355,22 @@ describe('LINKORA — 100% Discount Token System (MongoMemoryServer + Supertest)
     const partialRes = await request(app)
       .post('/api/discount-tokens/validate')
       .set('Authorization', `Bearer ${tokenA}`)
+      .send({ token: 'HALF_OFF_50', plan: 'growth', billingCycle: 'monthly' })
+      .expect(200);
+    assert.equal(partialRes.body.data.valid, true);
+    assert.equal(partialRes.body.data.requiresPayment, true);
+    assert.equal(partialRes.body.data.discountPercentage, 50);
+    assert.equal(partialRes.body.data.originalAmountPaise, 99900);
+    assert.equal(partialRes.body.data.discountAmountPaise, 49950);
+    assert.equal(partialRes.body.data.payableAmountPaise, 49950);
+    assert.equal(partialRes.body.data.payableAmountInr, 499.5);
+
+    const bypassRes = await request(app)
+      .post('/api/discount-tokens/redeem')
+      .set('Authorization', `Bearer ${tokenA}`)
       .send({ token: 'HALF_OFF_50', plan: 'growth' })
       .expect(400);
-    assert.equal(partialRes.body.code, 'PARTIAL_DISCOUNT_UNSUPPORTED');
+    assert.equal(bypassRes.body.code, 'PARTIAL_DISCOUNT_REQUIRES_CHECKOUT');
   });
 
   it('3. redeems 100% token cleanly without Razorpay, applies quotas, creates ₹0 billing ledger, blocks duplicate redemption, and handles concurrency atomically', async () => {
@@ -658,5 +701,451 @@ describe('LINKORA — 100% Discount Token System (MongoMemoryServer + Supertest)
       .send({ status: 'active' })
       .expect(400);
     assert.equal(reenableRes.body.code, 'TOKEN_EXHAUSTED');
+  });
+
+  describe('Partial Discount Tokens (1%–99%) with Razorpay Checkout', () => {
+    let savedEnv = {};
+    let createCalls = [];
+    let fetchSubMap = new Map();
+    let fetchPayMap = new Map();
+    let subSeq = 0;
+
+    function setupMockGateway(keyId = TEST_KEY_ID) {
+      createCalls = [];
+      fetchSubMap = new Map();
+      fetchPayMap = new Map();
+
+      process.env.RAZORPAY_KEY_ID = keyId;
+      process.env.RAZORPAY_KEY_SECRET = TEST_KEY_SECRET;
+      process.env.RAZORPAY_WEBHOOK_SECRET = TEST_WEBHOOK_SECRET;
+      Object.assign(process.env, TEST_RAZORPAY_PLANS);
+
+      setRazorpayClientOverride({
+        subscriptions: {
+          create: async (params) => {
+            subSeq += 1;
+            createCalls.push(params);
+            const sub = {
+              id: `sub_partial_${subSeq}`,
+              entity: 'subscription',
+              plan_id: params.plan_id,
+              status: 'created',
+              start_at: params.start_at || null,
+              paid_count: 0,
+              notes: params.notes || {}
+            };
+            fetchSubMap.set(sub.id, sub);
+            return sub;
+          },
+          fetch: async (subId) => {
+            const sub = fetchSubMap.get(subId);
+            if (!sub) throw new Error(`Mock sub not found: ${subId}`);
+            return sub;
+          },
+          cancel: async (subId, atCycleEnd) => ({
+            id: subId,
+            status: 'cancelled',
+            has_scheduled_changes: Boolean(atCycleEnd)
+          })
+        },
+        payments: {
+          fetch: async (paymentId) => {
+            const p = fetchPayMap.get(paymentId);
+            if (!p) throw new Error(`Mock payment not found: ${paymentId}`);
+            return p;
+          }
+        }
+      });
+    }
+
+    beforeEach(async () => {
+      await WebhookEvent.deleteMany({});
+      savedEnv = {
+        RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID,
+        RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
+        RAZORPAY_WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET
+      };
+      for (const k of Object.keys(TEST_RAZORPAY_PLANS)) {
+        savedEnv[k] = process.env[k];
+      }
+      setupMockGateway(TEST_KEY_ID);
+    });
+
+    after(() => {
+      setRazorpayClientOverride(null);
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    });
+
+    it('7. computes integer-paise discounts (99% & 50%), creates deferred start_at + upfront addon Razorpay subscription, verifies capture, and charges full price on renewal', async () => {
+      // Admin creates 99% off Starter and 50% off Growth Annual tokens
+      await request(app)
+        .post('/api/admin/discount-tokens')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          token: 'NINETY_NINE_OFF',
+          discountPercentage: 99,
+          applicablePlans: ['starter'],
+          durationType: 'fixed',
+          durationDays: 30,
+          maxRedemptions: 3
+        })
+        .expect(201);
+
+      await request(app)
+        .post('/api/admin/discount-tokens')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          token: 'ANNUAL_HALF_50',
+          discountPercentage: 50,
+          applicablePlans: ['growth'],
+          durationType: 'fixed',
+          durationDays: 30,
+          maxRedemptions: 3
+        })
+        .expect(201);
+
+      // 99% off Starter Monthly (₹499 = 49900 paise -> 499 paise payable = ₹4.99)
+      const checkout99 = await request(app)
+        .post('/api/subscription/checkout')
+        .set('Authorization', `Bearer ${tokenB}`)
+        .send({ plan: 'starter', billingCycle: 'monthly', token: 'NINETY_NINE_OFF' })
+        .expect(201);
+
+      assert.equal(checkout99.body.data.amountPaise, 499);
+      assert.equal(checkout99.body.data.amountInr, 4.99);
+      assert.equal(checkout99.body.data.originalAmountPaise, 49900);
+      assert.equal(checkout99.body.data.discountPercentage, 99);
+      assert.equal(createCalls.length, 1);
+      assert.equal(createCalls[0].plan_id, TEST_RAZORPAY_PLANS.RAZORPAY_PLAN_STARTER_MONTHLY);
+      assert.ok(Number.isInteger(createCalls[0].start_at) && createCalls[0].start_at > Math.floor(Date.now() / 1000) + 25 * 86400);
+      assert.equal(createCalls[0].addons[0].item.amount, 499);
+      assert.equal(createCalls[0].addons[0].item.currency, 'INR');
+
+      // Plan must NOT be upgraded before Razorpay payment confirmation
+      assert.equal((await subscriptionService.getUserPlan(normalUserB._id)).plan.id, 'free');
+
+      // User A completes 50% Growth Annual (₹9,588 = 958800 paise -> ₹4,794 = 479400 paise payable)
+      const checkout50 = await request(app)
+        .post('/api/subscription/checkout')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .send({ plan: 'growth', billingCycle: 'annual', token: 'ANNUAL_HALF_50' })
+        .expect(201);
+
+      const subId = checkout50.body.data.subscriptionId;
+      assert.equal(checkout50.body.data.amountPaise, 479400);
+      assert.equal(checkout50.body.data.amountInr, 4794);
+      assert.equal(checkout50.body.data.originalAmountInr, 9588);
+      assert.equal(checkout50.body.data.discountAmountInr, 4794);
+      assert.equal(checkout50.body.data.recurringAmountInr, 9588);
+
+      // Client tries to tamper amount via wrong Razorpay payment amount -> rejected strictly (400)
+      const badPayId = 'pay_tampered_1';
+      fetchPayMap.set(badPayId, {
+        id: badPayId,
+        amount: 100, // tampered!
+        currency: 'INR',
+        status: 'captured',
+        created_at: Math.floor(Date.now() / 1000)
+      });
+      const subObj = fetchSubMap.get(subId);
+      subObj.status = 'authenticated';
+      const tamperVerify = await request(app)
+        .post('/api/subscription/verify')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .send({
+          razorpay_payment_id: badPayId,
+          razorpay_subscription_id: subId,
+          razorpay_signature: signCheckoutCallback(badPayId, subId)
+        })
+        .expect(400);
+      assert.equal(tamperVerify.body.code, 'AMOUNT_MISMATCH');
+
+      // Legitimate upfront capture (479400 paise) activates discounted first annual cycle cleanly
+      const upfrontPayId = 'pay_upfront_50_1';
+      const nowSec = Math.floor(Date.now() / 1000);
+      fetchPayMap.set(upfrontPayId, {
+        id: upfrontPayId,
+        amount: 479400,
+        currency: 'INR',
+        status: 'captured',
+        created_at: nowSec
+      });
+
+      const verifyRes = await request(app)
+        .post('/api/subscription/verify')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .send({
+          razorpay_payment_id: upfrontPayId,
+          razorpay_subscription_id: subId,
+          razorpay_signature: signCheckoutCallback(upfrontPayId, subId)
+        })
+        .expect(200);
+
+      assert.equal(verifyRes.body.data.activated, true);
+      assert.equal(verifyRes.body.data.plan, 'growth');
+      assert.equal(verifyRes.body.data.billingCycle, 'annual');
+
+      const activeSub = await Subscription.findOne({ userId: normalUserA._id });
+      assert.equal(activeSub.plan, 'growth');
+      assert.equal(activeSub.status, 'active');
+      assert.equal(activeSub.subscriptionSource, 'razorpay');
+      // First period starts now (NOT 1 year in future!) and ends in ~1 year
+      assert.ok(activeSub.currentPeriodEnd.getTime() > Date.now() + 300 * 86400_000);
+      assert.ok(activeSub.currentPeriodStart.getTime() <= Date.now() + 60_000);
+
+      // Billing history shows original, discount %, discount amount, and actual ₹4,794 paid
+      const historyRes = await request(app)
+        .get('/api/subscription/billing-history')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .expect(200);
+      const firstTx = historyRes.body.transactions.find((t) => t.razorpayPaymentId === upfrontPayId);
+      assert.ok(firstTx);
+      assert.equal(firstTx.originalAmountInr, 9588);
+      assert.equal(firstTx.discountPercentage, 50);
+      assert.equal(firstTx.discountAmountInr, 4794);
+      assert.equal(firstTx.amountInr, 4794);
+      assert.equal(firstTx.discountTokenCode, 'ANNUAL_HALF_50');
+
+      const redemptionDoc = await DiscountTokenRedemption.findOne({ tokenCode: 'ANNUAL_HALF_50', userId: normalUserA._id });
+      assert.equal(redemptionDoc.status, 'active');
+
+      // Renewal webhook arrives at Cycle 1 start_at charging full ₹9,588 (discount MUST NOT repeat!)
+      const renewalStart = Math.floor(activeSub.currentPeriodEnd.getTime() / 1000);
+      const renewalEnd = renewalStart + 365 * 86400;
+      const renewalPayload = JSON.stringify({
+        event: 'subscription.charged',
+        created_at: renewalStart,
+        payload: {
+          subscription: {
+            entity: {
+              id: subId,
+              plan_id: TEST_RAZORPAY_PLANS.RAZORPAY_PLAN_GROWTH_ANNUAL,
+              status: 'active',
+              current_start: renewalStart,
+              current_end: renewalEnd,
+              paid_count: 1
+            }
+          },
+          payment: {
+            entity: {
+              id: 'pay_renewal_full_1',
+              subscription_id: subId,
+              amount: 958800,
+              currency: 'INR',
+              status: 'captured',
+              created_at: renewalStart
+            }
+          }
+        }
+      });
+
+      await request(app)
+        .post('/api/webhooks/razorpay')
+        .set('x-razorpay-signature', signWebhookBody(renewalPayload))
+        .set('x-razorpay-event-id', 'evt_renewal_full_1')
+        .set('Content-Type', 'application/json')
+        .send(renewalPayload)
+        .expect(200);
+
+      const historyAfterRenewal = await request(app)
+        .get('/api/subscription/billing-history')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .expect(200);
+      const renewalTx = historyAfterRenewal.body.transactions.find((t) => t.razorpayPaymentId === 'pay_renewal_full_1');
+      assert.ok(renewalTx);
+      assert.equal(renewalTx.amountInr, 9588);
+      assert.equal(renewalTx.discountPercentage, 0);
+      assert.equal(renewalTx.discountAmountInr, 0);
+    });
+
+    it('8. safely reserves/releases slots across failures, dismissals, webhooks, and concurrent requests; protects active paid subscriptions & normal full-price checkout', async () => {
+      // Single-use partial token (30% off Starter Monthly -> ₹499 - ₹149.70 = ₹349.30 = 34930 paise)
+      await request(app)
+        .post('/api/admin/discount-tokens')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          token: 'ONE_SLOT_30',
+          discountPercentage: 30,
+          applicablePlans: ['starter'],
+          durationType: 'fixed',
+          durationDays: 30,
+          maxRedemptions: 1
+        })
+        .expect(201);
+
+      // Concurrent duplicate checkouts by same user A coalesce into 1 reservation and 1 Razorpay subscription
+      const [c1, c2] = await Promise.all([
+        request(app)
+          .post('/api/subscription/checkout')
+          .set('Authorization', `Bearer ${tokenA}`)
+          .send({ plan: 'starter', billingCycle: 'monthly', token: 'ONE_SLOT_30' }),
+        request(app)
+          .post('/api/subscription/checkout')
+          .set('Authorization', `Bearer ${tokenA}`)
+          .send({ plan: 'starter', billingCycle: 'monthly', token: 'ONE_SLOT_30' })
+      ]);
+      assert.ok([200, 201].includes(c1.status));
+      assert.ok([200, 201].includes(c2.status));
+      assert.equal(c1.body.data.subscriptionId, c2.body.data.subscriptionId);
+      assert.equal(createCalls.length, 1);
+
+      // Token is exhausted while held by User A -> User B blocked cleanly
+      const bBlocked = await request(app)
+        .post('/api/subscription/checkout')
+        .set('Authorization', `Bearer ${tokenB}`)
+        .send({ plan: 'starter', billingCycle: 'monthly', token: 'ONE_SLOT_30' })
+        .expect(400);
+      assert.equal(bBlocked.body.code, 'TOKEN_EXHAUSTED');
+
+      // User A dismisses Razorpay modal -> /checkout/release frees the slot immediately
+      const releaseRes = await request(app)
+        .post('/api/subscription/checkout/release')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .send({ reason: 'checkout_dismissed' })
+        .expect(200);
+      assert.equal(releaseRes.body.data.released, true);
+      assert.equal(releaseRes.body.data.tokenReleased, true);
+
+      const tokAfterDismiss = await DiscountToken.findOne({ token: 'ONE_SLOT_30' });
+      assert.equal(tokAfterDismiss.status, 'active');
+      assert.equal(tokAfterDismiss.redeemedCount, 0);
+
+      // User B reserves slot, then Razorpay sends payment.failed webhook -> reservation released again!
+      const bCheckout = await request(app)
+        .post('/api/subscription/checkout')
+        .set('Authorization', `Bearer ${tokenB}`)
+        .send({ plan: 'starter', billingCycle: 'monthly', token: 'ONE_SLOT_30' })
+        .expect(201);
+
+      const failPayload = JSON.stringify({
+        event: 'payment.failed',
+        created_at: Math.floor(Date.now() / 1000),
+        payload: {
+          payment: {
+            entity: {
+              id: 'pay_failed_1',
+              subscription_id: bCheckout.body.data.subscriptionId,
+              amount: 34930,
+              currency: 'INR',
+              status: 'failed',
+              error_description: 'Card declined'
+            }
+          }
+        }
+      });
+
+      await request(app)
+        .post('/api/webhooks/razorpay')
+        .set('x-razorpay-signature', signWebhookBody(failPayload))
+        .set('x-razorpay-event-id', 'evt_pay_fail_1')
+        .set('Content-Type', 'application/json')
+        .send(failPayload)
+        .expect(200);
+
+      const tokAfterFail = await DiscountToken.findOne({ token: 'ONE_SLOT_30' });
+      assert.equal(tokAfterFail.status, 'active');
+      assert.equal(tokAfterFail.redeemedCount, 0);
+
+      // Now User B retries checkout & activates via upfront subscription.authenticated webhook
+      const bRetry = await request(app)
+        .post('/api/subscription/checkout')
+        .set('Authorization', `Bearer ${tokenB}`)
+        .send({ plan: 'starter', billingCycle: 'monthly', token: 'ONE_SLOT_30' })
+        .expect(201);
+
+      const retrySubId = bRetry.body.data.subscriptionId;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const authWebhookBody = JSON.stringify({
+        event: 'subscription.authenticated',
+        created_at: nowSec,
+        payload: {
+          subscription: {
+            entity: {
+              id: retrySubId,
+              plan_id: TEST_RAZORPAY_PLANS.RAZORPAY_PLAN_STARTER_MONTHLY,
+              status: 'authenticated',
+              start_at: nowSec + 30 * 86400
+            }
+          },
+          payment: {
+            entity: {
+              id: 'pay_auth_captured_1',
+              subscription_id: retrySubId,
+              amount: 34930,
+              currency: 'INR',
+              status: 'captured',
+              created_at: nowSec
+            }
+          }
+        }
+      });
+
+      await request(app)
+        .post('/api/webhooks/razorpay')
+        .set('x-razorpay-signature', signWebhookBody(authWebhookBody))
+        .set('x-razorpay-event-id', 'evt_auth_capture_1')
+        .set('Content-Type', 'application/json')
+        .send(authWebhookBody)
+        .expect(200);
+
+      // Duplicate delivery of same webhook must be idempotent
+      const dupRes = await request(app)
+        .post('/api/webhooks/razorpay')
+        .set('x-razorpay-signature', signWebhookBody(authWebhookBody))
+        .set('x-razorpay-event-id', 'evt_auth_capture_1')
+        .set('Content-Type', 'application/json')
+        .send(authWebhookBody)
+        .expect(200);
+      assert.equal(dupRes.body.duplicate, true);
+
+      assert.equal((await subscriptionService.getUserPlan(normalUserB._id)).plan.id, 'starter');
+
+      // Active paid user B is protected from applying any discount token (even on another plan)
+      await request(app)
+        .post('/api/admin/discount-tokens')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          token: 'SECOND_TRY_50',
+          discountPercentage: 50,
+          applicablePlans: ['growth'],
+          durationType: 'fixed',
+          durationDays: 30
+        })
+        .expect(201);
+
+      const activeProtected = await request(app)
+        .post('/api/subscription/checkout')
+        .set('Authorization', `Bearer ${tokenB}`)
+        .send({ plan: 'growth', billingCycle: 'monthly', token: 'SECOND_TRY_50' })
+        .expect(409);
+      assert.equal(activeProtected.body.code, 'EXISTING_PAID_SUBSCRIPTION');
+
+      // Normal full-price Razorpay checkout WITHOUT token continues working seamlessly (Live Mode too)
+      setupMockGateway('rzp_live_discount_test');
+      const liveStatus = getRazorpayConfigStatus();
+      assert.equal(liveStatus.checkoutConfigured, true);
+      assert.equal(liveStatus.webhookConfigured, true);
+      assert.equal(liveStatus.allPlansConfigured, true);
+      assert.equal(liveStatus.testMode, false);
+
+      const fullPriceRes = await request(app)
+        .post('/api/subscription/checkout')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .send({ plan: 'growth', billingCycle: 'monthly' })
+        .expect(201);
+      assert.equal(fullPriceRes.body.data.amountPaise, 99900);
+      assert.equal(fullPriceRes.body.data.discountPercentage, 0);
+      assert.equal(createCalls[0].addons, undefined);
+      assert.equal(createCalls[0].start_at, undefined);
+
+      // Integer paise helper rejects non-positive partial payable amounts cleanly
+      assert.throws(
+        () => calculateDiscountPricing({ plan: 'starter', billingCycle: 'monthly', discountPercentage: 101 }),
+        /INVALID_DISCOUNT_PERCENTAGE|Invalid discount percentage/
+      );
+    });
   });
 });

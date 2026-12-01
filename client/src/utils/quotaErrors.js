@@ -81,10 +81,12 @@ export function isUnlimitedValue(limit) {
 export function formatInr(amount) {
   const num = Number(amount);
   if (!Number.isFinite(num)) return '—';
+  const hasDecimals = Math.round((num - Math.trunc(num)) * 100) !== 0;
   return new Intl.NumberFormat('en-IN', {
     style: 'currency',
     currency: 'INR',
-    maximumFractionDigits: 0
+    minimumFractionDigits: hasDecimals ? 2 : 0,
+    maximumFractionDigits: hasDecimals ? 2 : 0
   }).format(num);
 }
 

@@ -68,9 +68,9 @@ export const BillingHistoryTable = ({
             <Receipt className="w-4 h-4 text-emerald-400" />
             <h3 className="text-base font-bold text-text-primary">Billing & Payment History</h3>
           </div>
-          <p className="text-xs text-text-muted mt-0.5">
-            Paid Razorpay transactions, complimentary 100% token activations, and invoice references.
-          </p>
+            <p className="text-xs text-text-muted mt-0.5">
+              Paid Razorpay transactions (including discounted first-period charges), complimentary 100% activations, and invoice references.
+            </p>
         </div>
 
         {onRefresh && (
@@ -173,6 +173,20 @@ export const BillingHistoryTable = ({
                             ({tx.discountPercentage || 100}% off)
                           </span>
                         </div>
+                      ) : tx.discountPercentage > 0 ? (
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-emerald-400">{formatInr(tx.amountInr)}</span>
+                            {tx.originalAmountInr > 0 && (
+                              <span className="text-[11px] text-text-muted line-through font-normal">
+                                {formatInr(tx.originalAmountInr)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-emerald-300 font-normal">
+                            {tx.discountPercentage}% off 1st period
+                          </div>
+                        </div>
                       ) : (
                         formatInr(tx.amountInr)
                       )}
@@ -196,6 +210,11 @@ export const BillingHistoryTable = ({
                       ) : (
                         <>
                           <div>{tx.razorpayPaymentId || tx.razorpaySubscriptionId || '—'}</div>
+                          {tx.discountTokenCode && (
+                            <div className="text-[10px] text-emerald-300">
+                              Token: {tx.discountTokenCode}
+                            </div>
+                          )}
                           {tx.razorpayInvoiceId && (
                             <div className="text-[10px] text-text-subtle">
                               Inv: {tx.razorpayInvoiceId}

@@ -299,11 +299,11 @@ export const CreateDiscountTokenModal = ({ isOpen, onClose, onCreated }) => {
                 onChange={(e) => setDiscountPercentage(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-[#101318] border border-white/[0.08] font-mono text-text-primary focus:outline-none focus:border-emerald-500/50"
               />
-              {Number(discountPercentage) !== 100 && (
-                <p className="text-[10px] text-amber-300 mt-1">
-                  Note: Only 100% tokens currently bypass Razorpay checkout for complimentary activation.
-                </p>
-              )}
+              <p className="text-[10px] text-text-muted mt-1">
+                {Number(discountPercentage) === 100
+                  ? '100% tokens grant complimentary access without Razorpay payment.'
+                  : '1%–99% tokens discount the first billing period via Razorpay Checkout; renewals charge standard pricing.'}
+              </p>
             </div>
 
             <div>

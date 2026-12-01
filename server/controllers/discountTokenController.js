@@ -124,12 +124,13 @@ export async function revokeComplimentaryEntitlement(req, res, next) {
 export async function validateDiscountToken(req, res, next) {
   try {
     const userId = req.user?._id || req.user?.id;
-    const { token, tokenCode, plan, planId } = req.body || {};
+    const { token, tokenCode, plan, planId, billingCycle } = req.body || {};
 
     const preview = await discountTokenService.validateToken({
       userId,
       tokenCode: token ?? tokenCode,
-      plan: plan ?? planId
+      plan: plan ?? planId,
+      billingCycle
     });
 
     return res.status(200).json({

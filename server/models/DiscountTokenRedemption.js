@@ -2,10 +2,12 @@ import mongoose from 'mongoose';
 import { PAID_PLAN_KEYS, TOKEN_DURATION_TYPES } from './DiscountToken.js';
 
 export const REDEMPTION_STATUSES = Object.freeze({
+  PENDING_PAYMENT: 'pending_payment',
   ACTIVE: 'active',
   EXPIRED: 'expired',
   REVOKED: 'revoked',
-  ROLLED_BACK: 'rolled_back'
+  ROLLED_BACK: 'rolled_back',
+  RELEASED: 'released'
 });
 
 const discountTokenRedemptionSchema = new mongoose.Schema(
@@ -41,6 +43,34 @@ const discountTokenRedemptionSchema = new mongoose.Schema(
       min: 1,
       max: 100
     },
+    billingCycle: {
+      type: String,
+      enum: ['monthly', 'annual', null],
+      default: null,
+      lowercase: true,
+      trim: true
+    },
+    originalAmountPaise: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+    discountAmountPaise: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+    payableAmountPaise: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+    razorpaySubscriptionId: {
+      type: String,
+      default: null,
+      trim: true,
+      index: true
+    },
     subscriptionId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Subscription',
@@ -73,7 +103,7 @@ const discountTokenRedemptionSchema = new mongoose.Schema(
     },
     accessStartsAt: {
       type: Date,
-      required: true
+      default: null
     },
     accessEndsAt: {
       type: Date,
@@ -104,6 +134,16 @@ const discountTokenRedemptionSchema = new mongoose.Schema(
     expiredAt: {
       type: Date,
       default: null
+    },
+    releasedAt: {
+      type: Date,
+      default: null
+    },
+    releaseReason: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: 500
     }
   },
   {
@@ -120,7 +160,14 @@ discountTokenRedemptionSchema.index(
     unique: true,
     partialFilterExpression: {
       singleUsePerUser: true,
-      status: { $in: [REDEMPTION_STATUSES.ACTIVE, REDEMPTION_STATUSES.EXPIRED, REDEMPTION_STATUSES.REVOKED] }
+      status: {
+        $in: [
+          REDEMPTION_STATUSES.PENDING_PAYMENT,
+          REDEMPTION_STATUSES.ACTIVE,
+          REDEMPTION_STATUSES.EXPIRED,
+          REDEMPTION_STATUSES.REVOKED
+        ]
+      }
     }
   }
 );
