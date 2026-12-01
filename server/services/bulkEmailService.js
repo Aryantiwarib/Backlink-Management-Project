@@ -1,11 +1,17 @@
 import OpenAI from 'openai';
+import crypto from 'crypto';
 import mongoose from 'mongoose';
-import OutreachEmail from '../models/OutreachEmail.js';
+import OutreachEmail, { OUTREACH_PROCESSING_LEASE_MS } from '../models/OutreachEmail.js';
 import EmailActivity from '../models/EmailActivity.js';
 import CampaignProspectAssignment from '../models/CampaignProspectAssignment.js';
 import ConnectedEmailAccount from '../models/ConnectedEmailAccount.js';
 import Prospect from '../models/Prospect.js';
 import { gmailService } from './email/gmailService.js';
+import {
+  buildActiveRecipientLockKey,
+  isAmbiguousGmailOutcome,
+  persistConfirmedGmailDelivery
+} from './email/emailAccountingHelper.js';
 
 export const BULK_EMAIL_PURPOSES = [
   'Backlink Request',
@@ -659,7 +665,10 @@ export async function sendBulkEmails({
   senderName = '',
   yourWebsite = '',
   campaignName = '',
-  allowDuplicate = false
+  allowDuplicate = false,
+  batchId = null,
+  quotaReserved = false,
+  progressTracker = null
 }) {
   if (!prospects || prospects.length === 0) {
     const err = new Error('No prospects selected for bulk sending.');
@@ -683,9 +692,12 @@ export async function sendBulkEmails({
     throw err;
   }
 
+  const isLiveMongo = mongoose.connection?.readyState === 1;
   const results = [];
+  const seenRecipientsInBatch = new Set();
   let sentCount = 0;
   let failedCount = 0;
+  let ambiguousCount = 0;
   let duplicateCount = 0;
 
   // Process sequentially with 200ms delay to respect Gmail rate limits
@@ -719,8 +731,25 @@ export async function sendBulkEmails({
       continue;
     }
 
-    // Check for duplicate send to this recipient recently (unless allowDuplicate is explicitly true)
-    if (!allowDuplicate && (mongoose.connection?.readyState === 1 || OutreachEmail.findOne !== mongoose.Model.findOne)) {
+    // Deduplicate identical recipients within the same bulk request unless explicitly allowed
+    if (!allowDuplicate && seenRecipientsInBatch.has(recipientEmail)) {
+      duplicateCount++;
+      results.push({
+        prospectId: personalized.prospectId,
+        assignmentId: personalized.assignmentId,
+        domain: personalized.domain,
+        companyName: personalized.companyName,
+        recipientName: personalized.recipientName,
+        recipientEmail,
+        status: 'skipped',
+        error: 'Skipped: Duplicate recipient within this bulk send request.',
+        emailId: null
+      });
+      continue;
+    }
+
+    // Check for duplicate, active in-flight, or ambiguous sends in persistent store
+    if (!allowDuplicate && (isLiveMongo || OutreachEmail.findOne !== mongoose.Model.findOne)) {
       try {
         const pId = mongoose.Types.ObjectId.isValid(personalized.prospectId)
           ? new mongoose.Types.ObjectId(personalized.prospectId)
@@ -732,15 +761,24 @@ export async function sendBulkEmails({
         const duplicateQuery = {
           userId,
           recipientEmail,
-          status: 'sent',
-          sentAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }
+          $or: [
+            { status: { $in: ['processing', 'ambiguous'] } },
+            { status: 'sent', sentAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } }
+          ]
         };
         if (cId) duplicateQuery.campaignId = cId;
         else if (pId) duplicateQuery.prospectId = pId;
 
-        const alreadySent = await OutreachEmail.findOne(duplicateQuery);
-        if (alreadySent) {
+        const existingMatch = await OutreachEmail.findOne(duplicateQuery);
+        if (existingMatch) {
+          seenRecipientsInBatch.add(recipientEmail);
           duplicateCount++;
+          const reason =
+            existingMatch.status === 'ambiguous'
+              ? 'Skipped: Previous delivery outcome for this recipient is ambiguous. Verify Gmail Sent before resending.'
+              : existingMatch.status === 'processing'
+                ? 'Skipped: Another email to this recipient is currently being processed.'
+                : 'Skipped: Outreach was already sent to this recipient in the last 24 hours to prevent duplicate emails.';
           results.push({
             prospectId: personalized.prospectId,
             assignmentId: personalized.assignmentId,
@@ -749,8 +787,8 @@ export async function sendBulkEmails({
             recipientName: personalized.recipientName,
             recipientEmail,
             status: 'skipped',
-            error: 'Skipped: Outreach was already sent to this recipient in the last 24 hours to prevent duplicate emails.',
-            emailId: alreadySent._id
+            error: reason,
+            emailId: existingMatch._id
           });
           continue;
         }
@@ -759,52 +797,104 @@ export async function sendBulkEmails({
       }
     }
 
-    // Prepare OutreachEmail document
-    let outreachRecord = null;
+    const pId = mongoose.Types.ObjectId.isValid(personalized.prospectId)
+      ? new mongoose.Types.ObjectId(personalized.prospectId)
+      : null;
+
+    if (!pId) {
+      failedCount++;
+      results.push({
+        prospectId: personalized.prospectId,
+        assignmentId: personalized.assignmentId,
+        domain: personalized.domain,
+        companyName: personalized.companyName,
+        recipientName: personalized.recipientName,
+        recipientEmail,
+        status: 'failed',
+        error: 'Invalid Prospect ID for outreach email.',
+        emailId: null
+      });
+      continue;
+    }
+
+    const wId = websiteId && mongoose.Types.ObjectId.isValid(websiteId)
+      ? new mongoose.Types.ObjectId(websiteId)
+      : (account.websiteId || null);
+
+    const cId = campaignId && mongoose.Types.ObjectId.isValid(campaignId)
+      ? new mongoose.Types.ObjectId(campaignId)
+      : null;
+
+    const aId = personalized.assignmentId && mongoose.Types.ObjectId.isValid(personalized.assignmentId)
+      ? new mongoose.Types.ObjectId(personalized.assignmentId)
+      : null;
+
+    const htmlBody = formatHtmlEmail(personalized.body);
+    const processingToken = crypto.randomUUID();
+    const now = new Date();
+    const activeLockKey = !allowDuplicate && isLiveMongo
+      ? buildActiveRecipientLockKey({ userId, campaignId: cId, prospectId: pId, recipientEmail })
+      : undefined;
+
+    const outreachRecord = new OutreachEmail({
+      userId,
+      websiteId: wId || pId,
+      campaignId: cId,
+      prospectId: pId,
+      assignmentId: aId,
+      connectedAccountId: account._id,
+      recipientEmail,
+      recipientName: personalized.recipientName,
+      senderEmail: account.email,
+      senderName: senderName || account.metadata?.name || '',
+      subject: personalized.subject,
+      bodyHtml: htmlBody,
+      bodyText: personalized.body,
+      status: 'processing',
+      attempts: 1,
+      processingToken,
+      processingStartedAt: now,
+      processingExpiresAt: new Date(now.getTime() + OUTREACH_PROCESSING_LEASE_MS),
+      quotaStatus: quotaReserved ? 'reserved' : 'none',
+      batchId: batchId || null,
+      batchIndex: i,
+      activeLockKey
+    });
+
+    // Step A: Claim/persist `processing` row BEFORE calling Gmail
     try {
-      const pId = mongoose.Types.ObjectId.isValid(personalized.prospectId)
-        ? new mongoose.Types.ObjectId(personalized.prospectId)
-        : null;
-
-      const wId = websiteId && mongoose.Types.ObjectId.isValid(websiteId)
-        ? new mongoose.Types.ObjectId(websiteId)
-        : (account.websiteId || null);
-
-      const cId = campaignId && mongoose.Types.ObjectId.isValid(campaignId)
-        ? new mongoose.Types.ObjectId(campaignId)
-        : null;
-
-      const aId = personalized.assignmentId && mongoose.Types.ObjectId.isValid(personalized.assignmentId)
-        ? new mongoose.Types.ObjectId(personalized.assignmentId)
-        : null;
-
-      if (!pId) {
-        throw new Error('Invalid Prospect ID for outreach email.');
+      await outreachRecord.save();
+    } catch (preSendSaveErr) {
+      if (preSendSaveErr?.code === 11000) {
+        // Concurrent request already holds activeLockKey for this recipient
+        seenRecipientsInBatch.add(recipientEmail);
+        duplicateCount++;
+        results.push({
+          prospectId: personalized.prospectId,
+          assignmentId: personalized.assignmentId,
+          domain: personalized.domain,
+          companyName: personalized.companyName,
+          recipientName: personalized.recipientName,
+          recipientEmail,
+          status: 'skipped',
+          error: 'Skipped: Another concurrent send to this recipient is currently in progress.',
+          emailId: null
+        });
+        continue;
       }
 
-      const htmlBody = formatHtmlEmail(personalized.body);
+      // Database persistence failure before Gmail dispatch — abort batch so caller reconciles with DB
+      preSendSaveErr.batchId = batchId;
+      throw preSendSaveErr;
+    }
 
-      outreachRecord = new OutreachEmail({
-        userId,
-        websiteId: wId || pId, // Fallback to prospect object if websiteId not provided
-        campaignId: cId,
-        prospectId: pId,
-        assignmentId: aId,
-        connectedAccountId: account._id,
-        recipientEmail,
-        recipientName: personalized.recipientName,
-        senderEmail: account.email,
-        senderName: senderName || account.metadata?.name || '',
-        subject: personalized.subject,
-        bodyHtml: htmlBody,
-        bodyText: personalized.body,
-        status: 'pending'
-      });
+    seenRecipientsInBatch.add(recipientEmail);
 
-      await outreachRecord.save();
-
-      // Dispatch via Gmail API
-      const sendResult = await gmailService.sendEmail({
+    // Step B: Dispatch via Gmail API (strictly separated from post-send persistence)
+    let sendResult = null;
+    let sendErr = null;
+    try {
+      sendResult = await gmailService.sendEmail({
         userId,
         to: recipientEmail,
         subject: personalized.subject,
@@ -813,40 +903,60 @@ export async function sendBulkEmails({
         trackingId: outreachRecord.trackingId
       });
 
-      // Update outreach record to sent
-      outreachRecord.status = 'sent';
-      outreachRecord.gmailMessageId = sendResult.messageId;
-      outreachRecord.gmailThreadId = sendResult.threadId;
-      outreachRecord.sentAt = new Date();
-      outreachRecord.quotaStatus = 'consumed';
-      outreachRecord.quotaRefundedAt = null;
-      await outreachRecord.save();
+      if (isAmbiguousGmailOutcome(sendResult)) {
+        const ambigErr = new Error(
+          'Gmail API returned an indeterminate response without a message ID.'
+        );
+        ambigErr.ambiguous = true;
+        ambigErr.code = 'AMBIGUOUS_DELIVERY';
+        throw ambigErr;
+      }
+    } catch (err) {
+      sendErr = err;
+    }
 
-      // Update CampaignProspectAssignment to contacted if assignment exists
-      if (aId) {
-        await CampaignProspectAssignment.findByIdAndUpdate(aId, {
-          $set: {
-            outreachStatus: 'contacted',
-            contactedAt: new Date()
-          },
-          $inc: { emailsSentCount: 1 }
-        });
-      } else if (cId && pId) {
-        await CampaignProspectAssignment.findOneAndUpdate(
-          { campaignId: cId, prospectId: pId },
-          {
+    // Step C1: Gmail confirmed delivery — NEVER mark failed or refund quota even if DB writes fail
+    if (!sendErr) {
+      if (progressTracker?.retainedIds) {
+        progressTracker.retainedIds.add(
+          outreachRecord._id ? outreachRecord._id.toString() : `idx:${i}`
+        );
+      }
+
+      const persistRes = await persistConfirmedGmailDelivery({
+        outreachRecord,
+        sendResult,
+        processingToken: isLiveMongo ? processingToken : null
+      });
+
+      // Secondary updates in isolated try/catch so assignment/activity failures never affect quota or delivery status
+      try {
+        if (aId) {
+          await CampaignProspectAssignment.findByIdAndUpdate(aId, {
             $set: {
               outreachStatus: 'contacted',
               contactedAt: new Date()
             },
             $inc: { emailsSentCount: 1 }
-          }
-        );
+          });
+        } else if (cId && pId) {
+          await CampaignProspectAssignment.findOneAndUpdate(
+            { campaignId: cId, prospectId: pId },
+            {
+              $set: {
+                outreachStatus: 'contacted',
+                contactedAt: new Date()
+              },
+              $inc: { emailsSentCount: 1 }
+            }
+          );
+        }
+      } catch (assignErr) {
+        console.warn('[bulkEmailService] Failed to update assignment after delivery:', assignErr.message);
       }
 
-      // Record EmailActivity for outreach history
       try {
-        if (mongoose.connection?.readyState === 1 || EmailActivity.create !== mongoose.Model.create) {
+        if (isLiveMongo || EmailActivity.create !== mongoose.Model.create) {
           await EmailActivity.create({
             userId,
             websiteId: outreachRecord.websiteId,
@@ -870,34 +980,105 @@ export async function sendBulkEmails({
         recipientName: personalized.recipientName,
         recipientEmail,
         status: 'sent',
+        quotaStatus: 'consumed',
         messageId: sendResult.messageId,
-        emailId: outreachRecord._id
+        emailId: outreachRecord._id,
+        dbPersistenceWarning: persistRes.persisted ? undefined : persistRes.dbError?.message
       });
-    } catch (sendErr) {
+    } else if (isAmbiguousGmailOutcome(sendErr)) {
+      // Step C2: Ambiguous Gmail outcome — preserve `reserved` quota, block unsafe retry
+      console.error(`[bulkEmailService] Ambiguous delivery outcome for ${recipientEmail}:`, sendErr.message);
+      ambiguousCount++;
+      if (progressTracker?.retainedIds) {
+        progressTracker.retainedIds.add(
+          outreachRecord._id ? outreachRecord._id.toString() : `idx:${i}`
+        );
+      }
+
+      outreachRecord.status = 'ambiguous';
+      outreachRecord.deliveryAmbiguityReason = sendErr.message || 'Ambiguous Gmail delivery outcome';
+      outreachRecord.errorMessage = sendErr.message || 'Delivery outcome ambiguous';
+      outreachRecord.processingToken = null;
+      outreachRecord.processingExpiresAt = null;
+      outreachRecord.activeLockKey = undefined;
+
+      try {
+        if (isLiveMongo && outreachRecord._id) {
+          await OutreachEmail.findOneAndUpdate(
+            { _id: outreachRecord._id, processingToken },
+            {
+              $set: {
+                status: 'ambiguous',
+                deliveryAmbiguityReason: outreachRecord.deliveryAmbiguityReason,
+                errorMessage: outreachRecord.errorMessage,
+                processingToken: null,
+                processingExpiresAt: null
+              },
+              $unset: { activeLockKey: 1 }
+            }
+          );
+        } else {
+          await outreachRecord.save();
+        }
+      } catch (ambigSaveErr) {
+        console.error('[bulkEmailService] Failed to save ambiguous state:', ambigSaveErr.message);
+      }
+
+      results.push({
+        prospectId: personalized.prospectId,
+        assignmentId: personalized.assignmentId,
+        domain: personalized.domain,
+        companyName: personalized.companyName,
+        recipientName: personalized.recipientName,
+        recipientEmail,
+        status: 'ambiguous',
+        ambiguous: true,
+        quotaStatus: outreachRecord.quotaStatus,
+        error: sendErr.message || 'Delivery outcome ambiguous; verify Gmail Sent before retrying.',
+        emailId: outreachRecord._id || null
+      });
+    } else {
+      // Step C3: Definitive failure before Gmail delivery
       console.error(`[bulkEmailService] Failed to send to ${recipientEmail}:`, sendErr.message);
       failedCount++;
 
-      if (outreachRecord) {
-        outreachRecord.status = 'failed';
-        outreachRecord.errorMessage = sendErr.message || 'Send failed';
-        outreachRecord.failedAt = new Date();
-        outreachRecord.quotaStatus = 'refunded';
-        outreachRecord.quotaRefundedAt = new Date();
-        await outreachRecord.save();
+      outreachRecord.status = 'failed';
+      outreachRecord.errorMessage = sendErr.message || 'Send failed';
+      outreachRecord.failedAt = new Date();
+      outreachRecord.processingToken = null;
+      outreachRecord.processingExpiresAt = null;
+      outreachRecord.activeLockKey = undefined;
 
-        try {
-          await EmailActivity.create({
-            userId,
-            websiteId: outreachRecord.websiteId,
-            campaignId: outreachRecord.campaignId,
-            prospectId: outreachRecord.prospectId,
-            outreachEmailId: outreachRecord._id,
-            eventType: 'failed',
-            description: `Failed to send email to ${recipientEmail}: ${sendErr.message}`
-          });
-        } catch {
-          // Ignore secondary activity error
-        }
+      if (isLiveMongo && outreachRecord._id) {
+        await OutreachEmail.findOneAndUpdate(
+          { _id: outreachRecord._id, processingToken },
+          {
+            $set: {
+              status: 'failed',
+              errorMessage: outreachRecord.errorMessage,
+              failedAt: outreachRecord.failedAt,
+              processingToken: null,
+              processingExpiresAt: null
+            },
+            $unset: { activeLockKey: 1 }
+          }
+        );
+      } else {
+        await outreachRecord.save();
+      }
+
+      try {
+        await EmailActivity.create({
+          userId,
+          websiteId: outreachRecord.websiteId,
+          campaignId: outreachRecord.campaignId,
+          prospectId: outreachRecord.prospectId,
+          outreachEmailId: outreachRecord._id,
+          eventType: 'failed',
+          description: `Failed to send email to ${recipientEmail}: ${sendErr.message}`
+        });
+      } catch {
+        // Ignore secondary activity error
       }
 
       results.push({
@@ -909,7 +1090,7 @@ export async function sendBulkEmails({
         recipientEmail,
         status: 'failed',
         error: sendErr.message || 'Failed to dispatch email via Gmail API',
-        emailId: outreachRecord?._id || null
+        emailId: outreachRecord._id || null
       });
     }
 
@@ -923,14 +1104,18 @@ export async function sendBulkEmails({
     total: prospects.length,
     sentCount,
     failedCount,
+    ambiguousCount,
+    retainedCount: sentCount + ambiguousCount,
     duplicateCount,
     pendingCount: 0,
+    batchId,
     results
   };
 }
 
 /**
- * Retry an individual failed email dispatch
+ * Retry an individual failed email dispatch with atomic state claiming so concurrent retries
+ * cannot send duplicate emails or overwrite newer state.
  */
 export async function retrySingleEmail({
   userId,
@@ -941,7 +1126,9 @@ export async function retrySingleEmail({
   subject,
   body,
   recipientEmail,
-  senderName
+  senderName,
+  claimedToken = null,
+  claimedRecord = null
 }) {
   const account = await ConnectedEmailAccount.findOne({
     userId,
@@ -952,23 +1139,108 @@ export async function retrySingleEmail({
   if (!account) {
     const err = new Error('No active Gmail account is connected.');
     err.status = 400;
+    err.code = 'GMAIL_NOT_CONNECTED';
     throw err;
   }
 
-  let outreachRecord = null;
-  if (emailId && mongoose.Types.ObjectId.isValid(emailId)) {
-    outreachRecord = await OutreachEmail.findOne({ _id: emailId, userId });
-    if (outreachRecord?.status === 'sent') {
-      const err = new Error('This email has already been sent and cannot be retried.');
-      err.status = 400;
-      throw err;
-    }
-    if (outreachRecord?.status === 'processing') {
-      const err = new Error('This email is currently being processed.');
-      err.status = 409;
-      throw err;
+  const isLiveMongo = mongoose.connection?.readyState === 1;
+  let outreachRecord = claimedRecord || null;
+  let processingToken = claimedToken || null;
+  let ownClaim = false;
+
+  if (!outreachRecord && emailId && mongoose.Types.ObjectId.isValid(emailId)) {
+    if (isLiveMongo) {
+      const now = new Date();
+      const claimToken = crypto.randomUUID();
+      const leaseUntil = new Date(now.getTime() + OUTREACH_PROCESSING_LEASE_MS);
+
+      outreachRecord = await OutreachEmail.findOneAndUpdate(
+        {
+          _id: emailId,
+          userId,
+          status: { $in: ['failed', 'pending'] },
+          sentAt: null,
+          gmailMessageId: null,
+          gmailDeliveredAt: null,
+          quotaStatus: { $ne: 'refunding' }
+        },
+        {
+          $set: {
+            status: 'processing',
+            processingToken: claimToken,
+            processingStartedAt: now,
+            processingExpiresAt: leaseUntil
+          },
+          $inc: { attempts: 1 }
+        },
+        { returnDocument: 'after' }
+      );
+
+      if (outreachRecord) {
+        processingToken = claimToken;
+        ownClaim = true;
+      } else {
+        const existing = await OutreachEmail.findOne({ _id: emailId, userId });
+        if (!existing) {
+          const err = new Error('Outreach email record not found.');
+          err.status = 404;
+          throw err;
+        }
+        if (existing.status === 'sent' || existing.gmailMessageId || existing.sentAt) {
+          const err = new Error('This email has already been sent and cannot be retried.');
+          err.status = 400;
+          err.code = 'EMAIL_ALREADY_SENT';
+          throw err;
+        }
+        if (existing.status === 'ambiguous') {
+          const err = new Error(
+            'Delivery outcome for this email is ambiguous; Gmail may have already delivered it.'
+          );
+          err.status = 409;
+          err.code = 'AMBIGUOUS_DELIVERY_STATE';
+          throw err;
+        }
+        const err = new Error('This email is currently being processed.');
+        err.status = 409;
+        err.code = 'EMAIL_PROCESSING';
+        throw err;
+      }
+    } else {
+      // Stubbed unit test fallback when MongoDB is not connected
+      outreachRecord = await OutreachEmail.findOne({ _id: emailId, userId });
+      if (outreachRecord?.status === 'sent') {
+        const err = new Error('This email has already been sent and cannot be retried.');
+        err.status = 400;
+        throw err;
+      }
+      if (outreachRecord?.status === 'ambiguous') {
+        const err = new Error('Delivery outcome is ambiguous and cannot be automatically retried.');
+        err.status = 409;
+        err.code = 'AMBIGUOUS_DELIVERY_STATE';
+        throw err;
+      }
+      if (outreachRecord?.status === 'processing') {
+        const err = new Error('This email is currently being processed.');
+        err.status = 409;
+        throw err;
+      }
     }
   }
+
+  const releaseClaimOnInvalid = async () => {
+    if (ownClaim && isLiveMongo && outreachRecord?._id && processingToken) {
+      await OutreachEmail.findOneAndUpdate(
+        { _id: outreachRecord._id, processingToken },
+        {
+          $set: {
+            status: 'failed',
+            processingToken: null,
+            processingExpiresAt: null
+          }
+        }
+      );
+    }
+  };
 
   const effectiveEmail = (
     recipientEmail ||
@@ -978,6 +1250,7 @@ export async function retrySingleEmail({
   ).trim().toLowerCase();
 
   if (!effectiveEmail || !effectiveEmail.includes('@')) {
+    await releaseClaimOnInvalid();
     const err = new Error('Cannot retry: Missing or invalid recipient email address.');
     err.status = 400;
     throw err;
@@ -989,6 +1262,8 @@ export async function retrySingleEmail({
 
   if (!outreachRecord) {
     const pId = prospect?.id || prospect?._id;
+    const now = new Date();
+    processingToken = crypto.randomUUID();
     outreachRecord = new OutreachEmail({
       userId,
       websiteId: websiteId || (pId && mongoose.Types.ObjectId.isValid(pId) ? pId : null),
@@ -1003,13 +1278,20 @@ export async function retrySingleEmail({
       subject: effectiveSubject,
       bodyHtml: htmlBody,
       bodyText: effectiveBody,
-      status: 'pending'
+      status: 'processing',
+      attempts: 1,
+      processingToken,
+      processingStartedAt: now,
+      processingExpiresAt: new Date(now.getTime() + OUTREACH_PROCESSING_LEASE_MS)
     });
     await outreachRecord.save();
   }
 
+  // Phase A: Dispatch via Gmail API (strictly separated from post-send persistence)
+  let sendResult = null;
+  let sendErr = null;
   try {
-    const sendResult = await gmailService.sendEmail({
+    sendResult = await gmailService.sendEmail({
       userId,
       to: effectiveEmail,
       subject: effectiveSubject,
@@ -1018,24 +1300,38 @@ export async function retrySingleEmail({
       trackingId: outreachRecord.trackingId
     });
 
-    outreachRecord.status = 'sent';
-    outreachRecord.gmailMessageId = sendResult.messageId;
-    outreachRecord.gmailThreadId = sendResult.threadId;
-    outreachRecord.sentAt = new Date();
-    outreachRecord.errorMessage = '';
-    outreachRecord.quotaStatus = 'consumed';
-    outreachRecord.quotaRefundedAt = null;
-    await outreachRecord.save();
+    if (isAmbiguousGmailOutcome(sendResult)) {
+      const ambigErr = new Error(
+        'Gmail API returned an indeterminate response without a message ID.'
+      );
+      ambigErr.ambiguous = true;
+      ambigErr.code = 'AMBIGUOUS_DELIVERY';
+      throw ambigErr;
+    }
+  } catch (err) {
+    sendErr = err;
+  }
 
-    // Update assignment if linked
-    if (outreachRecord.assignmentId) {
-      await CampaignProspectAssignment.findByIdAndUpdate(outreachRecord.assignmentId, {
-        $set: {
-          outreachStatus: 'contacted',
-          contactedAt: new Date()
-        },
-        $inc: { emailsSentCount: 1 }
-      });
+  // Phase B1: Gmail confirmed delivery -> persist sent + consumed safely (never failed/refunded)
+  if (!sendErr) {
+    const persistRes = await persistConfirmedGmailDelivery({
+      outreachRecord,
+      sendResult,
+      processingToken: isLiveMongo ? processingToken : null
+    });
+
+    try {
+      if (outreachRecord.assignmentId) {
+        await CampaignProspectAssignment.findByIdAndUpdate(outreachRecord.assignmentId, {
+          $set: {
+            outreachStatus: 'contacted',
+            contactedAt: new Date()
+          },
+          $inc: { emailsSentCount: 1 }
+        });
+      }
+    } catch (assignErr) {
+      console.warn('[bulkEmailService] Retry assignment update failed after delivery:', assignErr.message);
     }
 
     try {
@@ -1055,22 +1351,73 @@ export async function retrySingleEmail({
     return {
       success: true,
       status: 'sent',
+      quotaStatus: 'consumed',
       emailId: outreachRecord._id,
       messageId: sendResult.messageId,
-      recipientEmail: effectiveEmail
+      recipientEmail: effectiveEmail,
+      dbPersistenceWarning: persistRes.persisted ? undefined : persistRes.dbError?.message
     };
-  } catch (err) {
-    outreachRecord.status = 'failed';
-    outreachRecord.errorMessage = err.message;
-    outreachRecord.failedAt = new Date();
-    await outreachRecord.save();
+  }
+
+  // Phase B2: Ambiguous Gmail outcome -> transition to `ambiguous` (keeps reservation, never refunded)
+  if (isAmbiguousGmailOutcome(sendErr)) {
+    const reason = sendErr.message || 'Ambiguous Gmail delivery outcome';
+    if (isLiveMongo && outreachRecord._id && processingToken) {
+      await OutreachEmail.findOneAndUpdate(
+        { _id: outreachRecord._id, processingToken },
+        {
+          $set: {
+            status: 'ambiguous',
+            deliveryAmbiguityReason: reason,
+            errorMessage: reason,
+            processingToken: null,
+            processingExpiresAt: null
+          }
+        }
+      );
+    } else {
+      outreachRecord.status = 'ambiguous';
+      outreachRecord.deliveryAmbiguityReason = reason;
+      outreachRecord.errorMessage = reason;
+      await outreachRecord.save();
+    }
 
     return {
       success: false,
-      status: 'failed',
+      status: 'ambiguous',
+      ambiguous: true,
       emailId: outreachRecord._id,
-      error: err.message,
+      error: reason,
       recipientEmail: effectiveEmail
     };
   }
+
+  // Phase B3: Definitive pre-delivery failure
+  if (isLiveMongo && outreachRecord._id && processingToken) {
+    await OutreachEmail.findOneAndUpdate(
+      { _id: outreachRecord._id, processingToken },
+      {
+        $set: {
+          status: 'failed',
+          errorMessage: sendErr.message,
+          failedAt: new Date(),
+          processingToken: null,
+          processingExpiresAt: null
+        }
+      }
+    );
+  } else {
+    outreachRecord.status = 'failed';
+    outreachRecord.errorMessage = sendErr.message;
+    outreachRecord.failedAt = new Date();
+    await outreachRecord.save();
+  }
+
+  return {
+    success: false,
+    status: 'failed',
+    emailId: outreachRecord._id,
+    error: sendErr.message,
+    recipientEmail: effectiveEmail
+  };
 }

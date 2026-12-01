@@ -43,6 +43,11 @@ const userUsageSchema = new mongoose.Schema(
       type: Number,
       default: 0,
       min: [0, 'Usage counter cannot be negative']
+    },
+    // Idempotency keys for atomic single-document quota refund/release deduplication
+    appliedReleaseKeys: {
+      type: [String],
+      default: []
     }
   },
   {

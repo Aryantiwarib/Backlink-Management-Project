@@ -372,6 +372,15 @@ export class GmailService {
         requestBody
       });
 
+      if (!res?.data?.id) {
+        const ambigErr = new Error(
+          'Gmail API returned an indeterminate response without a message ID.'
+        );
+        ambigErr.ambiguous = true;
+        ambigErr.code = 'AMBIGUOUS_DELIVERY';
+        throw ambigErr;
+      }
+
       return {
         success: true,
         messageId: res.data.id,
@@ -383,18 +392,30 @@ export class GmailService {
       console.error('[GmailService] Send error:', err.message);
 
       // Handle specific Gmail error responses
-      if (err.code === 401 || err.message?.includes('invalid_grant')) {
+      if (err.code === 401 || err.response?.status === 401 || err.message?.includes('invalid_grant')) {
         account.status = 'expired';
         await account.save();
         const customErr = new Error('Gmail authorization has expired or was revoked. Please reconnect in Email Settings.');
         customErr.status = 401;
+        customErr.code = 'GMAIL_REVOKED';
         throw customErr;
       }
 
-      if (err.code === 429 || err.message?.includes('Rate Limit') || err.message?.includes('Quota exceeded')) {
+      if (err.code === 429 || err.response?.status === 429 || err.message?.includes('Rate Limit') || err.message?.includes('Quota exceeded')) {
         const customErr = new Error('Gmail sending quota exceeded. Please try again later.');
         customErr.status = 429;
         throw customErr;
+      }
+
+      // Network resets, socket timeouts, or gateway timeouts after request dispatch may have delivered the message
+      const status = err.status || err.response?.status || err.code;
+      if (
+        err.ambiguous === true ||
+        status === 504 ||
+        ['AMBIGUOUS_DELIVERY', 'ETIMEDOUT', 'ESOCKETTIMEDOUT', 'ECONNRESET', 'EPIPE', 'UND_ERR_BODY_TIMEOUT'].includes(err.code)
+      ) {
+        err.ambiguous = true;
+        err.code = err.code || 'AMBIGUOUS_DELIVERY';
       }
 
       throw err;

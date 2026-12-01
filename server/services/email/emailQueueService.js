@@ -1,5 +1,9 @@
 import mongoose from 'mongoose';
-import OutreachEmail from '../../models/OutreachEmail.js';
+import crypto from 'crypto';
+import OutreachEmail, {
+  OUTREACH_PROCESSING_LEASE_MS,
+  OUTREACH_REFUND_LEASE_MS
+} from '../../models/OutreachEmail.js';
 import EmailActivity from '../../models/EmailActivity.js';
 import ScheduledFollowUp from '../../models/ScheduledFollowUp.js';
 import CampaignProspectAssignment from '../../models/CampaignProspectAssignment.js';
@@ -10,6 +14,11 @@ import ConnectedEmailAccount from '../../models/ConnectedEmailAccount.js';
 import { gmailService } from './gmailService.js';
 import { renderOutreachContent } from './templateEngine.js';
 import { usageService } from '../usageService.js';
+import {
+  isAmbiguousGmailOutcome,
+  isPermanentSendFailure,
+  persistConfirmedGmailDelivery
+} from './emailAccountingHelper.js';
 
 class EmailQueueService {
   constructor() {
@@ -30,7 +39,8 @@ class EmailQueueService {
     bodyTemplate,
     prospectSelections = [], // Array of { prospectId, assignmentId, recipientEmail, recipientName, customNotes }
     senderName,
-    scheduledFor = null
+    scheduledFor = null,
+    batchId = null
   }) {
     // 1. Verify connected Gmail account exists and is connected
     const account = await ConnectedEmailAccount.findOne({
@@ -67,23 +77,32 @@ class EmailQueueService {
 
     const queuedEmails = [];
     const activitiesToCreate = [];
+    const seenRecipients = new Set();
 
     const effectiveSendDate = scheduledFor ? new Date(scheduledFor) : new Date();
 
-    for (const sel of prospectSelections) {
+    for (let idx = 0; idx < prospectSelections.length; idx++) {
+      const sel = prospectSelections[idx];
       const { prospectId, assignmentId, recipientEmail, recipientName } = sel;
-      if (!recipientEmail || !recipientEmail.includes('@')) {
+      const normalizedEmail = (recipientEmail || '').trim().toLowerCase();
+      if (!normalizedEmail || !normalizedEmail.includes('@')) {
         continue; // Skip prospects missing valid email addresses
       }
 
-      // Check if prospect is already in progress or queued
-      const existingPending = await OutreachEmail.findOne({
+      const batchDedupKey = `${prospectId ? String(prospectId) : ''}:${normalizedEmail}`;
+      if (seenRecipients.has(batchDedupKey)) {
+        continue; // Skip duplicate recipient entries in the same queue request
+      }
+      seenRecipients.add(batchDedupKey);
+
+      // Check if prospect is already in progress, queued, or in ambiguous delivery state
+      const existingActive = await OutreachEmail.findOne({
         campaignId,
         prospectId,
-        status: { $in: ['pending', 'processing'] }
+        status: { $in: ['pending', 'processing', 'ambiguous'] }
       });
 
-      if (existingPending) {
+      if (existingActive) {
         continue; // Avoid duplicate queueing
       }
 
@@ -96,7 +115,7 @@ class EmailQueueService {
         body: bodyTemplate,
         prospect: {
           ...prospect.toObject(),
-          contactEmail: recipientEmail,
+          contactEmail: normalizedEmail,
           contactName: recipientName || prospect.contactName
         },
         website: { domain: campaign.domain || '' },
@@ -112,7 +131,7 @@ class EmailQueueService {
         assignmentId: assignmentId || null,
         templateId: templateId || null,
         connectedAccountId: account._id,
-        recipientEmail: recipientEmail.trim().toLowerCase(),
+        recipientEmail: normalizedEmail,
         recipientName: recipientName || '',
         senderEmail: account.email,
         senderName: senderName || account.metadata?.name || '',
@@ -122,7 +141,9 @@ class EmailQueueService {
         status: 'pending',
         scheduledFor: effectiveSendDate,
         attempts: 0,
-        quotaStatus: 'reserved'
+        quotaStatus: 'reserved',
+        batchId: batchId || null,
+        batchIndex: idx
       });
 
       await outreachDoc.save();
@@ -135,7 +156,7 @@ class EmailQueueService {
         prospectId,
         outreachEmailId: outreachDoc._id,
         eventType: 'queued',
-        description: `Outreach email queued to ${recipientEmail} with subject "${subject}".`
+        description: `Outreach email queued to ${normalizedEmail} with subject "${subject}".`
       });
     }
 
@@ -154,37 +175,235 @@ class EmailQueueService {
   }
 
   /**
-   * Atomically refund 1 bulkEmailRecipients unit at most once for a queued OutreachEmail.
-   * Conditional transition from quotaStatus: 'reserved' -> 'refunded' guarantees
-   * duplicate refunds cannot occur even if a queue job or handler runs more than once.
+   * Crash-safe, idempotent 3-phase refund lifecycle for a reserved OutreachEmail slot.
+   *
+   * Phase 1 (Claim): Atomically transition `reserved` -> `refunding` with `refundToken`
+   *   (or take over a stale crashed `refunding` lease while preserving its `refundToken`),
+   *   strictly requiring terminal non-delivered status (`failed` / `cancelled`) and NO sent proof.
+   * Phase 2 (Release): Call `usageService.releaseUsage(..., { releaseKey })` keyed by
+   *   `outreach_refund:<id>:<refundToken>` so concurrent workers or post-decrement crash
+   *   recovery never decrement `UserUsage` twice. If `releaseUsage` fails, rolls back
+   *   `refunding` -> `reserved` so quota credit is never lost and surfaces the error.
+   * Phase 3 (Finalize): Atomically finalize `refunding` -> `refunded` scoped by `refundToken`.
    */
-  async refundReservedQuotaOnce(emailItem) {
+  async refundReservedQuotaOnce(emailItem, options = {}) {
     if (!emailItem || !emailItem._id || !emailItem.userId) return false;
-    try {
-      const transitioned = await OutreachEmail.findOneAndUpdate(
-        {
-          _id: emailItem._id,
-          quotaStatus: 'reserved'
-        },
-        {
-          $set: {
-            quotaStatus: 'refunded',
-            quotaRefundedAt: new Date()
-          }
-        },
-        { new: true }
-      );
-      if (!transitioned) {
-        return false;
+
+    const now = options.now instanceof Date ? options.now : new Date();
+    const staleCutoff = new Date(now.getTime() - OUTREACH_REFUND_LEASE_MS);
+    const freshToken = crypto.randomUUID();
+    const eligibleNonDeliveredFilter = {
+      _id: emailItem._id,
+      status: { $in: ['failed', 'cancelled'] },
+      sentAt: null,
+      gmailMessageId: null,
+      gmailDeliveredAt: null
+    };
+
+    // Phase 1A: Fresh claim reserved -> refunding
+    let claimed = await OutreachEmail.findOneAndUpdate(
+      {
+        ...eligibleNonDeliveredFilter,
+        quotaStatus: 'reserved'
+      },
+      {
+        $set: {
+          quotaStatus: 'refunding',
+          refundClaimedAt: now,
+          refundToken: freshToken
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    // Phase 1B: Recover stale crashed 'refunding' lease while preserving original refundToken
+    if (!claimed) {
+      const stale = await OutreachEmail.findOne({
+        ...eligibleNonDeliveredFilter,
+        quotaStatus: 'refunding',
+        refundClaimedAt: { $lte: staleCutoff }
+      });
+
+      if (stale) {
+        const preservedToken = stale.refundToken || freshToken;
+        claimed = await OutreachEmail.findOneAndUpdate(
+          {
+            ...eligibleNonDeliveredFilter,
+            quotaStatus: 'refunding',
+            refundToken: stale.refundToken,
+            refundClaimedAt: { $lte: staleCutoff }
+          },
+          {
+            $set: {
+              refundClaimedAt: now,
+              refundToken: preservedToken
+            }
+          },
+          { returnDocument: 'after' }
+        );
       }
-      await usageService.releaseUsage(emailItem.userId, 'bulkEmailRecipients', 1);
-      emailItem.quotaStatus = 'refunded';
-      emailItem.quotaRefundedAt = transitioned.quotaRefundedAt;
-      return true;
-    } catch (refundErr) {
-      console.error('[EmailQueueService] Quota refund error:', refundErr.message);
+    }
+
+    if (!claimed) {
       return false;
     }
+
+    const activeToken = claimed.refundToken || freshToken;
+    const releaseKey = `outreach_refund:${claimed._id.toString()}:${activeToken}`;
+
+    // Phase 2: Execute idempotent releaseUsage (guarded by releaseKey in UserUsage.appliedReleaseKeys)
+    try {
+      await usageService.releaseUsage(claimed.userId, 'bulkEmailRecipients', 1, { releaseKey });
+    } catch (releaseErr) {
+      // Roll back claim so quota credit is never stranded behind 'refunding' on transient error
+      try {
+        await OutreachEmail.findOneAndUpdate(
+          {
+            _id: claimed._id,
+            quotaStatus: 'refunding',
+            refundToken: activeToken
+          },
+          {
+            $set: {
+              quotaStatus: 'reserved',
+              refundClaimedAt: null,
+              refundToken: null
+            }
+          }
+        );
+      } catch (rollbackErr) {
+        console.error(
+          '[EmailQueueService] Failed to roll back refunding claim after release error:',
+          rollbackErr.message
+        );
+      }
+      console.error('[EmailQueueService] Quota release error during refund:', releaseErr.message);
+      throw releaseErr;
+    }
+
+    // Phase 3: Atomically finalize refunding -> refunded (verified by refundToken)
+    const finalized = await OutreachEmail.findOneAndUpdate(
+      {
+        _id: claimed._id,
+        quotaStatus: 'refunding',
+        refundToken: activeToken
+      },
+      {
+        $set: {
+          quotaStatus: 'refunded',
+          quotaRefundedAt: now,
+          refundClaimedAt: null,
+          refundToken: null
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (finalized) {
+      emailItem.quotaStatus = finalized.quotaStatus;
+      emailItem.quotaRefundedAt = finalized.quotaRefundedAt;
+    } else {
+      emailItem.quotaStatus = 'refunded';
+      emailItem.quotaRefundedAt = now;
+    }
+
+    return true;
+  }
+
+  /**
+   * Recover stale crashed `processing` or `refunding` OutreachEmail records safely:
+   * - Stale `processing` WITH confirmed `gmailMessageId`/`gmailDeliveredAt` -> `sent` + `consumed`
+   * - Stale `processing` WITHOUT confirmed delivery -> `ambiguous` (keeps `reserved`, blocks auto-resend/refund)
+   * - Stale `refunding` on eligible failed/cancelled emails -> resumes idempotent refund completion
+   */
+  async recoverStaleEmailStates({ now = new Date(), userId = null } = {}) {
+    if (mongoose.connection?.readyState !== 1) {
+      return { recoveredSent: 0, markedAmbiguous: 0, recoveredRefunds: 0 };
+    }
+
+    const userFilter = userId ? { userId } : {};
+    const processingCutoff = now;
+    const legacyNoExpiryCutoff = new Date(now.getTime() - OUTREACH_PROCESSING_LEASE_MS);
+    const refundCutoff = new Date(now.getTime() - OUTREACH_REFUND_LEASE_MS);
+
+    const staleProcessingFilter = {
+      ...userFilter,
+      status: 'processing',
+      $or: [
+        { processingExpiresAt: { $lte: processingCutoff } },
+        {
+          processingExpiresAt: null,
+          updatedAt: { $lte: legacyNoExpiryCutoff }
+        }
+      ]
+    };
+
+    // 1. Stale processing records that already have Gmail proof -> finalize as sent + consumed
+    const sentRecoveryRes = await OutreachEmail.updateMany(
+      {
+        ...staleProcessingFilter,
+        $or: [{ gmailMessageId: { $ne: null } }, { gmailDeliveredAt: { $ne: null } }]
+      },
+      {
+        $set: {
+          status: 'sent',
+          quotaStatus: 'consumed',
+          quotaRefundedAt: null,
+          processingToken: null,
+          processingExpiresAt: null,
+          deliveryAmbiguityReason: ''
+        },
+        $unset: { activeLockKey: 1 }
+      }
+    );
+
+    // 2. Stale processing records WITHOUT Gmail proof -> transition to `ambiguous` (never auto-resend/refund)
+    const ambigRecoveryRes = await OutreachEmail.updateMany(
+      {
+        ...staleProcessingFilter,
+        gmailMessageId: null,
+        gmailDeliveredAt: null
+      },
+      {
+        $set: {
+          status: 'ambiguous',
+          deliveryAmbiguityReason:
+            'Processing lease expired without completion; worker may have crashed during or after Gmail send.',
+          errorMessage:
+            'Delivery outcome uncertain after worker timeout/crash. Check Gmail Sent before retrying.',
+          processingToken: null,
+          processingExpiresAt: null
+        },
+        $unset: { activeLockKey: 1 }
+      }
+    );
+
+    // 3. Stale `refunding` records on eligible failed/cancelled emails -> safely resume idempotent refund
+    const staleRefundingDocs = await OutreachEmail.find({
+      ...userFilter,
+      status: { $in: ['failed', 'cancelled'] },
+      sentAt: null,
+      gmailMessageId: null,
+      gmailDeliveredAt: null,
+      quotaStatus: 'refunding',
+      refundClaimedAt: { $lte: refundCutoff }
+    }).limit(25);
+
+    let recoveredRefunds = 0;
+    for (const doc of staleRefundingDocs) {
+      try {
+        const ok = await this.refundReservedQuotaOnce(doc, { now });
+        if (ok) recoveredRefunds++;
+      } catch (err) {
+        console.error('[EmailQueueService] Failed to recover stale refunding record:', err.message);
+      }
+    }
+
+    return {
+      recoveredSent: sentRecoveryRes.modifiedCount || 0,
+      markedAmbiguous: ambigRecoveryRes.modifiedCount || 0,
+      recoveredRefunds
+    };
   }
 
   /**
@@ -196,9 +415,13 @@ class EmailQueueService {
     this.isProcessing = true;
 
     try {
-      const now = new Date();
+      await this.recoverStaleEmailStates();
 
-      // Find oldest pending email scheduled for now or earlier
+      const now = new Date();
+      const processingToken = crypto.randomUUID();
+      const leaseUntil = new Date(now.getTime() + OUTREACH_PROCESSING_LEASE_MS);
+
+      // Find oldest pending email scheduled for now or earlier and claim with fenced token
       const emailItem = await OutreachEmail.findOneAndUpdate(
         {
           status: 'pending',
@@ -206,7 +429,12 @@ class EmailQueueService {
           attempts: { $lt: 3 }
         },
         {
-          $set: { status: 'processing' },
+          $set: {
+            status: 'processing',
+            processingToken,
+            processingStartedAt: now,
+            processingExpiresAt: leaseUntil
+          },
           $inc: { attempts: 1 }
         },
         {
@@ -225,16 +453,33 @@ class EmailQueueService {
         const camp = await Campaign.findById(emailItem.campaignId).select('status');
         if (camp) {
           if (camp.status === 'paused') {
-            emailItem.status = 'pending';
-            emailItem.attempts = Math.max(0, emailItem.attempts - 1);
-            await emailItem.save();
+            await OutreachEmail.findOneAndUpdate(
+              { _id: emailItem._id, processingToken },
+              {
+                $set: {
+                  status: 'pending',
+                  processingToken: null,
+                  processingExpiresAt: null
+                },
+                $inc: { attempts: -1 }
+              }
+            );
             this.isProcessing = false;
             return;
           }
           if (camp.status === 'completed' || camp.status === 'archived') {
+            await OutreachEmail.findOneAndUpdate(
+              { _id: emailItem._id, processingToken },
+              {
+                $set: {
+                  status: 'cancelled',
+                  errorMessage: `Campaign was ${camp.status}`,
+                  processingToken: null,
+                  processingExpiresAt: null
+                }
+              }
+            );
             emailItem.status = 'cancelled';
-            emailItem.errorMessage = `Campaign was ${camp.status}`;
-            await emailItem.save();
             await this.refundReservedQuotaOnce(emailItem);
             this.isProcessing = false;
             return;
@@ -242,9 +487,11 @@ class EmailQueueService {
         }
       }
 
-      // Attempt to send via Gmail API
+      // Phase A: External Gmail send (isolated from post-send DB updates)
+      let sendResult = null;
+      let sendErr = null;
       try {
-        const sendResult = await gmailService.sendEmail({
+        sendResult = await gmailService.sendEmail({
           userId: emailItem.userId,
           to: emailItem.recipientEmail,
           subject: emailItem.subject,
@@ -253,107 +500,161 @@ class EmailQueueService {
           trackingId: emailItem.trackingId
         });
 
-        // 1. Mark OutreachEmail as sent
-        emailItem.status = 'sent';
-        emailItem.sentAt = new Date();
-        emailItem.gmailMessageId = sendResult.messageId;
-        emailItem.gmailThreadId = sendResult.threadId;
-        emailItem.errorMessage = '';
-        if (emailItem.quotaStatus === 'reserved') {
-          emailItem.quotaStatus = 'consumed';
+        if (isAmbiguousGmailOutcome(sendResult)) {
+          const ambigErr = new Error(
+            'Gmail API returned an ambiguous response without delivery confirmation.'
+          );
+          ambigErr.ambiguous = true;
+          ambigErr.code = 'AMBIGUOUS_DELIVERY';
+          throw ambigErr;
         }
-        await emailItem.save();
+      } catch (err) {
+        sendErr = err;
+      }
 
-        // 2. Phase 10 Integration: Update CampaignProspectAssignment to "contacted"
-        if (emailItem.assignmentId) {
-          const assignment = await CampaignProspectAssignment.findById(emailItem.assignmentId);
-          if (assignment && assignment.outreachStatus === 'uncontacted') {
-            assignment.outreachStatus = 'contacted';
-            if (!assignment.contactedAt) {
-              assignment.contactedAt = new Date();
+      // Phase B: Gmail succeeded -> NEVER mark failed or refund quota even if DB writes fail
+      if (!sendErr) {
+        await persistConfirmedGmailDelivery({
+          outreachRecord: emailItem,
+          sendResult,
+          processingToken
+        });
+
+        try {
+          if (emailItem.assignmentId) {
+            const assignment = await CampaignProspectAssignment.findById(emailItem.assignmentId);
+            if (assignment && assignment.outreachStatus === 'uncontacted') {
+              assignment.outreachStatus = 'contacted';
+              if (!assignment.contactedAt) {
+                assignment.contactedAt = new Date();
+              }
+              await assignment.save();
+
+              await CampaignActivity.create({
+                userId: emailItem.userId,
+                websiteId: emailItem.websiteId,
+                campaignId: emailItem.campaignId,
+                assignmentId: assignment._id,
+                action: 'outreach_status_changed',
+                description: `Sent outreach email to ${emailItem.recipientEmail}. Outreach stage advanced to Contacted.`,
+                metadata: {
+                  previousStatus: 'uncontacted',
+                  newStatus: 'contacted',
+                  emailId: emailItem._id,
+                  gmailMessageId: sendResult.messageId
+                }
+              });
             }
-            await assignment.save();
+          }
 
-            // Record CampaignActivity audit entry
-            await CampaignActivity.create({
+          await EmailActivity.create({
+            userId: emailItem.userId,
+            websiteId: emailItem.websiteId,
+            campaignId: emailItem.campaignId,
+            prospectId: emailItem.prospectId,
+            outreachEmailId: emailItem._id,
+            eventType: 'sent',
+            description: `Email sent to ${emailItem.recipientEmail} via Gmail.`,
+            metadata: {
+              messageId: sendResult.messageId,
+              threadId: sendResult.threadId
+            }
+          });
+        } catch (postActivityErr) {
+          console.error(
+            '[EmailQueueService] Post-send activity/assignment update error (delivery remains consumed):',
+            postActivityErr.message
+          );
+        }
+      } else {
+        // Gmail failed or returned ambiguous delivery outcome
+        console.error('[EmailQueueService] Send failure:', sendErr.message);
+
+        if (isAmbiguousGmailOutcome(sendErr)) {
+          await OutreachEmail.findOneAndUpdate(
+            { _id: emailItem._id, processingToken },
+            {
+              $set: {
+                status: 'ambiguous',
+                deliveryAmbiguityReason: sendErr.message || 'Ambiguous Gmail delivery outcome',
+                errorMessage: sendErr.message || 'Delivery outcome ambiguous; verify Gmail Sent.',
+                processingToken: null,
+                processingExpiresAt: null
+              }
+            }
+          );
+
+          try {
+            await EmailActivity.create({
               userId: emailItem.userId,
               websiteId: emailItem.websiteId,
               campaignId: emailItem.campaignId,
-              assignmentId: assignment._id,
-              action: 'outreach_status_changed',
-              description: `Sent outreach email to ${emailItem.recipientEmail}. Outreach stage advanced to Contacted.`,
-              metadata: {
-                previousStatus: 'uncontacted',
-                newStatus: 'contacted',
-                emailId: emailItem._id,
-                gmailMessageId: sendResult.messageId
+              prospectId: emailItem.prospectId,
+              outreachEmailId: emailItem._id,
+              eventType: 'failed',
+              description: `Ambiguous delivery outcome for ${emailItem.recipientEmail} (not auto-retried or refunded): ${sendErr.message}`,
+              metadata: { ambiguous: true, error: sendErr.message }
+            });
+          } catch {
+            // Ignore secondary activity error
+          }
+        } else {
+          const isTerminal =
+            isPermanentSendFailure(sendErr) || emailItem.attempts >= emailItem.maxAttempts;
+
+          if (isTerminal) {
+            const failedDoc = await OutreachEmail.findOneAndUpdate(
+              { _id: emailItem._id, processingToken },
+              {
+                $set: {
+                  status: 'failed',
+                  failedAt: new Date(),
+                  errorMessage: sendErr.message || 'Email sending failed.',
+                  processingToken: null,
+                  processingExpiresAt: null
+                }
+              },
+              { returnDocument: 'after' }
+            );
+            await this.refundReservedQuotaOnce(failedDoc || { ...emailItem.toObject?.(), _id: emailItem._id, status: 'failed' });
+
+            await EmailActivity.create({
+              userId: emailItem.userId,
+              websiteId: emailItem.websiteId,
+              campaignId: emailItem.campaignId,
+              prospectId: emailItem.prospectId,
+              outreachEmailId: emailItem._id,
+              eventType: 'failed',
+              description: `Permanent send failure to ${emailItem.recipientEmail}: ${sendErr.message}`,
+              metadata: { error: sendErr.message }
+            });
+          } else {
+            // Temporary retryable error with exponential backoff (e.g. 503) — preserves 'reserved' quota
+            const delayMinutes = emailItem.attempts * 2;
+            await OutreachEmail.findOneAndUpdate(
+              { _id: emailItem._id, processingToken },
+              {
+                $set: {
+                  status: 'pending',
+                  scheduledFor: new Date(Date.now() + delayMinutes * 60000),
+                  errorMessage: `Retry ${emailItem.attempts}/${emailItem.maxAttempts}: ${sendErr.message}`,
+                  processingToken: null,
+                  processingExpiresAt: null
+                }
               }
+            );
+
+            await EmailActivity.create({
+              userId: emailItem.userId,
+              websiteId: emailItem.websiteId,
+              campaignId: emailItem.campaignId,
+              prospectId: emailItem.prospectId,
+              outreachEmailId: emailItem._id,
+              eventType: 'retried',
+              description: `Temporary failure. Scheduled retry in ${delayMinutes}m. Reason: ${sendErr.message}`,
+              metadata: { attempt: emailItem.attempts }
             });
           }
-        }
-
-        // 3. Record EmailActivity
-        await EmailActivity.create({
-          userId: emailItem.userId,
-          websiteId: emailItem.websiteId,
-          campaignId: emailItem.campaignId,
-          prospectId: emailItem.prospectId,
-          outreachEmailId: emailItem._id,
-          eventType: 'sent',
-          description: `Email sent to ${emailItem.recipientEmail} via Gmail.`,
-          metadata: {
-            messageId: sendResult.messageId,
-            threadId: sendResult.threadId
-          }
-        });
-
-      } catch (sendErr) {
-        console.error('[EmailQueueService] Send failure:', sendErr.message);
-
-        const isTerminal =
-          sendErr.status === 400 ||
-          sendErr.status === 401 ||
-          sendErr.code === 'GMAIL_REVOKED' ||
-          sendErr.code === 'GMAIL_NOT_CONNECTED' ||
-          sendErr.code === 'EMAIL_NOT_CONNECTED' ||
-          sendErr.code === 'TOKEN_EXPIRED' ||
-          emailItem.attempts >= emailItem.maxAttempts;
-
-        if (isTerminal) {
-          emailItem.status = 'failed';
-          emailItem.failedAt = new Date();
-          emailItem.errorMessage = sendErr.message || 'Email sending failed.';
-          await emailItem.save();
-          await this.refundReservedQuotaOnce(emailItem);
-
-          await EmailActivity.create({
-            userId: emailItem.userId,
-            websiteId: emailItem.websiteId,
-            campaignId: emailItem.campaignId,
-            prospectId: emailItem.prospectId,
-            outreachEmailId: emailItem._id,
-            eventType: 'failed',
-            description: `Permanent send failure to ${emailItem.recipientEmail}: ${sendErr.message}`,
-            metadata: { error: sendErr.message }
-          });
-        } else {
-          // Temporary retry with exponential backoff (e.g. 2 min, 5 min)
-          const delayMinutes = emailItem.attempts * 2;
-          emailItem.status = 'pending';
-          emailItem.scheduledFor = new Date(Date.now() + delayMinutes * 60000);
-          emailItem.errorMessage = `Retry ${emailItem.attempts}/${emailItem.maxAttempts}: ${sendErr.message}`;
-          await emailItem.save();
-
-          await EmailActivity.create({
-            userId: emailItem.userId,
-            websiteId: emailItem.websiteId,
-            campaignId: emailItem.campaignId,
-            prospectId: emailItem.prospectId,
-            outreachEmailId: emailItem._id,
-            eventType: 'retried',
-            description: `Temporary failure. Scheduled retry in ${delayMinutes}m. Reason: ${sendErr.message}`,
-            metadata: { attempt: emailItem.attempts }
-          });
         }
       }
 

@@ -1,7 +1,25 @@
 import mongoose from 'mongoose';
 import crypto from 'crypto';
 
-export const OUTREACH_EMAIL_STATUSES = ['pending', 'processing', 'sent', 'failed', 'cancelled'];
+export const OUTREACH_EMAIL_STATUSES = [
+  'pending',
+  'processing',
+  'sent',
+  'failed',
+  'ambiguous',
+  'cancelled'
+];
+
+export const OUTREACH_QUOTA_STATUSES = [
+  'none',
+  'reserved',
+  'consumed',
+  'refunding',
+  'refunded'
+];
+
+export const OUTREACH_PROCESSING_LEASE_MS = 60000;
+export const OUTREACH_REFUND_LEASE_MS = 15000;
 
 const outreachEmailSchema = new mongoose.Schema(
   {
@@ -152,13 +170,56 @@ const outreachEmailSchema = new mongoose.Schema(
     },
     quotaStatus: {
       type: String,
-      enum: ['none', 'reserved', 'consumed', 'refunded'],
+      enum: OUTREACH_QUOTA_STATUSES,
       default: 'none',
       index: true
     },
     quotaRefundedAt: {
       type: Date,
       default: null
+    },
+    refundClaimedAt: {
+      type: Date,
+      default: null
+    },
+    refundToken: {
+      type: String,
+      default: null
+    },
+    processingToken: {
+      type: String,
+      default: null
+    },
+    processingStartedAt: {
+      type: Date,
+      default: null
+    },
+    processingExpiresAt: {
+      type: Date,
+      default: null
+    },
+    gmailDeliveredAt: {
+      type: Date,
+      default: null
+    },
+    deliveryAmbiguityReason: {
+      type: String,
+      default: ''
+    },
+    batchId: {
+      type: String,
+      default: null,
+      index: true
+    },
+    batchIndex: {
+      type: Number,
+      default: null
+    },
+    // Present ONLY while an email is actively being dispatched (`status: 'processing'`)
+    // to prevent concurrent cross-request duplicate sends to the same recipient.
+    activeLockKey: {
+      type: String,
+      default: undefined
     },
     metadata: {
       type: mongoose.Schema.Types.Mixed,
@@ -174,13 +235,16 @@ const outreachEmailSchema = new mongoose.Schema(
 outreachEmailSchema.index({ campaignId: 1, status: 1 });
 outreachEmailSchema.index({ userId: 1, websiteId: 1, createdAt: -1 });
 outreachEmailSchema.index({ status: 1, scheduledFor: 1, attempts: 1 });
+outreachEmailSchema.index({ status: 1, processingExpiresAt: 1 });
+outreachEmailSchema.index({ quotaStatus: 1, refundClaimedAt: 1 });
+outreachEmailSchema.index({ activeLockKey: 1 }, { unique: true, sparse: true });
 
 outreachEmailSchema.methods.toSafeObject = function () {
   return {
     id: this._id.toString(),
     userId: this.userId.toString(),
     websiteId: this.websiteId.toString(),
-    campaignId: this.campaignId.toString(),
+    campaignId: this.campaignId ? this.campaignId.toString() : null,
     prospectId: this.prospectId.toString(),
     assignmentId: this.assignmentId ? this.assignmentId.toString() : null,
     templateId: this.templateId ? this.templateId.toString() : null,
@@ -192,6 +256,8 @@ outreachEmailSchema.methods.toSafeObject = function () {
     bodyHtml: this.bodyHtml,
     bodyText: this.bodyText,
     status: this.status,
+    quotaStatus: this.quotaStatus,
+    deliveryAmbiguityReason: this.deliveryAmbiguityReason || '',
     gmailMessageId: this.gmailMessageId,
     gmailThreadId: this.gmailThreadId,
     trackingId: this.trackingId,

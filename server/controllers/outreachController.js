@@ -1,7 +1,9 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import ConnectedEmailAccount from '../models/ConnectedEmailAccount.js';
 import EmailTemplate from '../models/EmailTemplate.js';
 import OutreachEmail from '../models/OutreachEmail.js';
+import EmailSendBatch from '../models/EmailSendBatch.js';
 import EmailActivity from '../models/EmailActivity.js';
 import ScheduledFollowUp from '../models/ScheduledFollowUp.js';
 import Campaign from '../models/Campaign.js';
@@ -330,6 +332,10 @@ export async function previewOutreach(req, res, next) {
 export async function sendOutreach(req, res, next) {
   let reservedCount = 0;
   let userId;
+  const batchId = crypto.randomUUID();
+  let batchDocCreated = false;
+  const isLiveMongo = mongoose.connection?.readyState === 1;
+
   try {
     userId = req.user._id;
     const { websiteId, campaignId } = req.params;
@@ -359,11 +365,55 @@ export async function sendOutreach(req, res, next) {
 
     await validateWebsite(websiteId, userId);
 
+    const rawIdempotencyKey = req.headers?.['idempotency-key'] || req.body?.idempotencyKey;
+    const idempotencyKey =
+      typeof rawIdempotencyKey === 'string' && rawIdempotencyKey.trim()
+        ? rawIdempotencyKey.trim()
+        : undefined;
+
+    if (isLiveMongo && idempotencyKey) {
+      try {
+        await EmailSendBatch.create({
+          batchId,
+          userId,
+          idempotencyKey,
+          source: 'queue',
+          reservedCount: 0,
+          status: 'in_progress'
+        });
+        batchDocCreated = true;
+      } catch (idemErr) {
+        if (idemErr?.code === 11000) {
+          const existing = await EmailSendBatch.findOne({ userId, idempotencyKey });
+          if (existing?.status === 'completed' && existing.resultSummary) {
+            return res.status(200).json({
+              idempotentReplay: true,
+              ...existing.resultSummary
+            });
+          }
+          return res.status(409).json({
+            success: false,
+            code: 'DUPLICATE_REQUEST_IN_PROGRESS',
+            message: 'An outreach send with this idempotencyKey is already in progress or partially queued.'
+          });
+        }
+        throw idemErr;
+      }
+    }
+
     // Reserve bulkEmailRecipients quota
-    reservedCount = prospectSelections.length;
-    const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', reservedCount);
+    const requestedCount = prospectSelections.length;
+    const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', requestedCount);
     if (!reservation.allowed) {
+      if (batchDocCreated) {
+        await EmailSendBatch.deleteOne({ batchId }).catch(() => {});
+      }
       return res.status(403).json(reservation);
+    }
+    reservedCount = requestedCount;
+
+    if (batchDocCreated) {
+      await EmailSendBatch.updateOne({ batchId }, { $set: { reservedCount } });
     }
 
     const result = await emailQueueService.queueOutreachEmails({
@@ -375,20 +425,72 @@ export async function sendOutreach(req, res, next) {
       bodyTemplate,
       prospectSelections,
       senderName,
-      scheduledFor
+      scheduledFor,
+      batchId
     });
 
     // Reconcile unconsumed quota if fewer emails were queued (e.g. invalid emails or duplicates)
     const actualQueued = result.totalQueued || 0;
-    const unconsumed = reservedCount - actualQueued;
+    const unconsumed = Math.max(0, reservedCount - actualQueued);
     if (unconsumed > 0) {
-      await usageService.releaseUsage(userId, 'bulkEmailRecipients', unconsumed);
+      await usageService.releaseUsage(userId, 'bulkEmailRecipients', unconsumed, {
+        releaseKey: `queue_batch_reconcile:${batchId}`
+      });
+    }
+
+    if (batchDocCreated) {
+      await EmailSendBatch.updateOne(
+        { batchId },
+        {
+          $set: {
+            status: 'completed',
+            retainedCount: actualQueued,
+            releasedCount: unconsumed,
+            resultSummary: result
+          }
+        }
+      );
     }
 
     return res.status(200).json(result);
   } catch (err) {
     if (reservedCount > 0 && userId) {
-      await usageService.releaseUsage(userId, 'bulkEmailRecipients', reservedCount);
+      let persistedQueued = 0;
+      if (isLiveMongo) {
+        try {
+          persistedQueued = await OutreachEmail.countDocuments({
+            userId,
+            batchId,
+            quotaStatus: { $in: ['reserved', 'consumed', 'refunding'] }
+          });
+        } catch (countErr) {
+          console.error('[OutreachController] Failed to count persisted queued emails:', countErr.message);
+        }
+      }
+      const unconsumed = Math.max(0, reservedCount - persistedQueued);
+      if (unconsumed > 0) {
+        try {
+          await usageService.releaseUsage(userId, 'bulkEmailRecipients', unconsumed, {
+            releaseKey: `queue_batch_reconcile:${batchId}`
+          });
+        } catch (releaseErr) {
+          console.error('[OutreachController] Failed to release unconsumed queue quota:', releaseErr.message);
+          err.quotaReleaseError = releaseErr.message;
+        }
+      }
+      if (batchDocCreated) {
+        await EmailSendBatch.updateOne(
+          { batchId },
+          {
+            $set: {
+              status: 'partial_failure',
+              retainedCount: persistedQueued,
+              releasedCount: unconsumed,
+              errorMessage: err.message
+            }
+          }
+        ).catch(() => {});
+      }
     }
     next(err);
   }

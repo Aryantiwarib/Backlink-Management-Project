@@ -1,7 +1,9 @@
+import crypto from 'crypto';
 import mongoose from 'mongoose';
 import Website from '../models/Website.js';
 import Campaign from '../models/Campaign.js';
-import OutreachEmail from '../models/OutreachEmail.js';
+import OutreachEmail, { OUTREACH_PROCESSING_LEASE_MS } from '../models/OutreachEmail.js';
+import EmailSendBatch from '../models/EmailSendBatch.js';
 import { emailQueueService } from '../services/email/emailQueueService.js';
 import {
   generateCommonTemplate,
@@ -254,6 +256,73 @@ export async function previewBatch(req, res, next) {
 }
 
 /**
+ * Reconcile a bulk send batch against actual persisted/delivered recipients so:
+ * - Delivered (`sent` / `consumed`) and `ambiguous` recipients NEVER have quota refunded.
+ * - Definitively failed, duplicate-skipped, invalid, or unsent recipients release unused reservations.
+ */
+async function reconcileBulkSendQuota({
+  userId,
+  batchId,
+  reservedCount,
+  progressTracker,
+  isLiveMongo
+}) {
+  const retainedSet = new Set(
+    Array.from(progressTracker?.retainedIds || []).map((id) => String(id))
+  );
+
+  if (isLiveMongo && batchId) {
+    const persisted = await OutreachEmail.find({ userId, batchId }).select(
+      '_id status quotaStatus gmailMessageId gmailDeliveredAt sentAt'
+    );
+    for (const doc of persisted) {
+      if (
+        doc.status === 'sent' ||
+        doc.status === 'ambiguous' ||
+        doc.quotaStatus === 'consumed' ||
+        doc.gmailMessageId ||
+        doc.gmailDeliveredAt ||
+        doc.sentAt
+      ) {
+        retainedSet.add(doc._id.toString());
+      }
+    }
+  }
+
+  const retainedCount = retainedSet.size;
+  const unconsumed = Math.max(0, reservedCount - retainedCount);
+
+  if (unconsumed > 0) {
+    await usageService.releaseUsage(userId, 'bulkEmailRecipients', unconsumed, {
+      releaseKey: `batch_reconcile:${batchId}`
+    });
+
+    // Mark eligible failed rows in this batch as refunded ONLY AFTER releaseUsage succeeded
+    if (isLiveMongo && batchId) {
+      await OutreachEmail.updateMany(
+        {
+          userId,
+          batchId,
+          status: 'failed',
+          sentAt: null,
+          gmailMessageId: null,
+          gmailDeliveredAt: null,
+          quotaStatus: 'reserved'
+        },
+        {
+          $set: {
+            quotaStatus: 'refunded',
+            quotaRefundedAt: new Date()
+          }
+        }
+      );
+    }
+  }
+
+  return { retainedCount, releasedCount: unconsumed };
+}
+
+/**
  * Send personalized individual emails in bulk to all selected prospects
  * POST /api/outreach/bulk/send
  */
@@ -284,10 +353,59 @@ export async function sendBulk(req, res, next) {
       });
     }
 
+    const isLiveMongo = mongoose.connection?.readyState === 1;
+    const rawIdempotencyKey = req.headers?.['idempotency-key'] || req.body?.idempotencyKey;
+    const idempotencyKey =
+      typeof rawIdempotencyKey === 'string' && rawIdempotencyKey.trim()
+        ? rawIdempotencyKey.trim()
+        : undefined;
+
+    const batchId = crypto.randomUUID();
+    let batchDocCreated = false;
+
+    if (isLiveMongo && idempotencyKey) {
+      try {
+        await EmailSendBatch.create({
+          batchId,
+          userId,
+          idempotencyKey,
+          source: 'bulk',
+          reservedCount: 0,
+          status: 'in_progress'
+        });
+        batchDocCreated = true;
+      } catch (idemErr) {
+        if (idemErr?.code === 11000) {
+          const existing = await EmailSendBatch.findOne({ userId, idempotencyKey });
+          if (existing?.status === 'completed' && existing.resultSummary) {
+            return res.status(200).json({
+              success: true,
+              idempotentReplay: true,
+              ...existing.resultSummary
+            });
+          }
+          return res.status(409).json({
+            success: false,
+            code: 'DUPLICATE_REQUEST_IN_PROGRESS',
+            message: 'A bulk send with this idempotencyKey is already in progress or partially completed.'
+          });
+        }
+        throw idemErr;
+      }
+    }
+
     // Reserve bulkEmailRecipients quota upfront
-    const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', prospects.length);
+    const reservedCount = prospects.length;
+    const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', reservedCount);
     if (!reservation.allowed) {
+      if (batchDocCreated) {
+        await EmailSendBatch.deleteOne({ batchId }).catch(() => {});
+      }
       return res.status(403).json(reservation);
+    }
+
+    if (batchDocCreated) {
+      await EmailSendBatch.updateOne({ batchId }, { $set: { reservedCount } });
     }
 
     let yourWebsite = '';
@@ -308,6 +426,7 @@ export async function sendBulk(req, res, next) {
       }
     }
 
+    const progressTracker = { retainedIds: new Set() };
     let result;
     try {
       result = await sendBulkEmails({
@@ -320,19 +439,66 @@ export async function sendBulk(req, res, next) {
         senderName,
         yourWebsite,
         campaignName,
-        allowDuplicate
+        allowDuplicate,
+        batchId,
+        quotaReserved: true,
+        progressTracker
       });
 
-      // Reconcile: Only bill for emails actually successfully sent
-      const unconsumed = prospects.length - (result.sentCount || 0);
-      if (unconsumed > 0) {
-        await usageService.releaseUsage(userId, 'bulkEmailRecipients', unconsumed);
+      const reconciled = await reconcileBulkSendQuota({
+        userId,
+        batchId,
+        reservedCount,
+        progressTracker,
+        isLiveMongo
+      });
+
+      if (batchDocCreated) {
+        await EmailSendBatch.updateOne(
+          { batchId },
+          {
+            $set: {
+              status: 'completed',
+              retainedCount: reconciled.retainedCount,
+              releasedCount: reconciled.releasedCount,
+              resultSummary: result
+            }
+          }
+        );
       }
     } catch (sendErr) {
-      // Rollback all reserved recipients on execution failure
+      // Reconcile against actual persisted/delivered recipients so sent/ambiguous emails keep quota
+      let reconciled = { retainedCount: 0, releasedCount: 0 };
       try {
-        await usageService.releaseUsage(userId, 'bulkEmailRecipients', prospects.length);
-      } catch (_) {}
+        reconciled = await reconcileBulkSendQuota({
+          userId,
+          batchId,
+          reservedCount,
+          progressTracker,
+          isLiveMongo
+        });
+      } catch (releaseErr) {
+        console.error(
+          `[BulkEmailController] Failed to reconcile quota after partial bulk error (batch ${batchId}):`,
+          releaseErr.message
+        );
+        sendErr.quotaReleaseError = releaseErr.message;
+      }
+
+      if (batchDocCreated) {
+        await EmailSendBatch.updateOne(
+          { batchId },
+          {
+            $set: {
+              status: 'partial_failure',
+              retainedCount: reconciled.retainedCount,
+              releasedCount: reconciled.releasedCount,
+              errorMessage: sendErr.message
+            }
+          }
+        ).catch(() => {});
+      }
+
       throw sendErr;
     }
 
@@ -346,13 +512,17 @@ export async function sendBulk(req, res, next) {
 }
 
 /**
- * Retry an individual failed email dispatch
+ * Retry an individual failed email dispatch with atomic state claiming and crash-safe accounting
  * POST /api/outreach/bulk/retry
  */
 export async function retrySingle(req, res, next) {
-  let reserved = false;
-  let existingEmail = null;
-  let alreadyHoldsReservedSlot = false;
+  let claimedRecord = null;
+  let processingToken = null;
+  let alreadyConsumed = false;
+  let holdsReservedSlot = false;
+  let ephemeralReserved = false;
+  const isLiveMongo = mongoose.connection?.readyState === 1;
+
   try {
     const userId = req.user._id;
     const {
@@ -367,29 +537,138 @@ export async function retrySingle(req, res, next) {
     } = req.body;
 
     if (emailId && mongoose.Types.ObjectId.isValid(emailId)) {
-      existingEmail = await OutreachEmail.findOne({ _id: emailId, userId });
-      if (existingEmail?.status === 'sent') {
-        return res.status(400).json({
-          success: false,
-          message: 'This email has already been sent and cannot be retried.'
-        });
-      }
-      if (existingEmail?.status === 'processing') {
-        return res.status(409).json({
-          success: false,
-          message: 'This email is currently being processed.'
-        });
-      }
-      alreadyHoldsReservedSlot = existingEmail?.quotaStatus === 'reserved';
-    }
+      if (isLiveMongo) {
+        const now = new Date();
+        processingToken = crypto.randomUUID();
+        const leaseUntil = new Date(now.getTime() + OUTREACH_PROCESSING_LEASE_MS);
 
-    // Reserve 1 recipient quota only if this email record is not already holding a reserved slot
-    if (!alreadyHoldsReservedSlot) {
+        claimedRecord = await OutreachEmail.findOneAndUpdate(
+          {
+            _id: emailId,
+            userId,
+            status: { $in: ['failed', 'pending'] },
+            sentAt: null,
+            gmailMessageId: null,
+            gmailDeliveredAt: null,
+            quotaStatus: { $ne: 'refunding' }
+          },
+          {
+            $set: {
+              status: 'processing',
+              processingToken,
+              processingStartedAt: now,
+              processingExpiresAt: leaseUntil
+            },
+            $inc: { attempts: 1 }
+          },
+          { returnDocument: 'after' }
+        );
+
+        if (!claimedRecord) {
+          const existing = await OutreachEmail.findOne({ _id: emailId, userId });
+          if (!existing) {
+            return res.status(404).json({
+              success: false,
+              message: 'Outreach email record not found.'
+            });
+          }
+          if (existing.status === 'sent' || existing.gmailMessageId || existing.sentAt) {
+            return res.status(400).json({
+              success: false,
+              code: 'EMAIL_ALREADY_SENT',
+              message: 'This email has already been sent and cannot be retried.'
+            });
+          }
+          if (existing.status === 'ambiguous') {
+            return res.status(409).json({
+              success: false,
+              code: 'AMBIGUOUS_DELIVERY_STATE',
+              message:
+                'Delivery outcome for this email is ambiguous. Automatic or standard retry is blocked to prevent duplicate delivery.'
+            });
+          }
+          if (existing.quotaStatus === 'refunding') {
+            return res.status(409).json({
+              success: false,
+              code: 'REFUND_IN_PROGRESS',
+              message: 'Quota refund is finalizing for this email. Please retry shortly.'
+            });
+          }
+          return res.status(409).json({
+            success: false,
+            code: 'EMAIL_PROCESSING',
+            message: 'This email is currently being processed.'
+          });
+        }
+
+        alreadyConsumed = claimedRecord.quotaStatus === 'consumed';
+        holdsReservedSlot = claimedRecord.quotaStatus === 'reserved';
+
+        if (!alreadyConsumed && !holdsReservedSlot) {
+          const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', 1);
+          if (!reservation.allowed) {
+            // Release our processing claim back to failed cleanly
+            await OutreachEmail.findOneAndUpdate(
+              { _id: claimedRecord._id, processingToken },
+              {
+                $set: {
+                  status: 'failed',
+                  processingToken: null,
+                  processingExpiresAt: null
+                }
+              }
+            );
+            claimedRecord = null;
+            return res.status(403).json(reservation);
+          }
+
+          await OutreachEmail.findOneAndUpdate(
+            { _id: claimedRecord._id, processingToken },
+            {
+              $set: {
+                quotaStatus: 'reserved',
+                quotaRefundedAt: null
+              }
+            }
+          );
+          claimedRecord.quotaStatus = 'reserved';
+          holdsReservedSlot = true;
+        }
+      } else {
+        const existingEmail = await OutreachEmail.findOne({ _id: emailId, userId });
+        if (existingEmail?.status === 'sent') {
+          return res.status(400).json({
+            success: false,
+            message: 'This email has already been sent and cannot be retried.'
+          });
+        }
+        if (existingEmail?.status === 'ambiguous') {
+          return res.status(409).json({
+            success: false,
+            code: 'AMBIGUOUS_DELIVERY_STATE',
+            message: 'Delivery outcome is ambiguous and cannot be automatically retried.'
+          });
+        }
+        if (existingEmail?.status === 'processing') {
+          return res.status(409).json({
+            success: false,
+            message: 'This email is currently being processed.'
+          });
+        }
+        if (existingEmail?.quotaStatus !== 'reserved' && existingEmail?.quotaStatus !== 'consumed') {
+          const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', 1);
+          if (!reservation.allowed) {
+            return res.status(403).json(reservation);
+          }
+          ephemeralReserved = true;
+        }
+      }
+    } else {
       const reservation = await usageService.reserveUsage(userId, 'bulkEmailRecipients', 1);
       if (!reservation.allowed) {
         return res.status(403).json(reservation);
       }
-      reserved = true;
+      ephemeralReserved = true;
     }
 
     const result = await retrySingleEmail({
@@ -401,27 +680,32 @@ export async function retrySingle(req, res, next) {
       subject,
       body,
       recipientEmail,
-      senderName
+      senderName,
+      claimedToken: processingToken,
+      claimedRecord
     });
 
     if (!result.success) {
-      if (reserved) {
-        await usageService.releaseUsage(userId, 'bulkEmailRecipients', 1);
-        reserved = false;
-        if (result.emailId) {
-          await OutreachEmail.findOneAndUpdate(
-            { _id: result.emailId, userId },
-            { $set: { quotaStatus: 'refunded', quotaRefundedAt: new Date() } }
-          );
-        }
-      } else if (alreadyHoldsReservedSlot && existingEmail) {
-        await emailQueueService.refundReservedQuotaOnce(existingEmail);
+      if (result.status === 'ambiguous' || result.ambiguous) {
+        // Ambiguous delivery: never refund, never mark failed
+        return res.status(200).json({
+          success: false,
+          ...result
+        });
       }
-    } else if (result.emailId) {
-      await OutreachEmail.findOneAndUpdate(
-        { _id: result.emailId, userId },
-        { $set: { quotaStatus: 'consumed', quotaRefundedAt: null } }
-      );
+
+      if (!alreadyConsumed) {
+        if (holdsReservedSlot && claimedRecord) {
+          claimedRecord.status = 'failed';
+          claimedRecord.sentAt = null;
+          claimedRecord.gmailMessageId = null;
+          claimedRecord.gmailDeliveredAt = null;
+          await emailQueueService.refundReservedQuotaOnce(claimedRecord);
+        } else if (ephemeralReserved) {
+          await usageService.releaseUsage(userId, 'bulkEmailRecipients', 1);
+          ephemeralReserved = false;
+        }
+      }
     }
 
     return res.status(200).json({
@@ -429,13 +713,35 @@ export async function retrySingle(req, res, next) {
       ...result
     });
   } catch (err) {
-    if (reserved) {
+    if (claimedRecord && processingToken && isLiveMongo) {
+      try {
+        const reverted = await OutreachEmail.findOneAndUpdate(
+          {
+            _id: claimedRecord._id,
+            processingToken,
+            sentAt: null,
+            gmailMessageId: null,
+            gmailDeliveredAt: null
+          },
+          {
+            $set: {
+              status: 'failed',
+              errorMessage: err.message,
+              processingToken: null,
+              processingExpiresAt: null
+            }
+          },
+          { returnDocument: 'after' }
+        );
+        if (reverted && !alreadyConsumed && holdsReservedSlot) {
+          await emailQueueService.refundReservedQuotaOnce(reverted);
+        }
+      } catch (cleanupErr) {
+        console.error('[BulkEmailController] Retry cleanup error:', cleanupErr.message);
+      }
+    } else if (ephemeralReserved) {
       try {
         await usageService.releaseUsage(req.user._id, 'bulkEmailRecipients', 1);
-      } catch (_) {}
-    } else if (alreadyHoldsReservedSlot && existingEmail) {
-      try {
-        await emailQueueService.refundReservedQuotaOnce(existingEmail);
       } catch (_) {}
     }
     next(err);

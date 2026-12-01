@@ -1122,13 +1122,17 @@ export class UsageService {
   /**
    * Rollback or release previously reserved usage.
    * Guarantees counters never become negative under any circumstance.
+   * When `options.releaseKey` is passed on a connected DB, applies the release
+   * at most once atomically using `UserUsage.appliedReleaseKeys` so crash-recovery
+   * retries after a counter decrement never double-refund quota.
    *
    * @param {string|mongoose.Types.ObjectId} userId
    * @param {string} metric
    * @param {number} [amount=1]
-   * @returns {Promise<{ success: boolean, metric: string, released: number, currentUsed: number }>}
+   * @param {{ releaseKey?: string }} [options]
+   * @returns {Promise<{ success: boolean, metric: string, released: number, alreadyReleased?: boolean, currentUsed: number }>}
    */
-  async releaseUsage(userId, metric, amount = 1) {
+  async releaseUsage(userId, metric, amount = 1, options = {}) {
     if (!isConsumableMetric(metric)) {
       throw new Error(`Cannot release non-consumable metric: ${metric}`);
     }
@@ -1139,6 +1143,64 @@ export class UsageService {
     }
 
     const { period } = await this.getOrCreateCurrentUsage(userId);
+    const releaseKey = typeof options?.releaseKey === 'string' && options.releaseKey ? options.releaseKey : null;
+    const isLiveMongo = mongoose.connection?.readyState === 1;
+
+    if (releaseKey && isLiveMongo) {
+      let updated = await UserUsage.findOneAndUpdate(
+        {
+          userId,
+          periodStart: period.start,
+          periodEnd: period.end,
+          appliedReleaseKeys: { $ne: releaseKey },
+          [metric]: { $gte: releaseAmount }
+        },
+        {
+          $inc: { [metric]: -releaseAmount },
+          $addToSet: { appliedReleaseKeys: releaseKey }
+        },
+        { returnDocument: 'after' }
+      );
+
+      if (!updated) {
+        updated = await UserUsage.findOneAndUpdate(
+          {
+            userId,
+            periodStart: period.start,
+            periodEnd: period.end,
+            appliedReleaseKeys: { $ne: releaseKey }
+          },
+          {
+            $set: { [metric]: 0 },
+            $addToSet: { appliedReleaseKeys: releaseKey }
+          },
+          { returnDocument: 'after' }
+        );
+
+        if (!updated) {
+          const fresh = await UserUsage.findOne({
+            userId,
+            periodStart: period.start,
+            periodEnd: period.end
+          });
+          return {
+            success: true,
+            metric,
+            released: 0,
+            alreadyReleased: true,
+            currentUsed: fresh ? fresh[metric] : 0
+          };
+        }
+      }
+
+      return {
+        success: true,
+        metric,
+        released: releaseAmount,
+        alreadyReleased: false,
+        currentUsed: updated ? updated[metric] : 0
+      };
+    }
 
     // Conditional atomic decrement: decrement only if value >= releaseAmount
     let updated = await UserUsage.findOneAndUpdate(
@@ -1151,7 +1213,7 @@ export class UsageService {
       {
         $inc: { [metric]: -releaseAmount }
       },
-      { new: true }
+      { returnDocument: 'after' }
     );
 
     // If current value was less than releaseAmount, safely reset counter to 0 to prevent negative values
@@ -1165,7 +1227,7 @@ export class UsageService {
         {
           $set: { [metric]: 0 }
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
     }
 
