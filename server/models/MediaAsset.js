@@ -10,6 +10,7 @@ export const MEDIA_ASSET_STATUSES = Object.freeze({
   UPLOADING: 'uploading',
   READY: 'ready',
   FAILED: 'failed',
+  PENDING_DELETE: 'pending_delete',
   DELETED: 'deleted'
 });
 
@@ -142,12 +143,23 @@ const mediaAssetSchema = new mongoose.Schema(
       ref: 'ImageCreditTransaction',
       default: null
     },
+    reservationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ImageCreditTransaction',
+      default: null,
+      index: true
+    },
     status: {
       type: String,
       enum: Object.values(MEDIA_ASSET_STATUSES),
       default: MEDIA_ASSET_STATUSES.READY,
       required: true,
       index: true
+    },
+    deleteError: {
+      type: String,
+      default: null,
+      trim: true
     },
     deletedAt: {
       type: Date,

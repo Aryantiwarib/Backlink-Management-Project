@@ -7,8 +7,10 @@ import ImageCreditTransaction, {
   CREDIT_TRANSACTION_TYPES
 } from '../models/ImageCreditTransaction.js';
 import { getIncludedMonthlyImageCredits } from '../config/plans.js';
-import { subscriptionService } from './subscriptionService.js';
 import { usageService } from './usageService.js';
+
+const DEFAULT_RESERVATION_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const DEFAULT_STUCK_SETTLEMENT_AGE_MS = 30 * 1000; // 30 seconds
 
 const userCreditLocks = new Map();
 
@@ -40,6 +42,81 @@ async function withUserCreditLock(userId, fn) {
       userCreditLocks.delete(key);
     }
   }
+}
+
+function isStandaloneTransactionUnsupported(err, depth = 0) {
+  if (!err || depth > 4) return false;
+  const text = `${err.message || ''} ${err.errmsg || ''}`;
+  if (
+    err.code === 20 ||
+    err.codeName === 'IllegalOperation' ||
+    /Transaction numbers are only allowed on a replica set/i.test(text) ||
+    /does not support retryable writes/i.test(text) ||
+    /does not support transactions/i.test(text)
+  ) {
+    return true;
+  }
+  return (
+    isStandaloneTransactionUnsupported(err.originalError, depth + 1) ||
+    isStandaloneTransactionUnsupported(err.errorResponse, depth + 1) ||
+    isStandaloneTransactionUnsupported(err.cause, depth + 1)
+  );
+}
+
+function isStandaloneMongoTopology() {
+  try {
+    const client = typeof mongoose.connection?.getClient === 'function'
+      ? mongoose.connection.getClient()
+      : null;
+    const topologyType = client?.topology?.description?.type || client?.topology?.s?.description?.type;
+    return topologyType === 'Single';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Execute work inside a MongoDB multi-document transaction when supported (Atlas / replica set),
+ * falling back cleanly to standalone recoverable updates on single-node MongoDB.
+ */
+async function runWithOptionalTransaction(work) {
+  if (isStandaloneMongoTopology()) {
+    return work(null);
+  }
+
+  let session = null;
+  try {
+    session = await mongoose.startSession();
+  } catch {
+    session = null;
+  }
+
+  if (!session) {
+    return work(null);
+  }
+
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await work(session);
+    });
+    return result;
+  } catch (err) {
+    if (isStandaloneTransactionUnsupported(err)) {
+      await session.endSession().catch(() => {});
+      session = null;
+      return work(null);
+    }
+    throw err;
+  } finally {
+    if (session) {
+      await session.endSession().catch(() => {});
+    }
+  }
+}
+
+function optSession(session) {
+  return session ? { session } : {};
 }
 
 function buildCreditBalanceSnapshot({ usageDoc, subscriptionDoc, period }) {
@@ -88,61 +165,488 @@ function assertPositiveInt(value, fieldName = 'amount') {
   return num;
 }
 
+function normalizeIdempotencyKey(idempotencyKey) {
+  return typeof idempotencyKey === 'string' && idempotencyKey.trim()
+    ? idempotencyKey.trim()
+    : null;
+}
+
 export class ImageCreditService {
   /**
-   * Ensure current monthly cycle usage record has any env-configured included credits initialized
-   * without overwriting higher explicit grants or resetting usage counters.
+   * Ensure current monthly cycle usage record reflects the user's current plan baseline
+   * (including mid-cycle plan upgrades) without overwriting manual grants or resetting usage counters.
    */
-  async _ensureCycleAndSubscription(userId) {
+  async _ensureCycleAndSubscription(userId, { recoverStale = false } = {}) {
+    if (recoverStale) {
+      await this.recoverStaleReservations({
+        userId,
+        stuckIntermediateAgeMs: DEFAULT_STUCK_SETTLEMENT_AGE_MS,
+        limit: 20
+      }).catch(() => {});
+    }
+
     const { usageDoc, period, subscription, plan } =
       await usageService.getOrCreateCurrentUsage(userId);
 
     const configuredIncluded = getIncludedMonthlyImageCredits(plan.id);
     let freshUsage = usageDoc;
 
-    if (configuredIncluded > 0 && (usageDoc.includedImageCreditsTotal || 0) === 0) {
-      const cycleKey = `cycle_grant:${userId}:${new Date(period.start).toISOString()}:${new Date(period.end).toISOString()}`;
-      const existingCycleGrant = await ImageCreditTransaction.findOne({ idempotencyKey: cycleKey });
+    // Infer current baseline cleanly even for pre-existing docs that lacked the field
+    const currentBaseline = Math.max(
+      0,
+      Number(usageDoc.includedImageCreditsPlanBaseline) || 0
+    );
+
+    if (configuredIncluded > currentBaseline) {
+      const cycleKey = `cycle_grant:${userId}:${new Date(period.start).toISOString()}:${new Date(period.end).toISOString()}:${configuredIncluded}`;
+      const existingCycleGrant = await ImageCreditTransaction.findOne({
+        userId,
+        idempotencyKey: cycleKey
+      });
 
       if (!existingCycleGrant) {
+        const delta = Math.max(
+          0,
+          configuredIncluded - Math.max(currentBaseline, 0)
+        );
+        // Only increment by positive gap above what total already holds from prior plan baselines
+        const effectiveDelta =
+          currentBaseline === 0 && (usageDoc.includedImageCreditsTotal || 0) >= configuredIncluded
+            ? 0
+            : delta;
+
+        const filter =
+          currentBaseline === 0
+            ? {
+                _id: usageDoc._id,
+                $or: [
+                  { includedImageCreditsPlanBaseline: { $exists: false } },
+                  { includedImageCreditsPlanBaseline: 0 }
+                ]
+              }
+            : { _id: usageDoc._id, includedImageCreditsPlanBaseline: currentBaseline };
+
         const raised = await UserUsage.findOneAndUpdate(
-          { _id: usageDoc._id, includedImageCreditsTotal: 0 },
-          { $set: { includedImageCreditsTotal: configuredIncluded } },
+          filter,
+          {
+            ...(effectiveDelta > 0 ? { $inc: { includedImageCreditsTotal: effectiveDelta } } : {}),
+            $set: { includedImageCreditsPlanBaseline: configuredIncluded }
+          },
           { returnDocument: 'after' }
         );
+
         if (raised) {
           freshUsage = raised;
-          const snap = buildCreditBalanceSnapshot({
-            usageDoc: freshUsage,
-            subscriptionDoc: subscription,
-            period
-          });
-          await ImageCreditTransaction.create({
-            userId,
-            subscriptionId: subscription._id,
-            usageId: freshUsage._id,
-            transactionType: CREDIT_TRANSACTION_TYPES.GRANT,
-            creditPool: CREDIT_POOLS.INCLUDED,
-            status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
-            amount: configuredIncluded,
-            includedAmount: configuredIncluded,
-            includedDelta: configuredIncluded,
-            includedRemainingAfter: snap.included.remaining,
-            purchasedRemainingAfter: snap.purchased.remaining,
-            totalRemainingAfter: snap.totalRemaining,
-            idempotencyKey: cycleKey,
-            reason: `Monthly included image credits for ${plan.name} plan`
-          }).catch((err) => {
-            if (err.code !== 11000) throw err;
-          });
+          if (effectiveDelta > 0) {
+            const snap = buildCreditBalanceSnapshot({
+              usageDoc: freshUsage,
+              subscriptionDoc: subscription,
+              period
+            });
+            await ImageCreditTransaction.create({
+              userId,
+              subscriptionId: subscription._id,
+              usageId: freshUsage._id,
+              transactionType: CREDIT_TRANSACTION_TYPES.GRANT,
+              creditPool: CREDIT_POOLS.INCLUDED,
+              status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
+              amount: effectiveDelta,
+              includedAmount: effectiveDelta,
+              includedDelta: effectiveDelta,
+              includedRemainingAfter: snap.included.remaining,
+              purchasedRemainingAfter: snap.purchased.remaining,
+              totalRemainingAfter: snap.totalRemaining,
+              idempotencyKey: cycleKey,
+              reason:
+                currentBaseline > 0
+                  ? `Mid-cycle upgrade included image credits adjustment for ${plan.name} plan`
+                  : `Monthly included image credits for ${plan.name} plan`
+            }).catch((err) => {
+              if (err.code !== 11000) throw err;
+            });
+          }
         }
       }
     }
 
-    const freshSub =
-      (await Subscription.findById(subscription._id)) || subscription;
+    const freshSub = (await Subscription.findById(subscription._id)) || subscription;
 
     return { usageDoc: freshUsage, subscriptionDoc: freshSub, period, plan };
+  }
+
+  /**
+   * Recoverable counter settlement engine used by confirmReservation, releaseReservation,
+   * and stale/crashed settlement recovery. Safely handles both replica-set transactions
+   * and standalone step-by-step resumption via per-pool settled flags.
+   */
+  async _settleClaimedReservation(claimed, { reason = null, cleanKey = null, metadata = {}, session = null } = {}) {
+    const userId = claimed.userId;
+    const isConfirmFlow = claimed.status === CREDIT_TRANSACTION_STATUSES.CONFIRMING;
+    const useIncluded = isConfirmFlow ? claimed.confirmedIncludedAmount : 0;
+    const usePurchased = isConfirmFlow ? claimed.confirmedPurchasedAmount : 0;
+    const releasedAmount = claimed.releasedAmount || 0;
+    const relIncluded = claimed.releasedIncludedAmount || 0;
+    const relPurchased = claimed.releasedPurchasedAmount || 0;
+
+    const finalStatus = isConfirmFlow
+      ? releasedAmount > 0
+        ? CREDIT_TRANSACTION_STATUSES.PARTIALLY_CONFIRMED
+        : CREDIT_TRANSACTION_STATUSES.CONFIRMED
+      : CREDIT_TRANSACTION_STATUSES.RELEASED;
+
+    let currentClaim = claimed;
+
+    let usageDoc =
+      (await UserUsage.findById(currentClaim.usageId, null, optSession(session))) ||
+      (await usageService.getOrCreateCurrentUsage(userId)).usageDoc;
+    let subscriptionDoc =
+      (await Subscription.findById(currentClaim.subscriptionId, null, optSession(session))) ||
+      (await Subscription.findOne({ userId }, null, optSession(session)));
+
+    // Step 1: Settle monthly included pool counters once (`includedSettled`)
+    if (!currentClaim.includedSettled && currentClaim.includedAmount > 0 && usageDoc) {
+      const updatedUsage = await UserUsage.findOneAndUpdate(
+        {
+          _id: usageDoc._id,
+          includedImageCreditsReserved: { $gte: currentClaim.includedAmount }
+        },
+        {
+          $inc: {
+            includedImageCreditsReserved: -currentClaim.includedAmount,
+            ...(useIncluded > 0 ? { includedImageCreditsUsed: useIncluded } : {})
+          }
+        },
+        { returnDocument: 'after', ...optSession(session) }
+      );
+      if (updatedUsage) {
+        usageDoc = updatedUsage;
+      }
+      currentClaim =
+        (await ImageCreditTransaction.findOneAndUpdate(
+          { _id: currentClaim._id, includedSettled: false },
+          { $set: { includedSettled: true } },
+          { returnDocument: 'after', ...optSession(session) }
+        )) || currentClaim;
+    } else if (!currentClaim.includedSettled) {
+      currentClaim =
+        (await ImageCreditTransaction.findOneAndUpdate(
+          { _id: currentClaim._id, includedSettled: false },
+          { $set: { includedSettled: true } },
+          { returnDocument: 'after', ...optSession(session) }
+        )) || currentClaim;
+    }
+
+    // Step 2: Settle purchased pool counters once (`purchasedSettled`)
+    if (!currentClaim.purchasedSettled && currentClaim.purchasedAmount > 0 && subscriptionDoc) {
+      const updatedSub = await Subscription.findOneAndUpdate(
+        {
+          _id: subscriptionDoc._id,
+          purchasedImageCreditsReserved: { $gte: currentClaim.purchasedAmount },
+          ...(usePurchased > 0 ? { purchasedImageCredits: { $gte: usePurchased } } : {})
+        },
+        {
+          $inc: {
+            purchasedImageCreditsReserved: -currentClaim.purchasedAmount,
+            ...(usePurchased > 0 ? { purchasedImageCredits: -usePurchased } : {})
+          }
+        },
+        { returnDocument: 'after', ...optSession(session) }
+      );
+      if (updatedSub) {
+        subscriptionDoc = updatedSub;
+      }
+      currentClaim =
+        (await ImageCreditTransaction.findOneAndUpdate(
+          { _id: currentClaim._id, purchasedSettled: false },
+          { $set: { purchasedSettled: true } },
+          { returnDocument: 'after', ...optSession(session) }
+        )) || currentClaim;
+    } else if (!currentClaim.purchasedSettled) {
+      currentClaim =
+        (await ImageCreditTransaction.findOneAndUpdate(
+          { _id: currentClaim._id, purchasedSettled: false },
+          { $set: { purchasedSettled: true } },
+          { returnDocument: 'after', ...optSession(session) }
+        )) || currentClaim;
+    }
+
+    // Read current period usage snapshot cleanly for audit fields
+    const latestCurrentPeriod = await usageService.getOrCreateCurrentUsage(userId);
+    const activePeriodUsage =
+      String(latestCurrentPeriod.usageDoc._id) === String(usageDoc?._id)
+        ? usageDoc
+        : await UserUsage.findById(latestCurrentPeriod.usageDoc._id, null, optSession(session)) ||
+          latestCurrentPeriod.usageDoc;
+
+    const postSnap = buildCreditBalanceSnapshot({
+      usageDoc: activePeriodUsage,
+      subscriptionDoc,
+      period: latestCurrentPeriod.period
+    });
+
+    // Step 3: Transition status from confirming/releasing -> final settled state
+    const finalizedReservation =
+      (await ImageCreditTransaction.findOneAndUpdate(
+        {
+          _id: currentClaim._id,
+          status: { $in: [CREDIT_TRANSACTION_STATUSES.CONFIRMING, CREDIT_TRANSACTION_STATUSES.RELEASING] }
+        },
+        {
+          $set: {
+            status: finalStatus,
+            settledAt: new Date(),
+            includedRemainingAfter: postSnap.included.remaining,
+            purchasedRemainingAfter: postSnap.purchased.remaining,
+            totalRemainingAfter: postSnap.totalRemaining
+          }
+        },
+        { returnDocument: 'after', ...optSession(session) }
+      )) || (await ImageCreditTransaction.findById(currentClaim._id, null, optSession(session)));
+
+    let deductionTransaction = null;
+    let refundTransaction = null;
+
+    if (isConfirmFlow) {
+      deductionTransaction = await ImageCreditTransaction.findOne(
+        {
+          userId,
+          parentTransactionId: currentClaim._id,
+          transactionType: CREDIT_TRANSACTION_TYPES.DEDUCTION
+        },
+        null,
+        optSession(session)
+      );
+
+      if (!deductionTransaction) {
+        try {
+          const createdArr = await ImageCreditTransaction.create(
+            [
+              {
+                userId,
+                websiteId: currentClaim.websiteId || null,
+                subscriptionId: subscriptionDoc._id,
+                usageId: currentClaim.usageId || activePeriodUsage._id,
+                parentTransactionId: currentClaim._id,
+                transactionType: CREDIT_TRANSACTION_TYPES.DEDUCTION,
+                creditPool: resolvePoolLabel(useIncluded, usePurchased),
+                status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
+                amount: currentClaim.confirmedAmount,
+                includedAmount: useIncluded,
+                purchasedAmount: usePurchased,
+                confirmedAmount: currentClaim.confirmedAmount,
+                includedDelta: -useIncluded,
+                purchasedDelta: -usePurchased,
+                includedRemainingAfter: postSnap.included.remaining,
+                purchasedRemainingAfter: postSnap.purchased.remaining,
+                totalRemainingAfter: postSnap.totalRemaining,
+                idempotencyKey: cleanKey,
+                reason: reason || currentClaim.reason || 'Confirm consumed image credits',
+                metadata
+              }
+            ],
+            optSession(session)
+          );
+          deductionTransaction = createdArr[0];
+        } catch (err) {
+          if (err.code === 11000 && cleanKey) {
+            deductionTransaction = await ImageCreditTransaction.findOne({
+              userId,
+              idempotencyKey: cleanKey
+            });
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (releasedAmount > 0) {
+        refundTransaction = await ImageCreditTransaction.findOne(
+          {
+            userId,
+            parentTransactionId: currentClaim._id,
+            transactionType: CREDIT_TRANSACTION_TYPES.REFUND
+          },
+          null,
+          optSession(session)
+        );
+        if (!refundTransaction) {
+          const partialKey = cleanKey ? `${cleanKey}:partial_refund` : null;
+          try {
+            const createdArr = await ImageCreditTransaction.create(
+              [
+                {
+                  userId,
+                  websiteId: currentClaim.websiteId || null,
+                  subscriptionId: subscriptionDoc._id,
+                  usageId: currentClaim.usageId || activePeriodUsage._id,
+                  parentTransactionId: currentClaim._id,
+                  transactionType: CREDIT_TRANSACTION_TYPES.REFUND,
+                  creditPool: resolvePoolLabel(relIncluded, relPurchased),
+                  status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
+                  amount: releasedAmount,
+                  includedAmount: relIncluded,
+                  purchasedAmount: relPurchased,
+                  releasedAmount,
+                  includedDelta: relIncluded,
+                  purchasedDelta: relPurchased,
+                  includedRemainingAfter: postSnap.included.remaining,
+                  purchasedRemainingAfter: postSnap.purchased.remaining,
+                  totalRemainingAfter: postSnap.totalRemaining,
+                  idempotencyKey: partialKey,
+                  reason: `Partial unused image credits refunded (${releasedAmount} of ${currentClaim.amount})`,
+                  metadata
+                }
+              ],
+              optSession(session)
+            );
+            refundTransaction = createdArr[0];
+          } catch (err) {
+            if (err.code !== 11000) throw err;
+            if (partialKey) {
+              refundTransaction = await ImageCreditTransaction.findOne({
+                userId,
+                idempotencyKey: partialKey
+              });
+            }
+          }
+        }
+      }
+    } else {
+      refundTransaction = await ImageCreditTransaction.findOne(
+        {
+          userId,
+          parentTransactionId: currentClaim._id,
+          transactionType: CREDIT_TRANSACTION_TYPES.REFUND
+        },
+        null,
+        optSession(session)
+      );
+
+      if (!refundTransaction) {
+        try {
+          const createdArr = await ImageCreditTransaction.create(
+            [
+              {
+                userId,
+                websiteId: currentClaim.websiteId || null,
+                subscriptionId: subscriptionDoc._id,
+                usageId: currentClaim.usageId || activePeriodUsage._id,
+                parentTransactionId: currentClaim._id,
+                transactionType: CREDIT_TRANSACTION_TYPES.REFUND,
+                creditPool: resolvePoolLabel(
+                  currentClaim.includedAmount,
+                  currentClaim.purchasedAmount
+                ),
+                status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
+                amount: currentClaim.amount,
+                includedAmount: currentClaim.includedAmount,
+                purchasedAmount: currentClaim.purchasedAmount,
+                releasedAmount: currentClaim.amount,
+                includedDelta: currentClaim.includedAmount,
+                purchasedDelta: currentClaim.purchasedAmount,
+                includedRemainingAfter: postSnap.included.remaining,
+                purchasedRemainingAfter: postSnap.purchased.remaining,
+                totalRemainingAfter: postSnap.totalRemaining,
+                idempotencyKey: cleanKey,
+                reason: reason || currentClaim.reason || 'Released unused image credit reservation',
+                metadata
+              }
+            ],
+            optSession(session)
+          );
+          refundTransaction = createdArr[0];
+        } catch (err) {
+          if (err.code === 11000 && cleanKey) {
+            refundTransaction = await ImageCreditTransaction.findOne({
+              userId,
+              idempotencyKey: cleanKey
+            });
+          } else {
+            throw err;
+          }
+        }
+      }
+    }
+
+    return {
+      reservation: finalizedReservation,
+      deductionTransaction,
+      refundTransaction,
+      balance: postSnap
+    };
+  }
+
+  /**
+   * Detect and recover stale active reservations past `expiresAt` AND interrupted intermediate
+   * `confirming` / `releasing` settlements from crashed workers.
+   */
+  async recoverStaleReservations({
+    userId = null,
+    now = new Date(),
+    stuckIntermediateAgeMs = DEFAULT_STUCK_SETTLEMENT_AGE_MS,
+    limit = 50
+  } = {}) {
+    const scopeFilter = userId ? { userId } : {};
+    const intermediateCutoff = new Date(now.getTime() - Math.max(0, stuckIntermediateAgeMs));
+
+    const [stuckIntermediates, expiredReserved] = await Promise.all([
+      ImageCreditTransaction.find({
+        ...scopeFilter,
+        transactionType: CREDIT_TRANSACTION_TYPES.RESERVATION,
+        status: {
+          $in: [CREDIT_TRANSACTION_STATUSES.CONFIRMING, CREDIT_TRANSACTION_STATUSES.RELEASING]
+        },
+        updatedAt: { $lte: intermediateCutoff }
+      })
+        .sort({ updatedAt: 1 })
+        .limit(limit),
+      ImageCreditTransaction.find({
+        ...scopeFilter,
+        transactionType: CREDIT_TRANSACTION_TYPES.RESERVATION,
+        status: CREDIT_TRANSACTION_STATUSES.RESERVED,
+        expiresAt: { $ne: null, $lte: now }
+      })
+        .sort({ expiresAt: 1 })
+        .limit(limit)
+    ]);
+
+    let recoveredIntermediates = 0;
+    let releasedExpired = 0;
+
+    for (const stuck of stuckIntermediates) {
+      await withUserCreditLock(stuck.userId, async () => {
+        const latest = await ImageCreditTransaction.findById(stuck._id);
+        if (
+          !latest ||
+          ![CREDIT_TRANSACTION_STATUSES.CONFIRMING, CREDIT_TRANSACTION_STATUSES.RELEASING].includes(
+            latest.status
+          )
+        ) {
+          return;
+        }
+        await runWithOptionalTransaction(async (session) =>
+          this._settleClaimedReservation(latest, {
+            reason: 'Recovered interrupted settlement',
+            session
+          })
+        );
+        recoveredIntermediates += 1;
+      });
+    }
+
+    for (const expired of expiredReserved) {
+      const res = await this.releaseReservation({
+        reservationId: expired._id,
+        userId: expired.userId,
+        idempotencyKey: `stale_release:${expired._id}`,
+        reason: 'Stale reservation TTL expired'
+      });
+      if (res?.released && !res?.deduplicated) {
+        releasedExpired += 1;
+      }
+    }
+
+    return { recoveredIntermediates, releasedExpired };
   }
 
   /**
@@ -153,7 +657,7 @@ export class ImageCreditService {
       throw createCreditError('Authentication required.', 'UNAUTHORIZED', 401);
     }
     const { usageDoc, subscriptionDoc, period, plan } =
-      await this._ensureCycleAndSubscription(userId);
+      await this._ensureCycleAndSubscription(userId, { recoverStale: true });
     const balance = buildCreditBalanceSnapshot({ usageDoc, subscriptionDoc, period });
     return {
       plan: { id: plan.id, name: plan.name },
@@ -162,7 +666,7 @@ export class ImageCreditService {
   }
 
   /**
-   * Grant monthly included image credits for the user's active billing period (idempotent).
+   * Grant monthly included image credits for the user's active billing period (idempotent per user).
    */
   async grantIncludedCredits({
     userId,
@@ -176,13 +680,11 @@ export class ImageCreditService {
       throw createCreditError('Authentication required.', 'UNAUTHORIZED', 401);
     }
     const creditsToAdd = assertPositiveInt(amount, 'amount');
-    const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim()
-      ? idempotencyKey.trim()
-      : null;
+    const cleanKey = normalizeIdempotencyKey(idempotencyKey);
 
     return withUserCreditLock(userId, async () => {
       if (cleanKey) {
-        const existingTx = await ImageCreditTransaction.findOne({ idempotencyKey: cleanKey });
+        const existingTx = await ImageCreditTransaction.findOne({ userId, idempotencyKey: cleanKey });
         if (existingTx) {
           const { usageDoc, subscriptionDoc, period } =
             await this._ensureCycleAndSubscription(userId);
@@ -235,7 +737,7 @@ export class ImageCreditService {
   }
 
   /**
-   * Grant purchased image credits to user's persistent Subscription balance (idempotent).
+   * Grant purchased image credits to user's persistent Subscription balance (idempotent per user).
    */
   async grantPurchasedCredits({
     userId,
@@ -249,13 +751,11 @@ export class ImageCreditService {
       throw createCreditError('Authentication required.', 'UNAUTHORIZED', 401);
     }
     const creditsToAdd = assertPositiveInt(amount, 'amount');
-    const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim()
-      ? idempotencyKey.trim()
-      : null;
+    const cleanKey = normalizeIdempotencyKey(idempotencyKey);
 
     return withUserCreditLock(userId, async () => {
       if (cleanKey) {
-        const existingTx = await ImageCreditTransaction.findOne({ idempotencyKey: cleanKey });
+        const existingTx = await ImageCreditTransaction.findOne({ userId, idempotencyKey: cleanKey });
         if (existingTx) {
           const { usageDoc, subscriptionDoc, period } =
             await this._ensureCycleAndSubscription(userId);
@@ -338,13 +838,11 @@ export class ImageCreditService {
       );
     }
 
-    const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim()
-      ? idempotencyKey.trim()
-      : null;
+    const cleanKey = normalizeIdempotencyKey(idempotencyKey);
 
     return withUserCreditLock(userId, async () => {
       if (cleanKey) {
-        const existingTx = await ImageCreditTransaction.findOne({ idempotencyKey: cleanKey });
+        const existingTx = await ImageCreditTransaction.findOne({ userId, idempotencyKey: cleanKey });
         if (existingTx) {
           const { usageDoc, subscriptionDoc, period } =
             await this._ensureCycleAndSubscription(userId);
@@ -358,7 +856,7 @@ export class ImageCreditService {
       }
 
       const { usageDoc, subscriptionDoc, period } =
-        await this._ensureCycleAndSubscription(userId);
+        await this._ensureCycleAndSubscription(userId, { recoverStale: true });
 
       let updatedUsage = usageDoc;
       let updatedSub = subscriptionDoc;
@@ -459,13 +957,14 @@ export class ImageCreditService {
   /**
    * Atomically reserve image credits before executing image generation.
    * Consumes monthly included credits first, followed by purchased credits.
-   * Safe under concurrent calls and idempotent on `idempotencyKey`.
+   * Safe under multi-instance concurrency and idempotent per `(userId, idempotencyKey)`.
    */
   async reserveCredits({
     userId,
     amount = 1,
     websiteId = null,
     idempotencyKey = null,
+    ttlMs = DEFAULT_RESERVATION_TTL_MS,
     reason = 'Reserve image credits for visual generation',
     metadata = {}
   }) {
@@ -473,13 +972,18 @@ export class ImageCreditService {
       throw createCreditError('Authentication required.', 'UNAUTHORIZED', 401);
     }
     const requested = assertPositiveInt(amount, 'amount');
-    const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim()
-      ? idempotencyKey.trim()
-      : null;
+    const cleanKey = normalizeIdempotencyKey(idempotencyKey);
+    const expiresAt =
+      Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0
+        ? new Date(Date.now() + Number(ttlMs))
+        : new Date(Date.now() + DEFAULT_RESERVATION_TTL_MS);
 
     return withUserCreditLock(userId, async () => {
       if (cleanKey) {
-        const existingReservation = await ImageCreditTransaction.findOne({ idempotencyKey: cleanKey });
+        const existingReservation = await ImageCreditTransaction.findOne({
+          userId,
+          idempotencyKey: cleanKey
+        });
         if (existingReservation) {
           const { usageDoc, subscriptionDoc, period } =
             await this._ensureCycleAndSubscription(userId);
@@ -493,166 +997,192 @@ export class ImageCreditService {
       }
 
       const { usageDoc, subscriptionDoc, period, plan } =
-        await this._ensureCycleAndSubscription(userId);
-      const preSnap = buildCreditBalanceSnapshot({ usageDoc, subscriptionDoc, period });
+        await this._ensureCycleAndSubscription(userId, { recoverStale: true });
 
-      if (preSnap.totalRemaining < requested) {
-        throw createCreditError(
-          `Insufficient image credits. Available: ${preSnap.totalRemaining} (Included: ${preSnap.included.remaining}, Purchased: ${preSnap.purchased.remaining}), Required: ${requested}.`,
-          'INSUFFICIENT_IMAGE_CREDITS',
-          403,
-          {
-            metric: 'imageCredits',
-            plan: plan.id,
-            remaining: preSnap.totalRemaining,
-            requested,
-            includedRemaining: preSnap.included.remaining,
-            purchasedRemaining: preSnap.purchased.remaining
-          }
-        );
-      }
+      return runWithOptionalTransaction(async (session) => {
+        const currentUsage =
+          (await UserUsage.findById(usageDoc._id, null, optSession(session))) || usageDoc;
+        const currentSub =
+          (await Subscription.findById(subscriptionDoc._id, null, optSession(session))) ||
+          subscriptionDoc;
 
-      const takeIncluded = Math.min(requested, preSnap.included.remaining);
-      const takePurchased = requested - takeIncluded;
-
-      let updatedUsage = usageDoc;
-      let updatedSub = subscriptionDoc;
-
-      if (takeIncluded > 0) {
-        updatedUsage = await UserUsage.findOneAndUpdate(
-          {
-            _id: usageDoc._id,
-            $expr: {
-              $lte: [
-                {
-                  $add: [
-                    '$includedImageCreditsUsed',
-                    '$includedImageCreditsReserved',
-                    takeIncluded
-                  ]
-                },
-                '$includedImageCreditsTotal'
-              ]
-            }
-          },
-          { $inc: { includedImageCreditsReserved: takeIncluded } },
-          { returnDocument: 'after' }
-        );
-
-        if (!updatedUsage) {
-          throw createCreditError(
-            'Unable to reserve monthly included image credits due to insufficient available balance.',
-            'INSUFFICIENT_IMAGE_CREDITS',
-            403,
-            { metric: 'imageCredits', requested }
-          );
-        }
-      }
-
-      if (takePurchased > 0) {
-        updatedSub = await Subscription.findOneAndUpdate(
-          {
-            _id: subscriptionDoc._id,
-            $expr: {
-              $lte: [
-                { $add: ['$purchasedImageCreditsReserved', takePurchased] },
-                '$purchasedImageCredits'
-              ]
-            }
-          },
-          { $inc: { purchasedImageCreditsReserved: takePurchased } },
-          { returnDocument: 'after' }
-        );
-
-        if (!updatedSub) {
-          if (takeIncluded > 0) {
-            await UserUsage.findOneAndUpdate(
-              { _id: usageDoc._id, includedImageCreditsReserved: { $gte: takeIncluded } },
-              { $inc: { includedImageCreditsReserved: -takeIncluded } }
-            ).catch(() => {});
-          }
-          throw createCreditError(
-            'Unable to reserve purchased image credits due to insufficient available balance.',
-            'INSUFFICIENT_IMAGE_CREDITS',
-            403,
-            { metric: 'imageCredits', requested }
-          );
-        }
-      }
-
-      const postSnap = buildCreditBalanceSnapshot({
-        usageDoc: updatedUsage,
-        subscriptionDoc: updatedSub,
-        period
-      });
-
-      try {
-        const reservation = await ImageCreditTransaction.create({
-          userId,
-          websiteId: websiteId || null,
-          subscriptionId: updatedSub._id,
-          usageId: updatedUsage._id,
-          transactionType: CREDIT_TRANSACTION_TYPES.RESERVATION,
-          creditPool: resolvePoolLabel(takeIncluded, takePurchased),
-          status: CREDIT_TRANSACTION_STATUSES.RESERVED,
-          amount: requested,
-          includedAmount: takeIncluded,
-          purchasedAmount: takePurchased,
-          includedDelta: -takeIncluded,
-          purchasedDelta: -takePurchased,
-          includedRemainingAfter: postSnap.included.remaining,
-          purchasedRemainingAfter: postSnap.purchased.remaining,
-          totalRemainingAfter: postSnap.totalRemaining,
-          idempotencyKey: cleanKey,
-          reason,
-          metadata
+        const preSnap = buildCreditBalanceSnapshot({
+          usageDoc: currentUsage,
+          subscriptionDoc: currentSub,
+          period
         });
 
-        return {
-          reserved: true,
-          deduplicated: false,
-          reservation,
-          balance: postSnap
-        };
-      } catch (err) {
-        if (takeIncluded > 0) {
-          await UserUsage.findOneAndUpdate(
-            { _id: usageDoc._id, includedImageCreditsReserved: { $gte: takeIncluded } },
-            { $inc: { includedImageCreditsReserved: -takeIncluded } }
-          ).catch(() => {});
-        }
-        if (takePurchased > 0) {
-          await Subscription.findOneAndUpdate(
-            { _id: subscriptionDoc._id, purchasedImageCreditsReserved: { $gte: takePurchased } },
-            { $inc: { purchasedImageCreditsReserved: -takePurchased } }
-          ).catch(() => {});
+        if (preSnap.totalRemaining < requested) {
+          throw createCreditError(
+            `Insufficient image credits. Available: ${preSnap.totalRemaining} (Included: ${preSnap.included.remaining}, Purchased: ${preSnap.purchased.remaining}), Required: ${requested}.`,
+            'INSUFFICIENT_IMAGE_CREDITS',
+            403,
+            {
+              metric: 'imageCredits',
+              plan: plan.id,
+              remaining: preSnap.totalRemaining,
+              requested,
+              includedRemaining: preSnap.included.remaining,
+              purchasedRemaining: preSnap.purchased.remaining
+            }
+          );
         }
 
-        if (err.code === 11000 && cleanKey) {
-          const existing = await ImageCreditTransaction.findOne({ idempotencyKey: cleanKey });
-          if (existing) {
-            const { usageDoc: curU, subscriptionDoc: curS, period: curP } =
-              await this._ensureCycleAndSubscription(userId);
-            return {
-              reserved: existing.status === CREDIT_TRANSACTION_STATUSES.RESERVED,
-              deduplicated: true,
-              reservation: existing,
-              balance: buildCreditBalanceSnapshot({ usageDoc: curU, subscriptionDoc: curS, period: curP })
-            };
+        const takeIncluded = Math.min(requested, preSnap.included.remaining);
+        const takePurchased = requested - takeIncluded;
+
+        let updatedUsage = currentUsage;
+        let updatedSub = currentSub;
+
+        if (takeIncluded > 0) {
+          updatedUsage = await UserUsage.findOneAndUpdate(
+            {
+              _id: currentUsage._id,
+              $expr: {
+                $lte: [
+                  {
+                    $add: [
+                      '$includedImageCreditsUsed',
+                      '$includedImageCreditsReserved',
+                      takeIncluded
+                    ]
+                  },
+                  '$includedImageCreditsTotal'
+                ]
+              }
+            },
+            { $inc: { includedImageCreditsReserved: takeIncluded } },
+            { returnDocument: 'after', ...optSession(session) }
+          );
+
+          if (!updatedUsage) {
+            throw createCreditError(
+              'Unable to reserve monthly included image credits due to insufficient available balance.',
+              'INSUFFICIENT_IMAGE_CREDITS',
+              403,
+              { metric: 'imageCredits', requested }
+            );
           }
         }
-        throw err;
-      }
+
+        if (takePurchased > 0) {
+          updatedSub = await Subscription.findOneAndUpdate(
+            {
+              _id: currentSub._id,
+              $expr: {
+                $lte: [
+                  { $add: ['$purchasedImageCreditsReserved', takePurchased] },
+                  '$purchasedImageCredits'
+                ]
+              }
+            },
+            { $inc: { purchasedImageCreditsReserved: takePurchased } },
+            { returnDocument: 'after', ...optSession(session) }
+          );
+
+          if (!updatedSub) {
+            if (takeIncluded > 0 && !session) {
+              await UserUsage.findOneAndUpdate(
+                { _id: currentUsage._id, includedImageCreditsReserved: { $gte: takeIncluded } },
+                { $inc: { includedImageCreditsReserved: -takeIncluded } }
+              ).catch(() => {});
+            }
+            throw createCreditError(
+              'Unable to reserve purchased image credits due to insufficient available balance.',
+              'INSUFFICIENT_IMAGE_CREDITS',
+              403,
+              { metric: 'imageCredits', requested }
+            );
+          }
+        }
+
+        const postSnap = buildCreditBalanceSnapshot({
+          usageDoc: updatedUsage,
+          subscriptionDoc: updatedSub,
+          period
+        });
+
+        try {
+          const createdArr = await ImageCreditTransaction.create(
+            [
+              {
+                userId,
+                websiteId: websiteId || null,
+                subscriptionId: updatedSub._id,
+                usageId: updatedUsage._id,
+                transactionType: CREDIT_TRANSACTION_TYPES.RESERVATION,
+                creditPool: resolvePoolLabel(takeIncluded, takePurchased),
+                status: CREDIT_TRANSACTION_STATUSES.RESERVED,
+                amount: requested,
+                includedAmount: takeIncluded,
+                purchasedAmount: takePurchased,
+                includedDelta: -takeIncluded,
+                purchasedDelta: -takePurchased,
+                includedRemainingAfter: postSnap.included.remaining,
+                purchasedRemainingAfter: postSnap.purchased.remaining,
+                totalRemainingAfter: postSnap.totalRemaining,
+                idempotencyKey: cleanKey,
+                includedSettled: false,
+                purchasedSettled: false,
+                expiresAt,
+                reason,
+                metadata
+              }
+            ],
+            optSession(session)
+          );
+
+          return {
+            reserved: true,
+            deduplicated: false,
+            reservation: createdArr[0],
+            balance: postSnap
+          };
+        } catch (err) {
+          if (!session) {
+            if (takeIncluded > 0) {
+              await UserUsage.findOneAndUpdate(
+                { _id: currentUsage._id, includedImageCreditsReserved: { $gte: takeIncluded } },
+                { $inc: { includedImageCreditsReserved: -takeIncluded } }
+              ).catch(() => {});
+            }
+            if (takePurchased > 0) {
+              await Subscription.findOneAndUpdate(
+                { _id: currentSub._id, purchasedImageCreditsReserved: { $gte: takePurchased } },
+                { $inc: { purchasedImageCreditsReserved: -takePurchased } }
+              ).catch(() => {});
+            }
+          }
+
+          if (err.code === 11000 && cleanKey) {
+            const existing = await ImageCreditTransaction.findOne({
+              userId,
+              idempotencyKey: cleanKey
+            });
+            if (existing) {
+              const { usageDoc: curU, subscriptionDoc: curS, period: curP } =
+                await this._ensureCycleAndSubscription(userId);
+              return {
+                reserved: existing.status === CREDIT_TRANSACTION_STATUSES.RESERVED,
+                deduplicated: true,
+                reservation: existing,
+                balance: buildCreditBalanceSnapshot({ usageDoc: curU, subscriptionDoc: curS, period: curP })
+              };
+            }
+          }
+          throw err;
+        }
+      });
     });
   }
 
   /**
-   * Confirm a reserved image-credit hold (supports full OR partial image success).
-   * Included credits stay consumed before purchased credits; any unconfirmed remainder
-   * is released back to its originating pool and logged as a refund.
+   * Recoverably confirm a reserved image-credit hold (supports full or partial image success).
+   * Included credits stay consumed before purchased credits; unused remainder is refunded.
    */
   async confirmReservation({
     reservationId,
+    userId: expectedUserId = null,
     confirmedAmount = null,
     idempotencyKey = null,
     reason = 'Confirm consumed image credits',
@@ -663,18 +1193,23 @@ export class ImageCreditService {
     }
 
     const resRecord = await ImageCreditTransaction.findById(reservationId);
-    if (!resRecord || resRecord.transactionType !== CREDIT_TRANSACTION_TYPES.RESERVATION) {
+    if (
+      !resRecord ||
+      resRecord.transactionType !== CREDIT_TRANSACTION_TYPES.RESERVATION ||
+      (expectedUserId && String(resRecord.userId) !== String(expectedUserId))
+    ) {
       throw createCreditError('Credit reservation not found.', 'RESERVATION_NOT_FOUND', 404);
     }
 
     const userId = resRecord.userId;
-    const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim()
-      ? idempotencyKey.trim()
-      : null;
+    const cleanKey = normalizeIdempotencyKey(idempotencyKey);
 
     return withUserCreditLock(userId, async () => {
       if (cleanKey) {
-        const existingConfirm = await ImageCreditTransaction.findOne({ idempotencyKey: cleanKey });
+        const existingConfirm = await ImageCreditTransaction.findOne({
+          userId,
+          idempotencyKey: cleanKey
+        });
         if (existingConfirm) {
           const latestRes = await ImageCreditTransaction.findById(reservationId);
           const { usageDoc, subscriptionDoc, period } =
@@ -690,6 +1225,27 @@ export class ImageCreditService {
       }
 
       const freshRes = await ImageCreditTransaction.findById(reservationId);
+
+      // Resume interrupted confirming/releasing crash state cleanly
+      if (
+        freshRes.status === CREDIT_TRANSACTION_STATUSES.CONFIRMING ||
+        freshRes.status === CREDIT_TRANSACTION_STATUSES.RELEASING
+      ) {
+        const resumed = await runWithOptionalTransaction(async (session) =>
+          this._settleClaimedReservation(freshRes, { reason, cleanKey, metadata, session })
+        );
+        return {
+          confirmed: resumed.reservation?.status !== CREDIT_TRANSACTION_STATUSES.RELEASED,
+          deduplicated: false,
+          recovered: true,
+          reservation: resumed.reservation,
+          deductionTransaction: resumed.deductionTransaction,
+          partialRefundTransaction:
+            resumed.reservation?.releasedAmount > 0 ? resumed.refundTransaction : null,
+          balance: resumed.balance
+        };
+      }
+
       if (freshRes.status !== CREDIT_TRANSACTION_STATUSES.RESERVED) {
         const { usageDoc, subscriptionDoc, period } =
           await this._ensureCycleAndSubscription(userId);
@@ -719,6 +1275,7 @@ export class ImageCreditService {
       if (finalConfirmed === 0) {
         return this.releaseReservation({
           reservationId,
+          userId,
           idempotencyKey: cleanKey,
           reason: reason || 'Zero images generated; released full reservation',
           metadata
@@ -732,158 +1289,87 @@ export class ImageCreditService {
       const relPurchased = freshRes.purchasedAmount - usePurchased;
       const releasedAmount = relIncluded + relPurchased;
 
-      const targetStatus =
-        releasedAmount > 0
-          ? CREDIT_TRANSACTION_STATUSES.PARTIALLY_CONFIRMED
-          : CREDIT_TRANSACTION_STATUSES.CONFIRMED;
+      return runWithOptionalTransaction(async (session) => {
+        const claimed = await ImageCreditTransaction.findOneAndUpdate(
+          {
+            _id: freshRes._id,
+            transactionType: CREDIT_TRANSACTION_TYPES.RESERVATION,
+            status: CREDIT_TRANSACTION_STATUSES.RESERVED
+          },
+          {
+            $set: {
+              status: CREDIT_TRANSACTION_STATUSES.CONFIRMING,
+              confirmedAmount: finalConfirmed,
+              confirmedIncludedAmount: useIncluded,
+              confirmedPurchasedAmount: usePurchased,
+              releasedAmount,
+              releasedIncludedAmount: relIncluded,
+              releasedPurchasedAmount: relPurchased,
+              includedSettled: freshRes.includedAmount === 0,
+              purchasedSettled: freshRes.purchasedAmount === 0
+            }
+          },
+          { returnDocument: 'after', ...optSession(session) }
+        );
 
-      const claimed = await ImageCreditTransaction.findOneAndUpdate(
-        {
-          _id: freshRes._id,
-          transactionType: CREDIT_TRANSACTION_TYPES.RESERVATION,
-          status: CREDIT_TRANSACTION_STATUSES.RESERVED
-        },
-        {
-          $set: {
-            status: targetStatus,
-            confirmedAmount: finalConfirmed,
-            confirmedIncludedAmount: useIncluded,
-            confirmedPurchasedAmount: usePurchased,
-            releasedAmount,
-            releasedIncludedAmount: relIncluded,
-            releasedPurchasedAmount: relPurchased
+        if (!claimed) {
+          const latestRes = await ImageCreditTransaction.findById(reservationId, null, optSession(session));
+          if (latestRes?.status === CREDIT_TRANSACTION_STATUSES.CONFIRMING) {
+            const resumed = await this._settleClaimedReservation(latestRes, {
+              reason,
+              cleanKey,
+              metadata,
+              session
+            });
+            return {
+              confirmed: true,
+              deduplicated: false,
+              recovered: true,
+              reservation: resumed.reservation,
+              deductionTransaction: resumed.deductionTransaction,
+              partialRefundTransaction:
+                resumed.reservation?.releasedAmount > 0 ? resumed.refundTransaction : null,
+              balance: resumed.balance
+            };
           }
-        },
-        { returnDocument: 'after' }
-      );
+          const { usageDoc, subscriptionDoc, period } =
+            await this._ensureCycleAndSubscription(userId);
+          return {
+            confirmed:
+              latestRes?.status === CREDIT_TRANSACTION_STATUSES.CONFIRMED ||
+              latestRes?.status === CREDIT_TRANSACTION_STATUSES.PARTIALLY_CONFIRMED,
+            deduplicated: true,
+            reservation: latestRes,
+            balance: buildCreditBalanceSnapshot({ usageDoc, subscriptionDoc, period })
+          };
+        }
 
-      if (!claimed) {
-        const latestRes = await ImageCreditTransaction.findById(reservationId);
-        const { usageDoc, subscriptionDoc, period } =
-          await this._ensureCycleAndSubscription(userId);
-        return {
-          confirmed:
-            latestRes?.status === CREDIT_TRANSACTION_STATUSES.CONFIRMED ||
-            latestRes?.status === CREDIT_TRANSACTION_STATUSES.PARTIALLY_CONFIRMED,
-          deduplicated: true,
-          reservation: latestRes,
-          balance: buildCreditBalanceSnapshot({ usageDoc, subscriptionDoc, period })
-        };
-      }
-
-      const { usageDoc, subscriptionDoc, period } =
-        await this._ensureCycleAndSubscription(userId);
-      let updatedUsage = usageDoc;
-      let updatedSub = subscriptionDoc;
-
-      if (freshRes.includedAmount > 0) {
-        updatedUsage = await UserUsage.findOneAndUpdate(
-          {
-            _id: freshRes.usageId || usageDoc._id,
-            includedImageCreditsReserved: { $gte: freshRes.includedAmount }
-          },
-          {
-            $inc: {
-              includedImageCreditsReserved: -freshRes.includedAmount,
-              includedImageCreditsUsed: useIncluded
-            }
-          },
-          { returnDocument: 'after' }
-        );
-      }
-
-      if (freshRes.purchasedAmount > 0) {
-        updatedSub = await Subscription.findOneAndUpdate(
-          {
-            _id: freshRes.subscriptionId || subscriptionDoc._id,
-            purchasedImageCreditsReserved: { $gte: freshRes.purchasedAmount },
-            purchasedImageCredits: { $gte: usePurchased }
-          },
-          {
-            $inc: {
-              purchasedImageCreditsReserved: -freshRes.purchasedAmount,
-              purchasedImageCredits: -usePurchased
-            }
-          },
-          { returnDocument: 'after' }
-        );
-      }
-
-      const postSnap = buildCreditBalanceSnapshot({
-        usageDoc: updatedUsage || usageDoc,
-        subscriptionDoc: updatedSub || subscriptionDoc,
-        period
-      });
-
-      const deductionTx = await ImageCreditTransaction.create({
-        userId,
-        websiteId: claimed.websiteId || null,
-        subscriptionId: (updatedSub || subscriptionDoc)._id,
-        usageId: (updatedUsage || usageDoc)._id,
-        parentTransactionId: claimed._id,
-        transactionType: CREDIT_TRANSACTION_TYPES.DEDUCTION,
-        creditPool: resolvePoolLabel(useIncluded, usePurchased),
-        status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
-        amount: finalConfirmed,
-        includedAmount: useIncluded,
-        purchasedAmount: usePurchased,
-        confirmedAmount: finalConfirmed,
-        includedDelta: -useIncluded,
-        purchasedDelta: -usePurchased,
-        includedRemainingAfter: postSnap.included.remaining,
-        purchasedRemainingAfter: postSnap.purchased.remaining,
-        totalRemainingAfter: postSnap.totalRemaining,
-        idempotencyKey: cleanKey,
-        reason,
-        metadata
-      });
-
-      let partialRefundTx = null;
-      if (releasedAmount > 0) {
-        partialRefundTx = await ImageCreditTransaction.create({
-          userId,
-          websiteId: claimed.websiteId || null,
-          subscriptionId: (updatedSub || subscriptionDoc)._id,
-          usageId: (updatedUsage || usageDoc)._id,
-          parentTransactionId: claimed._id,
-          transactionType: CREDIT_TRANSACTION_TYPES.REFUND,
-          creditPool: resolvePoolLabel(relIncluded, relPurchased),
-          status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
-          amount: releasedAmount,
-          includedAmount: relIncluded,
-          purchasedAmount: relPurchased,
-          releasedAmount,
-          includedDelta: relIncluded,
-          purchasedDelta: relPurchased,
-          includedRemainingAfter: postSnap.included.remaining,
-          purchasedRemainingAfter: postSnap.purchased.remaining,
-          totalRemainingAfter: postSnap.totalRemaining,
-          idempotencyKey: cleanKey ? `${cleanKey}:partial_refund` : null,
-          reason: `Partial unused image credits refunded (${releasedAmount} of ${claimed.amount})`,
-          metadata
-        }).catch((err) => {
-          if (err.code === 11000) return null;
-          throw err;
+        const settled = await this._settleClaimedReservation(claimed, {
+          reason,
+          cleanKey,
+          metadata,
+          session
         });
-      }
 
-      return {
-        confirmed: true,
-        deduplicated: false,
-        reservation: claimed,
-        deductionTransaction: deductionTx,
-        partialRefundTransaction: partialRefundTx,
-        balance: postSnap
-      };
+        return {
+          confirmed: true,
+          deduplicated: false,
+          reservation: settled.reservation,
+          deductionTransaction: settled.deductionTransaction,
+          partialRefundTransaction: settled.refundTransaction,
+          balance: settled.balance
+        };
+      });
     });
   }
 
   /**
-   * Release a pending reservation completely when generation fails or is aborted.
-   * Idempotent and strictly prevents negative reserved counters.
+   * Recoverably release a pending reservation completely when generation fails, times out, or is aborted.
+   * Idempotent per `(userId, idempotencyKey)` and strictly prevents negative reserved counters.
    */
   async releaseReservation({
     reservationId,
+    userId: expectedUserId = null,
     idempotencyKey = null,
     reason = 'Image generation failed or cancelled',
     metadata = {}
@@ -893,18 +1379,20 @@ export class ImageCreditService {
     }
 
     const resRecord = await ImageCreditTransaction.findById(reservationId);
-    if (!resRecord || resRecord.transactionType !== CREDIT_TRANSACTION_TYPES.RESERVATION) {
+    if (
+      !resRecord ||
+      resRecord.transactionType !== CREDIT_TRANSACTION_TYPES.RESERVATION ||
+      (expectedUserId && String(resRecord.userId) !== String(expectedUserId))
+    ) {
       throw createCreditError('Credit reservation not found.', 'RESERVATION_NOT_FOUND', 404);
     }
 
     const userId = resRecord.userId;
-    const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim()
-      ? idempotencyKey.trim()
-      : null;
+    const cleanKey = normalizeIdempotencyKey(idempotencyKey);
 
     return withUserCreditLock(userId, async () => {
       if (cleanKey) {
-        const existingRel = await ImageCreditTransaction.findOne({ idempotencyKey: cleanKey });
+        const existingRel = await ImageCreditTransaction.findOne({ userId, idempotencyKey: cleanKey });
         if (existingRel) {
           const latestRes = await ImageCreditTransaction.findById(reservationId);
           const { usageDoc, subscriptionDoc, period } =
@@ -919,104 +1407,104 @@ export class ImageCreditService {
         }
       }
 
-      const claimed = await ImageCreditTransaction.findOneAndUpdate(
-        {
-          _id: resRecord._id,
-          transactionType: CREDIT_TRANSACTION_TYPES.RESERVATION,
-          status: CREDIT_TRANSACTION_STATUSES.RESERVED
-        },
-        {
-          $set: {
-            status: CREDIT_TRANSACTION_STATUSES.RELEASED,
-            releasedAmount: resRecord.amount,
-            releasedIncludedAmount: resRecord.includedAmount,
-            releasedPurchasedAmount: resRecord.purchasedAmount
-          }
-        },
-        { returnDocument: 'after' }
-      );
+      const freshRes = await ImageCreditTransaction.findById(reservationId);
 
-      if (!claimed) {
-        const latestRes = await ImageCreditTransaction.findById(reservationId);
+      if (freshRes.status === CREDIT_TRANSACTION_STATUSES.RELEASING) {
+        const resumed = await runWithOptionalTransaction(async (session) =>
+          this._settleClaimedReservation(freshRes, { reason, cleanKey, metadata, session })
+        );
+        return {
+          released: true,
+          deduplicated: false,
+          recovered: true,
+          reservation: resumed.reservation,
+          refundTransaction: resumed.refundTransaction,
+          balance: resumed.balance
+        };
+      }
+
+      if (freshRes.status !== CREDIT_TRANSACTION_STATUSES.RESERVED) {
         const { usageDoc, subscriptionDoc, period } =
           await this._ensureCycleAndSubscription(userId);
         return {
-          released: latestRes?.status === CREDIT_TRANSACTION_STATUSES.RELEASED,
+          released: freshRes.status === CREDIT_TRANSACTION_STATUSES.RELEASED,
           deduplicated: true,
-          reservation: latestRes,
+          reservation: freshRes,
           balance: buildCreditBalanceSnapshot({ usageDoc, subscriptionDoc, period })
         };
       }
 
-      const { usageDoc, subscriptionDoc, period } =
-        await this._ensureCycleAndSubscription(userId);
-      let updatedUsage = usageDoc;
-      let updatedSub = subscriptionDoc;
-
-      if (claimed.includedAmount > 0) {
-        updatedUsage = await UserUsage.findOneAndUpdate(
+      return runWithOptionalTransaction(async (session) => {
+        const claimed = await ImageCreditTransaction.findOneAndUpdate(
           {
-            _id: claimed.usageId || usageDoc._id,
-            includedImageCreditsReserved: { $gte: claimed.includedAmount }
+            _id: freshRes._id,
+            transactionType: CREDIT_TRANSACTION_TYPES.RESERVATION,
+            status: CREDIT_TRANSACTION_STATUSES.RESERVED
           },
-          { $inc: { includedImageCreditsReserved: -claimed.includedAmount } },
-          { returnDocument: 'after' }
-        );
-      }
-
-      if (claimed.purchasedAmount > 0) {
-        updatedSub = await Subscription.findOneAndUpdate(
           {
-            _id: claimed.subscriptionId || subscriptionDoc._id,
-            purchasedImageCreditsReserved: { $gte: claimed.purchasedAmount }
+            $set: {
+              status: CREDIT_TRANSACTION_STATUSES.RELEASING,
+              releasedAmount: freshRes.amount,
+              releasedIncludedAmount: freshRes.includedAmount,
+              releasedPurchasedAmount: freshRes.purchasedAmount,
+              includedSettled: freshRes.includedAmount === 0,
+              purchasedSettled: freshRes.purchasedAmount === 0
+            }
           },
-          { $inc: { purchasedImageCreditsReserved: -claimed.purchasedAmount } },
-          { returnDocument: 'after' }
+          { returnDocument: 'after', ...optSession(session) }
         );
-      }
 
-      const postSnap = buildCreditBalanceSnapshot({
-        usageDoc: updatedUsage || usageDoc,
-        subscriptionDoc: updatedSub || subscriptionDoc,
-        period
+        if (!claimed) {
+          const latestRes = await ImageCreditTransaction.findById(reservationId, null, optSession(session));
+          if (latestRes?.status === CREDIT_TRANSACTION_STATUSES.RELEASING) {
+            const resumed = await this._settleClaimedReservation(latestRes, {
+              reason,
+              cleanKey,
+              metadata,
+              session
+            });
+            return {
+              released: true,
+              deduplicated: false,
+              recovered: true,
+              reservation: resumed.reservation,
+              refundTransaction: resumed.refundTransaction,
+              balance: resumed.balance
+            };
+          }
+          const { usageDoc, subscriptionDoc, period } =
+            await this._ensureCycleAndSubscription(userId);
+          return {
+            released: latestRes?.status === CREDIT_TRANSACTION_STATUSES.RELEASED,
+            deduplicated: true,
+            reservation: latestRes,
+            balance: buildCreditBalanceSnapshot({ usageDoc, subscriptionDoc, period })
+          };
+        }
+
+        const settled = await this._settleClaimedReservation(claimed, {
+          reason,
+          cleanKey,
+          metadata,
+          session
+        });
+
+        return {
+          released: true,
+          deduplicated: false,
+          reservation: settled.reservation,
+          refundTransaction: settled.refundTransaction,
+          balance: settled.balance
+        };
       });
-
-      const refundTx = await ImageCreditTransaction.create({
-        userId,
-        websiteId: claimed.websiteId || null,
-        subscriptionId: (updatedSub || subscriptionDoc)._id,
-        usageId: (updatedUsage || usageDoc)._id,
-        parentTransactionId: claimed._id,
-        transactionType: CREDIT_TRANSACTION_TYPES.REFUND,
-        creditPool: resolvePoolLabel(claimed.includedAmount, claimed.purchasedAmount),
-        status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
-        amount: claimed.amount,
-        includedAmount: claimed.includedAmount,
-        purchasedAmount: claimed.purchasedAmount,
-        releasedAmount: claimed.amount,
-        includedDelta: claimed.includedAmount,
-        purchasedDelta: claimed.purchasedAmount,
-        includedRemainingAfter: postSnap.included.remaining,
-        purchasedRemainingAfter: postSnap.purchased.remaining,
-        totalRemainingAfter: postSnap.totalRemaining,
-        idempotencyKey: cleanKey,
-        reason,
-        metadata
-      });
-
-      return {
-        released: true,
-        deduplicated: false,
-        reservation: claimed,
-        refundTransaction: refundTx,
-        balance: postSnap
-      };
     });
   }
 
   /**
-   * Refund credits after a confirmed deduction if a downstream step fails cleanly.
-   * Restores purchased credits first or exact source pool breakdown without ever making used < 0.
+   * Refund credits after a confirmed deduction.
+   * Always restores purchased credits regardless of cycle rollover; monthly included credits
+   * can only be refunded if they belong to the user's current active billing period (prevents
+   * misleading refund ledger entries for expired monthly allowances).
    */
   async refundConfirmedCredits({
     userId,
@@ -1034,13 +1522,11 @@ export class ImageCreditService {
       throw createCreditError('Valid sourceTransactionId is required.', 'INVALID_TRANSACTION_ID', 400);
     }
 
-    const cleanKey = typeof idempotencyKey === 'string' && idempotencyKey.trim()
-      ? idempotencyKey.trim()
-      : null;
+    const cleanKey = normalizeIdempotencyKey(idempotencyKey);
 
     return withUserCreditLock(userId, async () => {
       if (cleanKey) {
-        const existing = await ImageCreditTransaction.findOne({ idempotencyKey: cleanKey });
+        const existing = await ImageCreditTransaction.findOne({ userId, idempotencyKey: cleanKey });
         if (existing) {
           const { usageDoc, subscriptionDoc, period } =
             await this._ensureCycleAndSubscription(userId);
@@ -1062,7 +1548,11 @@ export class ImageCreditService {
         throw createCreditError('Source deduction transaction not found.', 'TRANSACTION_NOT_FOUND', 404);
       }
 
+      const { usageDoc, subscriptionDoc, period } =
+        await this._ensureCycleAndSubscription(userId);
+
       const priorRefunds = await ImageCreditTransaction.find({
+        userId,
         parentTransactionId: sourceTx._id,
         transactionType: CREDIT_TRANSACTION_TYPES.REFUND
       }).lean();
@@ -1076,9 +1566,24 @@ export class ImageCreditService {
         0
       );
 
-      const refundablePurchased = Math.max(0, (sourceTx.purchasedAmount || 0) - alreadyRefundedPurchased);
-      const refundableIncluded = Math.max(0, (sourceTx.includedAmount || 0) - alreadyRefundedIncluded);
+      const refundablePurchased = Math.max(
+        0,
+        (sourceTx.purchasedAmount || 0) - alreadyRefundedPurchased
+      );
+      const isActiveIncludedCycle =
+        !sourceTx.usageId || String(sourceTx.usageId) === String(usageDoc._id);
+      const refundableIncluded = isActiveIncludedCycle
+        ? Math.max(0, (sourceTx.includedAmount || 0) - alreadyRefundedIncluded)
+        : 0;
       const totalRefundable = refundablePurchased + refundableIncluded;
+
+      if (!isActiveIncludedCycle && refundablePurchased === 0 && (sourceTx.includedAmount || 0) > alreadyRefundedIncluded) {
+        throw createCreditError(
+          'Monthly included credits from an expired billing cycle cannot be refunded after cycle rollover.',
+          'INCLUDED_CREDIT_CYCLE_EXPIRED',
+          409
+        );
+      }
 
       const requestedRefund =
         amount === null || amount === undefined ? totalRefundable : assertPositiveInt(amount, 'amount');
@@ -1091,74 +1596,88 @@ export class ImageCreditService {
         );
       }
 
-      // Restore purchased pool first so user retains permanent purchased value
+      // Restore permanent purchased credits first
       const givePurchased = Math.min(requestedRefund, refundablePurchased);
       const giveIncluded = requestedRefund - givePurchased;
 
-      const { usageDoc, subscriptionDoc, period } =
-        await this._ensureCycleAndSubscription(userId);
-      let updatedUsage = usageDoc;
-      let updatedSub = subscriptionDoc;
+      return runWithOptionalTransaction(async (session) => {
+        let updatedUsage = usageDoc;
+        let updatedSub = subscriptionDoc;
 
-      if (givePurchased > 0) {
-        updatedSub = await Subscription.findOneAndUpdate(
-          { _id: subscriptionDoc._id },
-          { $inc: { purchasedImageCredits: givePurchased } },
-          { returnDocument: 'after' }
-        );
-      }
-
-      if (giveIncluded > 0) {
-        updatedUsage = await UserUsage.findOneAndUpdate(
-          {
-            _id: sourceTx.usageId || usageDoc._id,
-            includedImageCreditsUsed: { $gte: giveIncluded }
-          },
-          { $inc: { includedImageCreditsUsed: -giveIncluded } },
-          { returnDocument: 'after' }
-        );
-        if (!updatedUsage) {
-          // If usageDoc rolled to new billing cycle, clamp to 0 safely on old usage record
-          updatedUsage = await UserUsage.findById(sourceTx.usageId || usageDoc._id);
+        if (givePurchased > 0) {
+          updatedSub = await Subscription.findOneAndUpdate(
+            { _id: subscriptionDoc._id },
+            { $inc: { purchasedImageCredits: givePurchased } },
+            { returnDocument: 'after', ...optSession(session) }
+          );
         }
-      }
 
-      const postSnap = buildCreditBalanceSnapshot({
-        usageDoc: updatedUsage || usageDoc,
-        subscriptionDoc: updatedSub || subscriptionDoc,
-        period
+        if (giveIncluded > 0) {
+          updatedUsage = await UserUsage.findOneAndUpdate(
+            {
+              _id: usageDoc._id,
+              includedImageCreditsUsed: { $gte: giveIncluded }
+            },
+            { $inc: { includedImageCreditsUsed: -giveIncluded } },
+            { returnDocument: 'after', ...optSession(session) }
+          );
+          if (!updatedUsage) {
+            if (givePurchased > 0 && !session) {
+              await Subscription.findOneAndUpdate(
+                { _id: subscriptionDoc._id, purchasedImageCredits: { $gte: givePurchased } },
+                { $inc: { purchasedImageCredits: -givePurchased } }
+              ).catch(() => {});
+            }
+            throw createCreditError(
+              'Unable to restore monthly included image credits cleanly.',
+              'REFUND_STATE_CONFLICT',
+              409
+            );
+          }
+        }
+
+        const postSnap = buildCreditBalanceSnapshot({
+          usageDoc: updatedUsage,
+          subscriptionDoc: updatedSub,
+          period
+        });
+
+        const createdArr = await ImageCreditTransaction.create(
+          [
+            {
+              userId,
+              websiteId: sourceTx.websiteId || null,
+              subscriptionId: updatedSub._id,
+              usageId: updatedUsage._id,
+              parentTransactionId: sourceTx._id,
+              transactionType: CREDIT_TRANSACTION_TYPES.REFUND,
+              creditPool: resolvePoolLabel(giveIncluded, givePurchased),
+              status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
+              amount: requestedRefund,
+              includedAmount: giveIncluded,
+              purchasedAmount: givePurchased,
+              releasedAmount: requestedRefund,
+              includedDelta: giveIncluded,
+              purchasedDelta: givePurchased,
+              includedRemainingAfter: postSnap.included.remaining,
+              purchasedRemainingAfter: postSnap.purchased.remaining,
+              totalRemainingAfter: postSnap.totalRemaining,
+              idempotencyKey: cleanKey,
+              reason,
+              actorUserId,
+              metadata
+            }
+          ],
+          optSession(session)
+        );
+
+        return {
+          refunded: true,
+          deduplicated: false,
+          refundTransaction: createdArr[0],
+          balance: postSnap
+        };
       });
-
-      const refundTx = await ImageCreditTransaction.create({
-        userId,
-        websiteId: sourceTx.websiteId || null,
-        subscriptionId: (updatedSub || subscriptionDoc)._id,
-        usageId: (updatedUsage || usageDoc)._id,
-        parentTransactionId: sourceTx._id,
-        transactionType: CREDIT_TRANSACTION_TYPES.REFUND,
-        creditPool: resolvePoolLabel(giveIncluded, givePurchased),
-        status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
-        amount: requestedRefund,
-        includedAmount: giveIncluded,
-        purchasedAmount: givePurchased,
-        releasedAmount: requestedRefund,
-        includedDelta: giveIncluded,
-        purchasedDelta: givePurchased,
-        includedRemainingAfter: postSnap.included.remaining,
-        purchasedRemainingAfter: postSnap.purchased.remaining,
-        totalRemainingAfter: postSnap.totalRemaining,
-        idempotencyKey: cleanKey,
-        reason,
-        actorUserId,
-        metadata
-      });
-
-      return {
-        refunded: true,
-        deduplicated: false,
-        refundTransaction: refundTx,
-        balance: postSnap
-      };
     });
   }
 

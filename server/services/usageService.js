@@ -87,6 +87,7 @@ export class UsageService {
               aiEmailGenerations: 0,
               bulkEmailRecipients: 0,
               includedImageCreditsTotal: getIncludedMonthlyImageCredits(plan.id),
+              includedImageCreditsPlanBaseline: getIncludedMonthlyImageCredits(plan.id),
               includedImageCreditsUsed: 0,
               includedImageCreditsReserved: 0
             }

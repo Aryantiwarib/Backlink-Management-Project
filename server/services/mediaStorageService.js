@@ -123,7 +123,8 @@ export const mediaStorageService = {
     width = null,
     height = null,
     aiMetadata = {},
-    creditTransactionId = null
+    creditTransactionId = null,
+    reservationId = null
   }) {
     if (!userId) {
       throw createStorageError('Authentication required.', 'UNAUTHORIZED', 401);
@@ -252,6 +253,7 @@ export const mediaStorageService = {
           quality: aiMetadata.quality || null
         },
         creditTransactionId: creditTransactionId || null,
+        reservationId: reservationId || null,
         status: MEDIA_ASSET_STATUSES.READY
       });
 
@@ -268,35 +270,112 @@ export const mediaStorageService = {
   },
 
   /**
-   * Delete a media asset owned by userId from object storage and mark deleted in MongoDB.
+   * Recoverably delete a media asset owned by userId.
+   * Marks PENDING_DELETE before calling S3/R2 DeleteObject so partial failures stay
+   * retryable and never leave 'ready' DB records pointing to missing objects.
    */
   async deleteMediaAsset({ assetId, userId }) {
     if (!mongoose.Types.ObjectId.isValid(String(assetId || ''))) {
       throw createStorageError('Invalid media asset ID.', 'INVALID_ASSET_ID', 400);
     }
 
-    const asset = await MediaAsset.findOne({ _id: assetId, userId });
-    if (!asset) {
-      throw createStorageError('Media asset not found or unauthorized.', 'MEDIA_ASSET_NOT_FOUND', 404);
-    }
+    const claimed = await MediaAsset.findOneAndUpdate(
+      {
+        _id: assetId,
+        userId,
+        status: { $ne: MEDIA_ASSET_STATUSES.DELETED }
+      },
+      {
+        $set: {
+          status: MEDIA_ASSET_STATUSES.PENDING_DELETE,
+          deleteError: null
+        }
+      },
+      { returnDocument: 'after' }
+    );
 
-    if (asset.status === MEDIA_ASSET_STATUSES.DELETED) {
-      return { deleted: true, deduplicated: true, asset };
+    if (!claimed) {
+      const existing = await MediaAsset.findOne({ _id: assetId, userId });
+      if (!existing) {
+        throw createStorageError(
+          'Media asset not found or unauthorized.',
+          'MEDIA_ASSET_NOT_FOUND',
+          404
+        );
+      }
+      if (existing.status === MEDIA_ASSET_STATUSES.DELETED) {
+        return { deleted: true, deduplicated: true, asset: existing };
+      }
     }
 
     const client = getS3Client();
-    await client.send(
-      new DeleteObjectCommand({
-        Bucket: asset.bucket,
-        Key: asset.storageKey
-      })
+    let lastDeleteErr = null;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        await client.send(
+          new DeleteObjectCommand({
+            Bucket: claimed.bucket,
+            Key: claimed.storageKey
+          })
+        );
+        lastDeleteErr = null;
+        break;
+      } catch (err) {
+        lastDeleteErr = err;
+        if (attempt === 2) break;
+      }
+    }
+
+    if (lastDeleteErr) {
+      await MediaAsset.updateOne(
+        { _id: claimed._id, status: MEDIA_ASSET_STATUSES.PENDING_DELETE },
+        { $set: { deleteError: lastDeleteErr.message || 'Object storage delete failed' } }
+      ).catch(() => {});
+
+      throw createStorageError(
+        `Failed deleting object from persistent storage: ${lastDeleteErr.message}`,
+        'MEDIA_DELETE_FAILED',
+        502
+      );
+    }
+
+    const finalized = await MediaAsset.findOneAndUpdate(
+      { _id: claimed._id },
+      {
+        $set: {
+          status: MEDIA_ASSET_STATUSES.DELETED,
+          deletedAt: new Date(),
+          deleteError: null
+        }
+      },
+      { returnDocument: 'after' }
     );
 
-    asset.status = MEDIA_ASSET_STATUSES.DELETED;
-    asset.deletedAt = new Date();
-    await asset.save();
+    return { deleted: true, deduplicated: false, asset: finalized || claimed };
+  },
 
-    return { deleted: true, deduplicated: false, asset };
+  /**
+   * Retry deletion of any MediaAsset records stuck in PENDING_DELETE due to transient outages.
+   */
+  async retryPendingDeletions({ userId = null, limit = 50 } = {}) {
+    const query = {
+      status: MEDIA_ASSET_STATUSES.PENDING_DELETE,
+      ...(userId ? { userId } : {})
+    };
+    const pending = await MediaAsset.find(query).sort({ updatedAt: 1 }).limit(limit).lean();
+
+    let completed = 0;
+    let failed = 0;
+    for (const item of pending) {
+      try {
+        await this.deleteMediaAsset({ assetId: item._id, userId: item.userId });
+        completed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+
+    return { attempted: pending.length, completed, failed };
   }
 };
 

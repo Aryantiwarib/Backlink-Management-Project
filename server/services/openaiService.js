@@ -81,7 +81,7 @@ Rules & Operational Guidelines:
 /**
  * Get or initialize the OpenAI client
  */
-function getOpenAIClient() {
+function getOpenAIClient({ maxRetries = 2, timeout = undefined } = {}) {
   if (openAiClientOverride) {
     return openAiClientOverride;
   }
@@ -89,7 +89,11 @@ function getOpenAIClient() {
   if (!apiKey || apiKey === 'your_openai_api_key_here') {
     return null;
   }
-  return new OpenAI({ apiKey });
+  return new OpenAI({
+    apiKey,
+    maxRetries,
+    ...(timeout ? { timeout } : {})
+  });
 }
 
 /**
@@ -249,6 +253,94 @@ const FORMAT_TO_MIME = Object.freeze({
   webp: 'image/webp'
 });
 
+const DEFAULT_MAX_IMAGE_BATCH_SIZE = 10;
+const MAX_PROMPT_LENGTH = 4000;
+const DEFAULT_ALLOWED_IMAGE_HOST_SUFFIXES = Object.freeze([
+  'oaidalleapiprodscus.blob.core.windows.net',
+  '.blob.core.windows.net',
+  'api.openai.com',
+  '.oaiusercontent.com'
+]);
+
+export function getMaxImageBatchSize() {
+  const raw = Number.parseInt(process.env.OPENAI_MAX_IMAGE_BATCH_SIZE || '', 10);
+  if (Number.isInteger(raw) && raw >= 1 && raw <= 20) {
+    return raw;
+  }
+  return DEFAULT_MAX_IMAGE_BATCH_SIZE;
+}
+
+function isPrivateOrLoopbackHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  if (!h || h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+    const parts = h.split('.').map(Number);
+    if (
+      parts[0] === 127 ||
+      parts[0] === 10 ||
+      parts[0] === 0 ||
+      (parts[0] === 169 && parts[1] === 254) ||
+      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+      (parts[0] === 192 && parts[1] === 168)
+    ) {
+      return true;
+    }
+  }
+  return h.includes(':');
+}
+
+export function validateOpenAIImageFetchUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw createOpenAIImageError('Image download URL is missing.', 'INVALID_IMAGE_URL', 502);
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw createOpenAIImageError('Image download URL is malformed.', 'INVALID_IMAGE_URL', 502);
+  }
+
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw createOpenAIImageError(
+      'Image download URL must use HTTPS without embedded credentials.',
+      'DISALLOWED_IMAGE_URL_SCHEME',
+      502
+    );
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (isPrivateOrLoopbackHost(host)) {
+    throw createOpenAIImageError(
+      'Image download URL resolved to a disallowed private or loopback host.',
+      'DISALLOWED_IMAGE_HOST',
+      502
+    );
+  }
+
+  const extraHosts = (process.env.OPENAI_ALLOWED_IMAGE_HOSTS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const allowlist = [...DEFAULT_ALLOWED_IMAGE_HOST_SUFFIXES, ...extraHosts];
+
+  const isAllowed = allowlist.some((pattern) =>
+    pattern.startsWith('.') ? host.endsWith(pattern) : host === pattern
+  );
+
+  if (!isAllowed) {
+    throw createOpenAIImageError(
+      `Image download host '${host}' is not in the permitted OpenAI image host allowlist.`,
+      'DISALLOWED_IMAGE_HOST',
+      502
+    );
+  }
+
+  return parsed.toString();
+}
+
 function parseDimensionsFromSize(sizeStr) {
   if (typeof sizeStr !== 'string') return { width: null, height: null };
   const match = /^(\d+)x(\d+)$/.exec(sizeStr.trim());
@@ -275,8 +367,12 @@ export async function generateImageBinary({
   mockHandler = null
 }) {
   const cleanedPrompt = typeof prompt === 'string' ? prompt.trim() : '';
-  if (!cleanedPrompt) {
-    throw createOpenAIImageError('Image prompt is required.', 'INVALID_IMAGE_PROMPT', 400);
+  if (!cleanedPrompt || cleanedPrompt.length > MAX_PROMPT_LENGTH) {
+    throw createOpenAIImageError(
+      `Image prompt must be between 1 and ${MAX_PROMPT_LENGTH} characters.`,
+      'INVALID_IMAGE_PROMPT',
+      400
+    );
   }
 
   const defaults = getImageGenerationConfig();
@@ -302,7 +398,7 @@ export async function generateImageBinary({
     });
   }
 
-  const client = getOpenAIClient();
+  const client = getOpenAIClient({ maxRetries: 1, timeout: resolvedTimeout });
   if (!client) {
     throw createOpenAIImageError(
       'OpenAI API key is not configured on the backend server.',
@@ -346,8 +442,12 @@ export async function generateImageBinary({
     if (imageItem.b64_json) {
       buffer = Buffer.from(imageItem.b64_json, 'base64');
     } else if (imageItem.url) {
-      // Download ephemeral OpenAI URL strictly in-memory so only our S3/R2 copy persists
-      const downloadRes = await fetch(imageItem.url, { signal: controller.signal });
+      // Download ephemeral OpenAI URL strictly in-memory from validated HTTPS allowlist host
+      const safeImageUrl = validateOpenAIImageFetchUrl(imageItem.url);
+      const downloadRes = await fetch(safeImageUrl, {
+        signal: controller.signal,
+        redirect: 'error'
+      });
       if (!downloadRes.ok) {
         throw createOpenAIImageError(
           `Failed downloading generated image binary (HTTP ${downloadRes.status}).`,
@@ -401,7 +501,7 @@ export async function generateImageBinary({
 
 /**
  * End-to-end Phase 1 image pipeline with atomic credit reservation, persistent S3/R2 upload,
- * partial-failure credit settlement, and full rollback if zero images succeed.
+ * duplicate in-flight protection, partial-failure credit settlement, and rollback cleanup.
  */
 export async function generateAndStoreImages({
   userId,
@@ -419,6 +519,26 @@ export async function generateAndStoreImages({
     throw createOpenAIImageError('At least one image generation request is required.', 'EMPTY_REQUESTS', 400);
   }
 
+  const maxBatch = getMaxImageBatchSize();
+  if (requests.length > maxBatch) {
+    throw createOpenAIImageError(
+      `Image generation batch size (${requests.length}) exceeds maximum permitted limit (${maxBatch}).`,
+      'IMAGE_BATCH_TOO_LARGE',
+      400
+    );
+  }
+
+  for (let idx = 0; idx < requests.length; idx += 1) {
+    const p = typeof requests[idx]?.prompt === 'string' ? requests[idx].prompt.trim() : '';
+    if (!p || p.length > MAX_PROMPT_LENGTH) {
+      throw createOpenAIImageError(
+        `Request item at index ${idx} must contain a valid prompt (1-${MAX_PROMPT_LENGTH} characters).`,
+        'INVALID_IMAGE_PROMPT',
+        400
+      );
+    }
+  }
+
   // Reserve total required credits upfront (monthly included first, then purchased)
   const reservationResult = await imageCreditService.reserveCredits({
     userId,
@@ -432,36 +552,62 @@ export async function generateAndStoreImages({
     }
   });
 
-  // Return cached assets cleanly if this deduplicated key already completed
-  if (
-    reservationResult.deduplicated &&
-    ['confirmed', 'partially_confirmed'].includes(reservationResult.reservation?.status)
-  ) {
-    const deductionTx = await ImageCreditTransaction.findOne({
-      parentTransactionId: reservationResult.reservation._id,
-      transactionType: CREDIT_TRANSACTION_TYPES.DEDUCTION
-    }).lean();
+  // Duplicate idempotency key handling across all possible states (NEVER re-calls OpenAI!)
+  if (reservationResult.deduplicated) {
+    const existingStatus = reservationResult.reservation?.status;
 
-    const existingAssets = deductionTx
-      ? await MediaAsset.find({ userId, creditTransactionId: deductionTx._id }).lean()
-      : [];
+    if (['confirmed', 'partially_confirmed'].includes(existingStatus)) {
+      const deductionTx = await ImageCreditTransaction.findOne({
+        userId,
+        parentTransactionId: reservationResult.reservation._id,
+        transactionType: CREDIT_TRANSACTION_TYPES.DEDUCTION
+      }).lean();
 
-    return {
-      deduplicated: true,
-      assets: existingAssets,
-      failures: [],
-      partialSuccess: reservationResult.reservation.status === 'partially_confirmed',
-      creditsCharged: reservationResult.reservation.confirmedAmount,
-      creditsRefunded: reservationResult.reservation.releasedAmount,
-      reservation: reservationResult.reservation,
-      deductionTransaction: deductionTx,
-      balance: reservationResult.balance
-    };
+      const existingAssets = deductionTx
+        ? await MediaAsset.find({ userId, creditTransactionId: deductionTx._id }).lean()
+        : await MediaAsset.find({ userId, reservationId: reservationResult.reservation._id }).lean();
+
+      return {
+        deduplicated: true,
+        inProgress: false,
+        assets: existingAssets,
+        failures: [],
+        partialSuccess: existingStatus === 'partially_confirmed',
+        creditsCharged: reservationResult.reservation.confirmedAmount,
+        creditsRefunded: reservationResult.reservation.releasedAmount,
+        reservation: reservationResult.reservation,
+        deductionTransaction: deductionTx,
+        balance: reservationResult.balance
+      };
+    }
+
+    if (['reserved', 'confirming'].includes(existingStatus)) {
+      return {
+        deduplicated: true,
+        inProgress: true,
+        status: existingStatus,
+        assets: [],
+        failures: [],
+        partialSuccess: false,
+        creditsCharged: 0,
+        creditsRefunded: 0,
+        reservation: reservationResult.reservation,
+        balance: reservationResult.balance,
+        message: 'Image generation for this request is already in progress.'
+      };
+    }
+
+    throw createOpenAIImageError(
+      'This idempotency key corresponds to a cancelled or released reservation. Submit a new request key.',
+      'IDEMPOTENCY_KEY_RELEASED',
+      409
+    );
   }
 
   const reservationId = reservationResult.reservation._id;
   const assets = [];
   const failures = [];
+  let creditsSettled = false;
 
   try {
     for (let i = 0; i < requests.length; i += 1) {
@@ -490,6 +636,7 @@ export async function generateAndStoreImages({
           caption: reqItem.caption || '',
           width: binary.width,
           height: binary.height,
+          reservationId,
           aiMetadata: {
             generator: 'openai',
             model: binary.model,
@@ -514,9 +661,11 @@ export async function generateAndStoreImages({
     if (assets.length === 0) {
       const releaseRes = await imageCreditService.releaseReservation({
         reservationId,
+        userId,
         idempotencyKey: idempotencyKey ? `release:${idempotencyKey}` : null,
         reason: `All ${requests.length} image generation/upload attempts failed; full credits refunded.`
       });
+      creditsSettled = true;
 
       const primaryFailure = failures[0] || {};
       const err = createOpenAIImageError(
@@ -532,6 +681,7 @@ export async function generateAndStoreImages({
 
     const confirmRes = await imageCreditService.confirmReservation({
       reservationId,
+      userId,
       confirmedAmount: assets.length,
       idempotencyKey: idempotencyKey ? `confirm:${idempotencyKey}` : null,
       reason:
@@ -539,20 +689,26 @@ export async function generateAndStoreImages({
           ? `Charged ${assets.length} credit(s) for succeeded images; refunded ${failures.length} failed.`
           : `Charged ${assets.length} credit(s) for image generation.`
     });
+    creditsSettled = true;
 
     if (confirmRes.deductionTransaction?._id) {
-      const assetIds = assets.map((a) => a._id);
-      await MediaAsset.updateMany(
-        { _id: { $in: assetIds } },
-        { $set: { creditTransactionId: confirmRes.deductionTransaction._id } }
-      );
-      for (const a of assets) {
-        a.creditTransactionId = confirmRes.deductionTransaction._id;
+      try {
+        const assetIds = assets.map((a) => a._id);
+        await MediaAsset.updateMany(
+          { _id: { $in: assetIds } },
+          { $set: { creditTransactionId: confirmRes.deductionTransaction._id } }
+        );
+        for (const a of assets) {
+          a.creditTransactionId = confirmRes.deductionTransaction._id;
+        }
+      } catch (linkErr) {
+        console.warn('[OpenAIService] Non-fatal MediaAsset link warning:', linkErr.message);
       }
     }
 
     return {
       deduplicated: false,
+      inProgress: false,
       assets,
       failures,
       partialSuccess: failures.length > 0,
@@ -564,13 +720,19 @@ export async function generateAndStoreImages({
       balance: confirmRes.balance
     };
   } catch (err) {
-    // Safety net: ensure reservation never stays orphaned in 'reserved' on unexpected crash
-    if (assets.length === 0) {
+    // Rollback uploaded assets & reservation cleanly if settlement itself failed before completing
+    if (!creditsSettled) {
+      for (const uploaded of assets) {
+        await mediaStorageService
+          .deleteMediaAsset({ assetId: uploaded._id, userId })
+          .catch(() => {});
+      }
       await imageCreditService
         .releaseReservation({
           reservationId,
+          userId,
           idempotencyKey: idempotencyKey ? `release:${idempotencyKey}` : null,
-          reason: `Rollback on unexpected error: ${err.message}`
+          reason: `Rollback on unexpected settlement failure: ${err.message}`
         })
         .catch(() => {});
     }

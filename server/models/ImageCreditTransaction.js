@@ -18,6 +18,8 @@ export const CREDIT_POOLS = Object.freeze({
 
 export const CREDIT_TRANSACTION_STATUSES = Object.freeze({
   RESERVED: 'reserved',
+  CONFIRMING: 'confirming',
+  RELEASING: 'releasing',
   CONFIRMED: 'confirmed',
   PARTIALLY_CONFIRMED: 'partially_confirmed',
   RELEASED: 'released',
@@ -146,6 +148,23 @@ const imageCreditTransactionSchema = new mongoose.Schema(
       default: null,
       trim: true
     },
+    includedSettled: {
+      type: Boolean,
+      default: true
+    },
+    purchasedSettled: {
+      type: Boolean,
+      default: true
+    },
+    expiresAt: {
+      type: Date,
+      default: null,
+      index: true
+    },
+    settledAt: {
+      type: Date,
+      default: null
+    },
     reason: {
       type: String,
       default: null,
@@ -169,8 +188,9 @@ const imageCreditTransactionSchema = new mongoose.Schema(
 
 imageCreditTransactionSchema.index({ userId: 1, createdAt: -1 });
 imageCreditTransactionSchema.index({ userId: 1, status: 1, transactionType: 1 });
+imageCreditTransactionSchema.index({ status: 1, expiresAt: 1 });
 imageCreditTransactionSchema.index(
-  { idempotencyKey: 1 },
+  { userId: 1, idempotencyKey: 1 },
   {
     unique: true,
     partialFilterExpression: { idempotencyKey: { $type: 'string' } }

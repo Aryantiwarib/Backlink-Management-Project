@@ -50,6 +50,11 @@ const userUsageSchema = new mongoose.Schema(
       default: 0,
       min: [0, 'Included image credits total cannot be negative']
     },
+    includedImageCreditsPlanBaseline: {
+      type: Number,
+      default: 0,
+      min: [0, 'Included image credits plan baseline cannot be negative']
+    },
     includedImageCreditsUsed: {
       type: Number,
       default: 0,

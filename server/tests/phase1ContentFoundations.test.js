@@ -35,7 +35,9 @@ import {
   generateAndStoreImages,
   generateImageBinary,
   getImageGenerationConfig,
-  setOpenAIClientOverride
+  getMaxImageBatchSize,
+  setOpenAIClientOverride,
+  validateOpenAIImageFetchUrl
 } from '../services/openaiService.js';
 
 describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & OpenAI Images', () => {
@@ -515,5 +517,310 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
     assert.equal(capturedArgs.response_format, 'b64_json');
     assert.equal(capturedArgs.style, 'vivid');
     assert.equal(bin.buffer.toString(), 'dalle-bytes');
+  });
+
+  it('6. recovers interrupted confirming/releasing settlements and stale TTL-expired reservations without leaving stuck balances', async () => {
+    await imageCreditService.grantIncludedCredits({ userId: userA._id, amount: 3 });
+    await imageCreditService.grantPurchasedCredits({ userId: userA._id, amount: 5 });
+
+    // A) Simulate a crashed process that flipped reservation to 'confirming' before updating UserUsage/Subscription
+    const res1 = await imageCreditService.reserveCredits({
+      userId: userA._id,
+      amount: 4, // takes 3 included + 1 purchased
+      idempotencyKey: 'crash-res-1'
+    });
+    assert.equal(res1.balance.included.reserved, 3);
+    assert.equal(res1.balance.purchased.reserved, 1);
+
+    await ImageCreditTransaction.updateOne(
+      { _id: res1.reservation._id },
+      {
+        $set: {
+          status: CREDIT_TRANSACTION_STATUSES.CONFIRMING,
+          confirmedAmount: 4,
+          confirmedIncludedAmount: 3,
+          confirmedPurchasedAmount: 1,
+          releasedAmount: 0,
+          includedSettled: false,
+          purchasedSettled: false,
+          updatedAt: new Date(Date.now() - 60_000)
+        }
+      },
+      { timestamps: false }
+    );
+
+    // Recover interrupted settlement cleanly
+    const recoveryRes = await imageCreditService.recoverStaleReservations({
+      userId: userA._id,
+      stuckIntermediateAgeMs: 1000
+    });
+    assert.equal(recoveryRes.recoveredIntermediates, 1);
+
+    const settledDoc = await ImageCreditTransaction.findById(res1.reservation._id);
+    assert.equal(settledDoc.status, CREDIT_TRANSACTION_STATUSES.CONFIRMED);
+    assert.equal(settledDoc.includedSettled, true);
+    assert.equal(settledDoc.purchasedSettled, true);
+
+    const balAfterCrashRecovery = await imageCreditService.getBalance(userA._id);
+    assert.equal(balAfterCrashRecovery.included.reserved, 0);
+    assert.equal(balAfterCrashRecovery.included.used, 3);
+    assert.equal(balAfterCrashRecovery.purchased.reserved, 0);
+    assert.equal(balAfterCrashRecovery.purchased.balance, 4);
+
+    // B) Simulate stale 'reserved' TTL hold left behind by crashed worker
+    const expiredHold = await imageCreditService.reserveCredits({
+      userId: userA._id,
+      amount: 2,
+      ttlMs: 1000,
+      idempotencyKey: 'stale-hold-1'
+    });
+    await ImageCreditTransaction.updateOne(
+      { _id: expiredHold.reservation._id },
+      { $set: { expiresAt: new Date(Date.now() - 5000) } }
+    );
+
+    const balAfterAutoReclaim = await imageCreditService.getBalance(userA._id);
+    assert.equal(balAfterAutoReclaim.purchased.reserved, 0);
+    assert.equal(balAfterAutoReclaim.purchased.remaining, 4);
+
+    const staleDoc = await ImageCreditTransaction.findById(expiredHold.reservation._id);
+    assert.equal(staleDoc.status, CREDIT_TRANSACTION_STATUSES.RELEASED);
+  });
+
+  it('7. scopes idempotency keys strictly per user and returns in-progress deduplicated response when reservation is still active', async () => {
+    await imageCreditService.grantPurchasedCredits({ userId: userA._id, amount: 5 });
+    await imageCreditService.grantPurchasedCredits({ userId: userB._id, amount: 5 });
+
+    // Same idempotencyKey string used by User A and User B must succeed independently without collision
+    const rA = await imageCreditService.reserveCredits({
+      userId: userA._id,
+      amount: 2,
+      idempotencyKey: 'shared-client-key-001'
+    });
+    const rB = await imageCreditService.reserveCredits({
+      userId: userB._id,
+      amount: 3,
+      idempotencyKey: 'shared-client-key-001'
+    });
+    assert.notEqual(String(rA.reservation._id), String(rB.reservation._id));
+    assert.equal((await imageCreditService.getBalance(userA._id)).totalRemaining, 3);
+    assert.equal((await imageCreditService.getBalance(userB._id)).totalRemaining, 2);
+
+    // User B cannot confirm User A's reservationId
+    await assert.rejects(
+      () => imageCreditService.confirmReservation({ reservationId: rA.reservation._id, userId: userB._id }),
+      (err) => err.code === 'RESERVATION_NOT_FOUND'
+    );
+
+    // Duplicate concurrent generateAndStoreImages while in 'reserved' does NOT re-call OpenAI
+    let openAiCalls = 0;
+    let releaseFirstImage;
+    const firstImageGate = new Promise((resolve) => {
+      releaseFirstImage = resolve;
+    });
+
+    setOpenAIClientOverride({
+      images: {
+        generate: async () => {
+          openAiCalls += 1;
+          await firstImageGate;
+          return {
+            data: [{ b64_json: Buffer.from('img-bytes-1').toString('base64') }]
+          };
+        }
+      }
+    });
+
+    const firstPromise = generateAndStoreImages({
+      userId: userA._id,
+      idempotencyKey: 'inflight-batch-key',
+      requests: [{ prompt: 'SaaS analytics hero image', purpose: MEDIA_ASSET_PURPOSES.FEATURED_IMAGE }]
+    });
+
+    // Wait briefly until first request created its reservation and entered OpenAI call
+    await new Promise((r) => setTimeout(r, 30));
+
+    const duplicateInFlight = await generateAndStoreImages({
+      userId: userA._id,
+      idempotencyKey: 'inflight-batch-key',
+      requests: [{ prompt: 'SaaS analytics hero image', purpose: MEDIA_ASSET_PURPOSES.FEATURED_IMAGE }]
+    });
+    assert.equal(duplicateInFlight.deduplicated, true);
+    assert.equal(duplicateInFlight.inProgress, true);
+    assert.equal(duplicateInFlight.creditsCharged, 0);
+    assert.equal(openAiCalls, 1);
+
+    releaseFirstImage();
+    const firstDone = await firstPromise;
+    assert.equal(firstDone.deduplicated, false);
+    assert.equal(firstDone.assets.length, 1);
+    assert.equal(firstDone.creditsCharged, 1);
+    assert.equal(openAiCalls, 1);
+  });
+
+  it('8. rolls back uploaded S3 assets when settlement fails, updates mid-cycle plan upgrades cleanly, and rejects expired-cycle included refunds', async () => {
+    await imageCreditService.grantIncludedCredits({ userId: userA._id, amount: 2 });
+    await imageCreditService.grantPurchasedCredits({ userId: userA._id, amount: 2 });
+
+    // A) Rollback uploaded S3/MediaAsset if confirmReservation unexpectedly throws
+    setOpenAIClientOverride({
+      images: {
+        generate: async () => ({
+          data: [{ b64_json: Buffer.from('uploaded-before-confirm-fail').toString('base64') }]
+        })
+      }
+    });
+
+    const origConfirm = imageCreditService.confirmReservation.bind(imageCreditService);
+    imageCreditService.confirmReservation = async () => {
+      throw new Error('Simulated crash during credit confirmation');
+    };
+    try {
+      await assert.rejects(
+        () =>
+          generateAndStoreImages({
+            userId: userA._id,
+            idempotencyKey: 'rollback-on-confirm-crash',
+            requests: [{ prompt: 'Feature hero graphic' }]
+          }),
+        /Simulated crash during credit confirmation/
+      );
+      // Uploaded S3 object deleted cleanly AND reservation released back!
+      assert.equal(s3Objects.size, 0);
+      const readyCount = await MediaAsset.countDocuments({ userId: userA._id, status: MEDIA_ASSET_STATUSES.READY });
+      assert.equal(readyCount, 0);
+      const bal = await imageCreditService.getBalance(userA._id);
+      assert.equal(bal.totalRemaining, 4);
+      assert.equal(bal.included.reserved, 0);
+    } finally {
+      imageCreditService.confirmReservation = origConfirm;
+    }
+
+    // B) Mid-cycle upgrade increases included credits by positive delta while preserving prior bonus grants
+    process.env.IMAGE_CREDITS_FREE_MONTHLY = '5';
+    process.env.IMAGE_CREDITS_STARTER_MONTHLY = '25';
+    const freeBal = await imageCreditService.getBalance(userB._id);
+    assert.equal(freeBal.included.total, 5);
+
+    await Subscription.updateOne(
+      { userId: userB._id },
+      { $set: { plan: 'starter', status: 'active' } }
+    );
+    const starterBal = await imageCreditService.getBalance(userB._id);
+    assert.equal(starterBal.included.total, 25);
+
+    // Purchased balance persists across subscription cancellation & renewals
+    await imageCreditService.grantPurchasedCredits({ userId: userB._id, amount: 7 });
+    await Subscription.updateOne(
+      { userId: userB._id },
+      { $set: { status: 'cancelled' } }
+    );
+    const cancelledBal = await imageCreditService.getBalance(userB._id);
+    assert.equal(cancelledBal.purchased.balance, 7);
+
+    // C) Refunding monthly included credits from an expired previous cycle rejects cleanly without fake REFUND tx
+    await Subscription.updateOne({ userId: userA._id }, { $set: { status: 'active' } });
+    const dedRes = await imageCreditService.reserveCredits({ userId: userA._id, amount: 1 });
+    const dedConf = await imageCreditService.confirmReservation({ reservationId: dedRes.reservation._id });
+    const oldUsageId = dedConf.deductionTransaction.usageId;
+
+    // Roll UserUsage forward by creating a newer billing window on Subscription -> new UserUsage doc
+    const nextStart = new Date(Date.now() - 1000);
+    const nextEnd = new Date(Date.now() + 30 * 86400_000);
+    await Subscription.updateOne(
+      { userId: userA._id },
+      { $set: { currentPeriodStart: nextStart, currentPeriodEnd: nextEnd } }
+    );
+    await UserUsage.updateOne(
+      { _id: oldUsageId },
+      {
+        $set: {
+          periodStart: new Date(Date.now() - 35 * 86400_000),
+          periodEnd: new Date(Date.now() - 5 * 86400_000)
+        }
+      }
+    );
+
+    const beforeRefundCount = await ImageCreditTransaction.countDocuments({
+      userId: userA._id,
+      transactionType: CREDIT_TRANSACTION_TYPES.REFUND
+    });
+
+    await assert.rejects(
+      () =>
+        imageCreditService.refundConfirmedCredits({
+          userId: userA._id,
+          sourceTransactionId: dedConf.deductionTransaction._id
+        }),
+      (err) => err.code === 'INCLUDED_CREDIT_CYCLE_EXPIRED' && err.status === 409
+    );
+
+    const afterRefundCount = await ImageCreditTransaction.countDocuments({
+      userId: userA._id,
+      transactionType: CREDIT_TRANSACTION_TYPES.REFUND
+    });
+    assert.equal(afterRefundCount, beforeRefundCount);
+  });
+
+  it('9. validates batch limits, SSRF-safe OpenAI image URL allowlist, and recoverable PENDING_DELETE storage deletions', async () => {
+    await imageCreditService.grantPurchasedCredits({ userId: userA._id, amount: 20 });
+
+    // A) Reject oversized image batch BEFORE touching credits
+    const oversized = Array.from({ length: getMaxImageBatchSize() + 1 }, (_, i) => ({
+      prompt: `Diagram ${i + 1}`
+    }));
+    await assert.rejects(
+      () => generateAndStoreImages({ userId: userA._id, requests: oversized }),
+      (err) => err.code === 'IMAGE_BATCH_TOO_LARGE' && err.status === 400
+    );
+    assert.equal((await imageCreditService.getBalance(userA._id)).totalRemaining, 20);
+
+    // B) Validate strict HTTPS + OpenAI CDN allowlist & SSRF blocking
+    assert.throws(
+      () => validateOpenAIImageFetchUrl('http://127.0.0.1:8080/internal.png'),
+      (err) => err.code === 'DISALLOWED_IMAGE_URL_SCHEME'
+    );
+    assert.throws(
+      () => validateOpenAIImageFetchUrl('https://169.254.169.254/latest/meta-data/'),
+      (err) => err.code === 'DISALLOWED_IMAGE_HOST'
+    );
+    assert.throws(
+      () => validateOpenAIImageFetchUrl('https://evil.example.com/payload.png'),
+      (err) => err.code === 'DISALLOWED_IMAGE_HOST'
+    );
+    const allowed = validateOpenAIImageFetchUrl(
+      'https://oaidalleapiprodscus.blob.core.windows.net/private/org-1/img-abc.png'
+    );
+    assert.ok(allowed.startsWith('https://oaidalleapiprodscus.blob.core.windows.net/'));
+
+    // C) Recoverable PENDING_DELETE deletion flow
+    const asset = await mediaStorageService.uploadImageBuffer({
+      buffer: Buffer.from('delete-retry-bytes'),
+      mimeType: 'image/png',
+      userId: userA._id
+    });
+
+    // Simulate S3 delete failure -> asset remains PENDING_DELETE (never phantom READY), retry succeeds cleanly
+    setS3ClientOverride({
+      send: async () => {
+        throw new Error('Simulated S3 delete failure');
+      }
+    });
+    await assert.rejects(
+      () => mediaStorageService.deleteMediaAsset({ assetId: asset._id, userId: userA._id }),
+      (err) => err.code === 'MEDIA_DELETE_FAILED'
+    );
+
+    const midAsset = await MediaAsset.findById(asset._id);
+    assert.equal(midAsset.status, MEDIA_ASSET_STATUSES.PENDING_DELETE);
+    assert.ok(/Simulated S3 delete failure/.test(midAsset.deleteError));
+
+    installMockS3();
+    const retryRes = await mediaStorageService.retryPendingDeletions({ userId: userA._id });
+    assert.equal(retryRes.completed, 1);
+    assert.equal(retryRes.failed, 0);
+
+    const deletedAsset = await MediaAsset.findById(asset._id);
+    assert.equal(deletedAsset.status, MEDIA_ASSET_STATUSES.DELETED);
   });
 });
