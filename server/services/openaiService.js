@@ -1,5 +1,44 @@
 import OpenAI from 'openai';
 import { ASSISTANT_TOOL_DEFINITIONS, executeAssistantTool } from './assistantTools.js';
+import { imageCreditService } from './imageCreditService.js';
+import { mediaStorageService } from './mediaStorageService.js';
+import MediaAsset, { MEDIA_ASSET_PURPOSES } from '../models/MediaAsset.js';
+import ImageCreditTransaction, { CREDIT_TRANSACTION_TYPES } from '../models/ImageCreditTransaction.js';
+
+let openAiClientOverride = null;
+
+/**
+ * Allows automated tests to inject a deterministic mock OpenAI client
+ * without hitting external OpenAI endpoints. Never call in production paths.
+ */
+export function setOpenAIClientOverride(mockClient) {
+  openAiClientOverride = mockClient || null;
+}
+
+export function getImageGenerationConfig() {
+  const model = (process.env.OPENAI_IMAGE_MODEL || 'gpt-image-1').trim();
+  const size = (process.env.OPENAI_IMAGE_SIZE || '1024x1024').trim();
+  const quality = (process.env.OPENAI_IMAGE_QUALITY || 'medium').trim();
+  const rawFormat = (process.env.OPENAI_IMAGE_FORMAT || 'png').trim().toLowerCase();
+  const outputFormat = ['png', 'jpeg', 'webp'].includes(rawFormat) ? rawFormat : 'png';
+  const parsedTimeout = Number.parseInt(process.env.OPENAI_IMAGE_TIMEOUT_MS || '45000', 10);
+  const timeoutMs = Number.isInteger(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 45000;
+
+  return {
+    model,
+    size,
+    quality,
+    outputFormat,
+    timeoutMs
+  };
+}
+
+function createOpenAIImageError(message, code, status = 500) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = status;
+  return err;
+}
 
 /**
  * Build the system prompt tailored to LINKORA and the active website context
@@ -43,6 +82,9 @@ Rules & Operational Guidelines:
  * Get or initialize the OpenAI client
  */
 function getOpenAIClient() {
+  if (openAiClientOverride) {
+    return openAiClientOverride;
+  }
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey || apiKey === 'your_openai_api_key_here') {
     return null;
@@ -196,6 +238,342 @@ export async function generateAssistantResponse({ messages, context, mockHandler
       };
     }
 
+    throw err;
+  }
+}
+
+const FORMAT_TO_MIME = Object.freeze({
+  png: 'image/png',
+  jpeg: 'image/jpeg',
+  jpg: 'image/jpeg',
+  webp: 'image/webp'
+});
+
+function parseDimensionsFromSize(sizeStr) {
+  if (typeof sizeStr !== 'string') return { width: null, height: null };
+  const match = /^(\d+)x(\d+)$/.exec(sizeStr.trim());
+  if (!match) return { width: null, height: null };
+  return {
+    width: Number.parseInt(match[1], 10),
+    height: Number.parseInt(match[2], 10)
+  };
+}
+
+/**
+ * Generate a single image binary using OpenAI's official SDK (`client.images.generate`).
+ * Keeps API key strictly on the backend and returns raw Buffer + metadata so callers
+ * upload immediately to persistent storage without ever saving temporary OpenAI URLs.
+ */
+export async function generateImageBinary({
+  prompt,
+  model = null,
+  size = null,
+  quality = null,
+  outputFormat = null,
+  style = null,
+  timeoutMs = null,
+  mockHandler = null
+}) {
+  const cleanedPrompt = typeof prompt === 'string' ? prompt.trim() : '';
+  if (!cleanedPrompt) {
+    throw createOpenAIImageError('Image prompt is required.', 'INVALID_IMAGE_PROMPT', 400);
+  }
+
+  const defaults = getImageGenerationConfig();
+  const resolvedModel = (model || defaults.model).trim();
+  const resolvedSize = (size || defaults.size).trim();
+  const resolvedQuality = (quality || defaults.quality).trim();
+  const resolvedFormat = ['png', 'jpeg', 'webp'].includes(
+    String(outputFormat || defaults.outputFormat).toLowerCase()
+  )
+    ? String(outputFormat || defaults.outputFormat).toLowerCase()
+    : 'png';
+  const resolvedTimeout = Number.isInteger(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : defaults.timeoutMs;
+
+  if (mockHandler && typeof mockHandler === 'function') {
+    return mockHandler({
+      prompt: cleanedPrompt,
+      model: resolvedModel,
+      size: resolvedSize,
+      quality: resolvedQuality,
+      outputFormat: resolvedFormat
+    });
+  }
+
+  const client = getOpenAIClient();
+  if (!client) {
+    throw createOpenAIImageError(
+      'OpenAI API key is not configured on the backend server.',
+      'OPENAI_NOT_CONFIGURED',
+      503
+    );
+  }
+
+  const isGptImageModel = resolvedModel.startsWith('gpt-image');
+  const requestBody = {
+    model: resolvedModel,
+    prompt: cleanedPrompt,
+    n: 1,
+    size: resolvedSize,
+    quality: resolvedQuality,
+    ...(isGptImageModel
+      ? { output_format: resolvedFormat }
+      : {
+          response_format: 'b64_json',
+          ...(style ? { style } : {})
+        })
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('OpenAI image request timed out')), resolvedTimeout);
+
+  try {
+    const response = await client.images.generate(requestBody, {
+      signal: controller.signal,
+      timeout: resolvedTimeout
+    });
+
+    const imageItem = response?.data?.[0];
+    if (!imageItem) {
+      throw createOpenAIImageError('OpenAI returned an empty image payload.', 'EMPTY_IMAGE_RESPONSE', 502);
+    }
+
+    let buffer = null;
+    let mimeType = FORMAT_TO_MIME[resolvedFormat] || 'image/png';
+
+    if (imageItem.b64_json) {
+      buffer = Buffer.from(imageItem.b64_json, 'base64');
+    } else if (imageItem.url) {
+      // Download ephemeral OpenAI URL strictly in-memory so only our S3/R2 copy persists
+      const downloadRes = await fetch(imageItem.url, { signal: controller.signal });
+      if (!downloadRes.ok) {
+        throw createOpenAIImageError(
+          `Failed downloading generated image binary (HTTP ${downloadRes.status}).`,
+          'OPENAI_IMAGE_DOWNLOAD_FAILED',
+          502
+        );
+      }
+      const headerMime = downloadRes.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+      if (FORMAT_TO_MIME[headerMime?.split('/')[1]]) {
+        mimeType = headerMime;
+      }
+      buffer = Buffer.from(await downloadRes.arrayBuffer());
+    }
+
+    if (!buffer || buffer.length === 0) {
+      throw createOpenAIImageError('Generated image binary was empty.', 'EMPTY_IMAGE_BINARY', 502);
+    }
+
+    const { width, height } = parseDimensionsFromSize(resolvedSize);
+    return {
+      buffer,
+      mimeType,
+      width,
+      height,
+      model: resolvedModel,
+      size: resolvedSize,
+      quality: resolvedQuality,
+      prompt: cleanedPrompt,
+      revisedPrompt: imageItem.revised_prompt || null
+    };
+  } catch (err) {
+    if (err.code && err.status) throw err;
+    if (err.name === 'AbortError' || /timed out/i.test(err.message || '')) {
+      throw createOpenAIImageError('OpenAI image generation timed out.', 'OPENAI_IMAGE_TIMEOUT', 504);
+    }
+    if (err.status === 429) {
+      throw createOpenAIImageError('OpenAI image rate limit exceeded. Please retry later.', 'OPENAI_RATE_LIMIT', 429);
+    }
+    if (err.status === 401) {
+      throw createOpenAIImageError('Configured OpenAI API key is invalid.', 'OPENAI_UNAUTHORIZED', 401);
+    }
+    throw createOpenAIImageError(
+      err.message || 'OpenAI image generation failed.',
+      'OPENAI_IMAGE_FAILED',
+      err.status || 502
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * End-to-end Phase 1 image pipeline with atomic credit reservation, persistent S3/R2 upload,
+ * partial-failure credit settlement, and full rollback if zero images succeed.
+ */
+export async function generateAndStoreImages({
+  userId,
+  websiteId = null,
+  requests = [],
+  idempotencyKey = null,
+  reservationReason = 'AI image generation',
+  mockImageGenerator = null
+}) {
+  if (!userId) {
+    throw createOpenAIImageError('Authentication required.', 'UNAUTHORIZED', 401);
+  }
+
+  if (!Array.isArray(requests) || requests.length === 0) {
+    throw createOpenAIImageError('At least one image generation request is required.', 'EMPTY_REQUESTS', 400);
+  }
+
+  // Reserve total required credits upfront (monthly included first, then purchased)
+  const reservationResult = await imageCreditService.reserveCredits({
+    userId,
+    websiteId,
+    amount: requests.length,
+    idempotencyKey: idempotencyKey ? `reserve:${idempotencyKey}` : null,
+    reason: reservationReason,
+    metadata: {
+      requestedCount: requests.length,
+      purposes: requests.map((r) => r.purpose || MEDIA_ASSET_PURPOSES.GENERAL)
+    }
+  });
+
+  // Return cached assets cleanly if this deduplicated key already completed
+  if (
+    reservationResult.deduplicated &&
+    ['confirmed', 'partially_confirmed'].includes(reservationResult.reservation?.status)
+  ) {
+    const deductionTx = await ImageCreditTransaction.findOne({
+      parentTransactionId: reservationResult.reservation._id,
+      transactionType: CREDIT_TRANSACTION_TYPES.DEDUCTION
+    }).lean();
+
+    const existingAssets = deductionTx
+      ? await MediaAsset.find({ userId, creditTransactionId: deductionTx._id }).lean()
+      : [];
+
+    return {
+      deduplicated: true,
+      assets: existingAssets,
+      failures: [],
+      partialSuccess: reservationResult.reservation.status === 'partially_confirmed',
+      creditsCharged: reservationResult.reservation.confirmedAmount,
+      creditsRefunded: reservationResult.reservation.releasedAmount,
+      reservation: reservationResult.reservation,
+      deductionTransaction: deductionTx,
+      balance: reservationResult.balance
+    };
+  }
+
+  const reservationId = reservationResult.reservation._id;
+  const assets = [];
+  const failures = [];
+
+  try {
+    for (let i = 0; i < requests.length; i += 1) {
+      const reqItem = requests[i];
+      try {
+        const binary = await generateImageBinary({
+          prompt: reqItem.prompt,
+          model: reqItem.model || null,
+          size: reqItem.size || null,
+          quality: reqItem.quality || null,
+          outputFormat: reqItem.outputFormat || null,
+          style: reqItem.style || null,
+          timeoutMs: reqItem.timeoutMs || null,
+          mockHandler: mockImageGenerator
+        });
+
+        const asset = await mediaStorageService.uploadImageBuffer({
+          buffer: binary.buffer,
+          mimeType: binary.mimeType,
+          userId,
+          websiteId,
+          purpose: reqItem.purpose || MEDIA_ASSET_PURPOSES.GENERAL,
+          referenceType: reqItem.referenceType || null,
+          referenceId: reqItem.referenceId || null,
+          altText: reqItem.altText || '',
+          caption: reqItem.caption || '',
+          width: binary.width,
+          height: binary.height,
+          aiMetadata: {
+            generator: 'openai',
+            model: binary.model,
+            prompt: binary.prompt,
+            revisedPrompt: binary.revisedPrompt,
+            size: binary.size,
+            quality: binary.quality
+          }
+        });
+
+        assets.push(asset);
+      } catch (itemErr) {
+        failures.push({
+          index: i,
+          purpose: reqItem.purpose || MEDIA_ASSET_PURPOSES.GENERAL,
+          code: itemErr.code || 'IMAGE_GENERATION_FAILED',
+          message: itemErr.message
+        });
+      }
+    }
+
+    if (assets.length === 0) {
+      const releaseRes = await imageCreditService.releaseReservation({
+        reservationId,
+        idempotencyKey: idempotencyKey ? `release:${idempotencyKey}` : null,
+        reason: `All ${requests.length} image generation/upload attempts failed; full credits refunded.`
+      });
+
+      const primaryFailure = failures[0] || {};
+      const err = createOpenAIImageError(
+        primaryFailure.message || 'All image generation requests failed.',
+        primaryFailure.code || 'IMAGE_BATCH_FAILED',
+        502
+      );
+      err.failures = failures;
+      err.creditsRefunded = requests.length;
+      err.balance = releaseRes.balance;
+      throw err;
+    }
+
+    const confirmRes = await imageCreditService.confirmReservation({
+      reservationId,
+      confirmedAmount: assets.length,
+      idempotencyKey: idempotencyKey ? `confirm:${idempotencyKey}` : null,
+      reason:
+        failures.length > 0
+          ? `Charged ${assets.length} credit(s) for succeeded images; refunded ${failures.length} failed.`
+          : `Charged ${assets.length} credit(s) for image generation.`
+    });
+
+    if (confirmRes.deductionTransaction?._id) {
+      const assetIds = assets.map((a) => a._id);
+      await MediaAsset.updateMany(
+        { _id: { $in: assetIds } },
+        { $set: { creditTransactionId: confirmRes.deductionTransaction._id } }
+      );
+      for (const a of assets) {
+        a.creditTransactionId = confirmRes.deductionTransaction._id;
+      }
+    }
+
+    return {
+      deduplicated: false,
+      assets,
+      failures,
+      partialSuccess: failures.length > 0,
+      creditsCharged: assets.length,
+      creditsRefunded: failures.length,
+      reservation: confirmRes.reservation,
+      deductionTransaction: confirmRes.deductionTransaction,
+      partialRefundTransaction: confirmRes.partialRefundTransaction || null,
+      balance: confirmRes.balance
+    };
+  } catch (err) {
+    // Safety net: ensure reservation never stays orphaned in 'reserved' on unexpected crash
+    if (assets.length === 0) {
+      await imageCreditService
+        .releaseReservation({
+          reservationId,
+          idempotencyKey: idempotencyKey ? `release:${idempotencyKey}` : null,
+          reason: `Rollback on unexpected error: ${err.message}`
+        })
+        .catch(() => {});
+    }
     throw err;
   }
 }

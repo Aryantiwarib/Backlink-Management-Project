@@ -222,6 +222,17 @@ const subscriptionSchema = new mongoose.Schema(
         default: 0,
         min: 0
       }
+    },
+    // Account-level Purchased Image Credits (persist across monthly billing cycles)
+    purchasedImageCredits: {
+      type: Number,
+      default: 0,
+      min: [0, 'Purchased image credits balance cannot be negative']
+    },
+    purchasedImageCreditsReserved: {
+      type: Number,
+      default: 0,
+      min: [0, 'Purchased image credits reserved cannot be negative']
     }
   },
   {

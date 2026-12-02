@@ -16,7 +16,8 @@ import {
   isCumulativeMetric,
   isMetricAllowed,
   getPlanLimit,
-  isUnlimited
+  isUnlimited,
+  getIncludedMonthlyImageCredits
 } from '../config/plans.js';
 
 // In-memory per-user resource mutex to serialize concurrent creation operations
@@ -84,7 +85,10 @@ export class UsageService {
               backlinkRows: 0,
               competitorAnalyses: 0,
               aiEmailGenerations: 0,
-              bulkEmailRecipients: 0
+              bulkEmailRecipients: 0,
+              includedImageCreditsTotal: getIncludedMonthlyImageCredits(plan.id),
+              includedImageCreditsUsed: 0,
+              includedImageCreditsReserved: 0
             }
           },
           { upsert: true, new: true, setDefaultsOnInsert: true }

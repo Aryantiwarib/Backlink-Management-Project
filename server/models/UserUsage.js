@@ -44,6 +44,22 @@ const userUsageSchema = new mongoose.Schema(
       default: 0,
       min: [0, 'Usage counter cannot be negative']
     },
+    // Monthly Included Image Credits (scoped to current billing window; resets each period)
+    includedImageCreditsTotal: {
+      type: Number,
+      default: 0,
+      min: [0, 'Included image credits total cannot be negative']
+    },
+    includedImageCreditsUsed: {
+      type: Number,
+      default: 0,
+      min: [0, 'Included image credits used cannot be negative']
+    },
+    includedImageCreditsReserved: {
+      type: Number,
+      default: 0,
+      min: [0, 'Included image credits reserved cannot be negative']
+    },
     // Idempotency keys for atomic single-document quota refund/release deduplication
     appliedReleaseKeys: {
       type: [String],

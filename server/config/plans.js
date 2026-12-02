@@ -273,4 +273,25 @@ export function getPlanPricePaise(planKey, billingCycle) {
   };
 }
 
+/**
+ * Resolve optional environment-configured monthly included image credits for a plan.
+ * Defaults strictly to 0 unless explicitly configured via env variables so existing
+ * subscription quotas and prices remain completely untouched.
+ */
+export function getIncludedMonthlyImageCredits(planKey) {
+  const normalized = typeof planKey === 'string' ? planKey.toLowerCase().trim() : '';
+  const envMap = {
+    [PLAN_KEYS.FREE]: process.env.IMAGE_CREDITS_FREE_MONTHLY,
+    [PLAN_KEYS.STARTER]: process.env.IMAGE_CREDITS_STARTER_MONTHLY,
+    [PLAN_KEYS.GROWTH]: process.env.IMAGE_CREDITS_GROWTH_MONTHLY,
+    [PLAN_KEYS.AGENCY]: process.env.IMAGE_CREDITS_AGENCY_MONTHLY
+  };
+  const raw = envMap[normalized];
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return 0;
+  }
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
 export default PLANS;
