@@ -30,6 +30,34 @@ async function validateWebsite(websiteId, userId) {
 }
 
 /**
+ * Validate website ownership and active (non-deleting) state for write operations,
+ * responding cleanly with structured 400/404 payloads without invoking unexpected error middleware.
+ */
+async function ensureWritableWebsite(websiteId, userId, res) {
+  if (!websiteId || !mongoose.Types.ObjectId.isValid(websiteId)) {
+    res.status(400).json({
+      success: false,
+      message: 'Invalid website ID format.'
+    });
+    return null;
+  }
+
+  const website = await Website.findOne({ _id: websiteId, userId });
+  if (!website || website.isDeleting === true) {
+    res.status(404).json({
+      success: false,
+      code: website?.isDeleting ? 'WEBSITE_DELETED' : 'WEBSITE_NOT_FOUND',
+      message: website?.isDeleting
+        ? 'Website is currently being deleted.'
+        : 'Website not found or does not belong to the authenticated user.'
+    });
+    return null;
+  }
+
+  return website;
+}
+
+/**
  * GET /api/prospects/discovery/status
  */
 export async function getDiscoveryStatus(req, res, next) {
@@ -152,7 +180,8 @@ export async function saveProspect(req, res, next) {
     const userId = req.user._id;
     const websiteId = req.params?.websiteId || req.body?.websiteId;
 
-    await validateWebsite(websiteId, userId);
+    const website = await ensureWritableWebsite(websiteId, userId, res);
+    if (!website) return;
 
     const domain = normalizeDomain(req.body?.prospectDomain || req.body?.prospectUrl);
     if (!domain) {
@@ -236,8 +265,8 @@ export async function saveProspect(req, res, next) {
         throw saveErr;
       }
 
-      // Post-save fence against concurrent deleteWebsite when a new prospect was inserted
-      if (slotAcquired && result.isNew) {
+      // Post-save fence against concurrent deleteWebsite whenever a new prospect was inserted
+      if (result.isNew) {
         const parentAfterSave = await Website.findOne({
           _id: websiteId,
           userId,
@@ -248,18 +277,20 @@ export async function saveProspect(req, res, next) {
           const compDel = compId
             ? await Prospect.deleteOne({ _id: compId, userId, websiteId })
             : { deletedCount: 0 };
-          if ((compDel?.deletedCount || 0) > 0) {
-            await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1, {
-              reservationId
-            });
-          } else if (reservationId) {
-            try {
-              await usageService.commitCumulativeSlot(reservationId, {
-                userId,
-                resourceKey: 'savedProspects'
+          if (slotAcquired) {
+            if ((compDel?.deletedCount || 0) > 0) {
+              await usageService.releaseCumulativeSlot(userId, 'savedProspects', 1, {
+                reservationId
               });
-            } catch (commitErr) {
-              console.error('[ProspectController] Lease cleanup error after concurrent website deletion:', commitErr);
+            } else if (reservationId) {
+              try {
+                await usageService.commitCumulativeSlot(reservationId, {
+                  userId,
+                  resourceKey: 'savedProspects'
+                });
+              } catch (commitErr) {
+                console.error('[ProspectController] Lease cleanup error after concurrent website deletion:', commitErr);
+              }
             }
           }
           return {
@@ -342,7 +373,8 @@ export async function bulkSaveProspects(req, res, next) {
     const websiteId = req.params?.websiteId || req.body?.websiteId;
     const prospectsList = req.body?.prospectsList || req.body?.prospects;
 
-    await validateWebsite(websiteId, userId);
+    const website = await ensureWritableWebsite(websiteId, userId, res);
+    if (!website) return;
 
     const list = Array.isArray(prospectsList) ? prospectsList : [];
     if (list.length === 0) {
@@ -488,6 +520,22 @@ export async function bulkSaveProspects(req, res, next) {
           }
 
           if (newInChunk > 0) {
+            // If website was deleted mid-chunk before error, remove any partial chunk creations so zero orphans remain
+            try {
+              const parentOnErr = await Website.findOne({
+                _id: websiteId,
+                userId,
+                isDeleting: { $ne: true }
+              });
+              if (!parentOnErr || parentOnErr.isDeleting === true) {
+                await Prospect.deleteMany({
+                  userId,
+                  websiteId,
+                  prospectDomain: { $in: Array.from(newChunkDomains) }
+                });
+              }
+            } catch (_) {}
+
             // Preserve accounting for any domains in this chunk that were already written before the failure
             let alreadyPersisted = 0;
             try {

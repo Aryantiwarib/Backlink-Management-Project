@@ -15,6 +15,7 @@ import MediaAsset, {
   MEDIA_ASSET_PURPOSES,
   MEDIA_ASSET_STATUSES
 } from '../models/MediaAsset.js';
+import SchedulerLock from '../models/SchedulerLock.js';
 import {
   PLANS,
   CONSUMABLE_METRICS,
@@ -39,6 +40,12 @@ import {
   setOpenAIClientOverride,
   validateOpenAIImageFetchUrl
 } from '../services/openaiService.js';
+import {
+  isMaintenanceSchedulerRunning,
+  runMaintenanceTick,
+  startMaintenanceScheduler,
+  stopMaintenanceScheduler
+} from '../services/maintenanceScheduler.js';
 
 describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & OpenAI Images', () => {
   let mongoServer;
@@ -102,6 +109,7 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
 
   after(async () => {
     setS3ClientOverride(null);
+    await stopMaintenanceScheduler({ awaitInFlight: true });
     setOpenAIClientOverride(null);
     restoreEnv();
     await mongoose.disconnect();
@@ -139,12 +147,14 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
     installMockS3();
     setOpenAIClientOverride(null);
 
+    await stopMaintenanceScheduler({ awaitInFlight: true });
     await Promise.all([
       User.deleteMany({}),
       Subscription.deleteMany({}),
       UserUsage.deleteMany({}),
       ImageCreditTransaction.deleteMany({}),
-      MediaAsset.deleteMany({})
+      MediaAsset.deleteMany({}),
+      SchedulerLock.deleteMany({})
     ]);
 
     userA = await User.create({
@@ -822,5 +832,187 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
 
     const deletedAsset = await MediaAsset.findById(asset._id);
     assert.equal(deletedAsset.status, MEDIA_ASSET_STATUSES.DELETED);
+  });
+
+  it('10. starts/shuts down maintenanceScheduler cleanly, prevents overlapping ticks, and coordinates multi-instance locks', async () => {
+    await imageCreditService.grantPurchasedCredits({ userId: userA._id, amount: 8 });
+    const expiredRes = await imageCreditService.reserveCredits({
+      userId: userA._id,
+      amount: 3,
+      idempotencyKey: 'sched-expired-res',
+      ttlMs: 15
+    });
+    await ImageCreditTransaction.updateOne(
+      { _id: expiredRes.reservation._id },
+      { $set: { expiresAt: new Date(Date.now() - 5_000) } },
+      { timestamps: false }
+    );
+
+    const uploaded = await mediaStorageService.uploadImageBuffer({
+      buffer: Buffer.from('scheduler-delete-bytes'),
+      mimeType: 'image/png',
+      userId: userA._id
+    });
+    setS3ClientOverride({
+      send: async () => {
+        throw new Error('Transient outage');
+      }
+    });
+    await assert.rejects(() =>
+      mediaStorageService.deleteMediaAsset({ assetId: uploaded._id, userId: userA._id })
+    );
+    installMockS3();
+
+    // A) Scheduler startup, duplicate-start guard, execution, and shutdown
+    assert.equal(isMaintenanceSchedulerRunning(), false);
+    const startedFirst = startMaintenanceScheduler({
+      intervalMs: 40,
+      runOnStartup: true,
+      instanceId: 'sched-lifecycle'
+    });
+    const startedDuplicate = startMaintenanceScheduler({
+      intervalMs: 40,
+      runOnStartup: false,
+      instanceId: 'sched-lifecycle'
+    });
+    assert.equal(startedFirst, true);
+    assert.equal(startedDuplicate, false);
+    assert.equal(isMaintenanceSchedulerRunning(), true);
+
+    await new Promise((r) => setTimeout(r, 120));
+    await stopMaintenanceScheduler({ awaitInFlight: true });
+    assert.equal(isMaintenanceSchedulerRunning(), false);
+
+    const balAfterStart = await imageCreditService.getBalance(userA._id);
+    assert.equal(balAfterStart.totalRemaining, 8);
+    assert.equal(balAfterStart.purchased.reserved, 0);
+    const assetAfterStart = await MediaAsset.findById(uploaded._id);
+    assert.equal(assetAfterStart.status, MEDIA_ASSET_STATUSES.DELETED);
+
+    // B) In-process overlap prevention + cross-instance MongoDB distributed lock
+    let releaseSlowRun;
+    const slowGate = new Promise((resolve) => {
+      releaseSlowRun = resolve;
+    });
+    let enterSlowTask;
+    const enteredPromise = new Promise((resolve) => {
+      enterSlowTask = resolve;
+    });
+    let instanceBCount = 0;
+
+    const tickA = runMaintenanceTick({
+      instanceId: 'render-instance-1',
+      leaseDurationMs: 30_000,
+      creditService: {
+        recoverStaleReservations: async () => {
+          enterSlowTask();
+          await slowGate;
+          return { recoveredIntermediates: 0, releasedExpired: 0 };
+        }
+      },
+      storageService: {
+        retryPendingDeletions: async () => ({ attempted: 0, completed: 0, failed: 0 })
+      }
+    });
+
+    await enteredPromise;
+
+    const overlapSame = await runMaintenanceTick({
+      instanceId: 'render-instance-1',
+      leaseDurationMs: 30_000
+    });
+    assert.equal(overlapSame.skipped, true);
+    assert.equal(overlapSame.reason, 'in_process_overlap');
+
+    const concurrentOther = await runMaintenanceTick({
+      instanceId: 'render-instance-2',
+      leaseDurationMs: 30_000,
+      creditService: {
+        recoverStaleReservations: async () => {
+          instanceBCount += 1;
+          return { recoveredIntermediates: 0, releasedExpired: 0 };
+        }
+      },
+      storageService: {
+        retryPendingDeletions: async () => ({ attempted: 0, completed: 0, failed: 0 })
+      }
+    });
+    assert.equal(concurrentOther.skipped, true);
+    assert.equal(concurrentOther.reason, 'distributed_lock_held');
+    assert.equal(instanceBCount, 0);
+
+    releaseSlowRun();
+    const resA = await tickA;
+    assert.equal(resA.executed, true);
+    assert.equal(resA.status, 'ok');
+
+    // C) Expired lock left by a crashed instance can be reclaimed safely
+    await SchedulerLock.updateOne(
+      { lockName: 'phase1_maintenance' },
+      { $set: { ownerId: 'crashed-render-pod', lockedUntil: new Date(Date.now() - 10_000) } }
+    );
+    const takeoverRes = await runMaintenanceTick({
+      instanceId: 'render-instance-2',
+      leaseDurationMs: 30_000,
+      creditService: {
+        recoverStaleReservations: async () => ({ recoveredIntermediates: 0, releasedExpired: 0 })
+      },
+      storageService: {
+        retryPendingDeletions: async () => ({ attempted: 0, completed: 0, failed: 0 })
+      }
+    });
+    assert.equal(takeoverRes.executed, true);
+    assert.equal(takeoverRes.status, 'ok');
+  });
+
+  it('11. isolates maintenanceScheduler task failures independently and recovers on future ticks', async () => {
+    let creditAttempts = 0;
+    let storageAttempts = 0;
+
+    const partialRes = await runMaintenanceTick({
+      instanceId: 'render-isolation-1',
+      creditService: {
+        recoverStaleReservations: async () => {
+          creditAttempts += 1;
+          throw new Error('Simulated credit recovery failure');
+        }
+      },
+      storageService: {
+        retryPendingDeletions: async () => {
+          storageAttempts += 1;
+          return { attempted: 1, completed: 1, failed: 0 };
+        }
+      }
+    });
+
+    assert.equal(partialRes.executed, true);
+    assert.equal(partialRes.status, 'partial_failure');
+    assert.equal(partialRes.recoverStaleReservations.ok, false);
+    assert.match(partialRes.recoverStaleReservations.error, /Simulated credit recovery failure/);
+    assert.equal(partialRes.retryPendingDeletions.ok, true);
+    assert.equal(creditAttempts, 1);
+    assert.equal(storageAttempts, 1);
+
+    // Next tick recovers cleanly without stuck lock or overlap state
+    const nextRes = await runMaintenanceTick({
+      instanceId: 'render-isolation-1',
+      creditService: {
+        recoverStaleReservations: async () => {
+          creditAttempts += 1;
+          return { recoveredIntermediates: 1, releasedExpired: 0 };
+        }
+      },
+      storageService: {
+        retryPendingDeletions: async () => {
+          storageAttempts += 1;
+          return { attempted: 0, completed: 0, failed: 0 };
+        }
+      }
+    });
+
+    assert.equal(nextRes.executed, true);
+    assert.equal(nextRes.status, 'ok');
+    assert.equal(creditAttempts, 2);
+    assert.equal(storageAttempts, 2);
   });
 });

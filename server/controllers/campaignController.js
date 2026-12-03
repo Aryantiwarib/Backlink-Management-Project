@@ -37,7 +37,23 @@ export async function createCampaign(req, res, next) {
     const userId = req.user._id;
     const websiteId = req.params?.websiteId || req.body?.websiteId;
 
-    await validateWebsite(websiteId, userId);
+    if (!websiteId || !mongoose.Types.ObjectId.isValid(websiteId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid website ID format.'
+      });
+    }
+
+    const website = await Website.findOne({ _id: websiteId, userId });
+    if (!website || website.isDeleting === true) {
+      return res.status(404).json({
+        success: false,
+        code: website?.isDeleting ? 'WEBSITE_DELETED' : 'WEBSITE_NOT_FOUND',
+        message: website?.isDeleting
+          ? 'Website is currently being deleted.'
+          : 'Website not found or does not belong to the authenticated user.'
+      });
+    }
 
     const responsePayload = await withUserResourceLock(userId, 'campaigns', async () => {
       const slot = await usageService.acquireCumulativeSlot(userId, 'campaigns', 1);

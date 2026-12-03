@@ -652,4 +652,64 @@ describe('LINKORA — Batch 2.2: Cumulative Reservation Lease Safety & Fencing (
     assert.equal(sub2.cumulativeUsage.savedProspects, 0);
     assert.equal(await CumulativeReservation.countDocuments({ userId: u2._id }), 0);
   });
+
+  it('14. returns clean 404 responses without leaking quota or orphans when deleteWebsite finishes before write requests', async () => {
+    const { user } = await createUser('starter');
+    const site = await createSite(user._id, 'pre-deleted-race');
+    await usageService.reconcileCumulativeCounter(user._id, 'websites');
+
+    const delRes = createMockRes();
+    await deleteWebsite({ user: { _id: user._id }, params: { id: site._id.toString() } }, delRes);
+    assert.equal(delRes.getStatus(), 200);
+
+    const campRes = createMockRes();
+    await createCampaign(
+      {
+        user: { _id: user._id },
+        params: { websiteId: site._id.toString() },
+        body: { name: 'After Delete', campaignType: 'Guest Posting' }
+      },
+      campRes,
+      (err) => {
+        throw err;
+      }
+    );
+    assert.equal(campRes.getStatus(), 404);
+
+    const singleRes = createMockRes();
+    await saveProspect(
+      {
+        user: { _id: user._id },
+        params: { websiteId: site._id.toString() },
+        body: { prospectDomain: 'after-delete.com' }
+      },
+      singleRes,
+      (err) => {
+        throw err;
+      }
+    );
+    assert.equal(singleRes.getStatus(), 404);
+
+    const bulkRes = createMockRes();
+    await bulkSaveProspects(
+      {
+        user: { _id: user._id },
+        params: { websiteId: site._id.toString() },
+        body: { prospectsList: [{ prospectDomain: 'bulk-after-delete.com' }] }
+      },
+      bulkRes,
+      (err) => {
+        throw err;
+      }
+    );
+    assert.equal(bulkRes.getStatus(), 404);
+
+    assert.equal(await Campaign.countDocuments({ userId: user._id }), 0);
+    assert.equal(await Prospect.countDocuments({ userId: user._id }), 0);
+    assert.equal(await CumulativeReservation.countDocuments({ userId: user._id }), 0);
+    const sub = await Subscription.findOne({ userId: user._id });
+    assert.equal(sub.cumulativeUsage.websites, 0);
+    assert.equal(sub.cumulativeUsage.campaigns ?? 0, 0);
+    assert.equal(sub.cumulativeUsage.savedProspects ?? 0, 0);
+  });
 });

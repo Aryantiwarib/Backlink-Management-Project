@@ -7,6 +7,10 @@ import {
   startDiscountTokenScheduler,
   stopDiscountTokenScheduler
 } from './services/discountTokenScheduler.js';
+import {
+  startMaintenanceScheduler,
+  stopMaintenanceScheduler
+} from './services/maintenanceScheduler.js';
 // import 'dotenv/config';
 
 const PORT = parseInt(process.env.PORT, 10) || 5002;
@@ -16,11 +20,12 @@ const startServer = async () => {
   try {
     await connectDB();
 
-    // Start background backlink monitoring scheduler & email queue
+    // Start background backlink monitoring scheduler, email queue, and maintenance schedulers
     if (process.env.NODE_ENV !== 'test') {
       startMonitoringScheduler();
       emailQueueService.startScheduler();
       startDiscountTokenScheduler();
+      startMaintenanceScheduler();
     }
 
     const server = app.listen(PORT, '0.0.0.0', () => {
@@ -78,6 +83,7 @@ const startServer = async () => {
       console.log(`\n${signal} received: closing HTTP server and database...`);
       stopMonitoringScheduler();
       stopDiscountTokenScheduler();
+      stopMaintenanceScheduler();
       server.close(async () => {
         for (const s of secondaryServers) {
           try {
