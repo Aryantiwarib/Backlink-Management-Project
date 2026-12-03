@@ -23,6 +23,8 @@ import { AiAssistantPage } from './pages/AiAssistantPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SubscriptionPage } from './pages/SubscriptionPage';
 import { AdminDiscountTokensPage } from './pages/AdminDiscountTokensPage';
+import { KeywordResearchPage } from './pages/KeywordResearchPage';
+import { ContentPlannerPage } from './pages/ContentPlannerPage';
 import { ComingSoonPage } from './pages/ComingSoonPage';
 import { LoginPage } from './pages/LoginPage';
 import { SignupPage } from './pages/SignupPage';
@@ -54,7 +56,10 @@ function App() {
                       <Route path="outreach" element={<OutreachEmailPage />} />
                       <Route path="email-outreach" element={<OutreachEmailPage />} />
                       <Route path="marketplace" element={<ComingSoonPage />} />
-                      <Route path="content-planner" element={<ComingSoonPage />} />
+                      <Route path="keyword-research" element={<KeywordResearchPage />} />
+                      <Route path="keywords" element={<KeywordResearchPage />} />
+                      <Route path="content-planner" element={<ContentPlannerPage />} />
+                      <Route path="topic-clusters" element={<ContentPlannerPage />} />
                       <Route path="backlink-audit" element={<BacklinkMonitoringPage />} />
                       <Route path="monitoring" element={<BacklinkMonitoringPage />} />
                       <Route path="seo-tools" element={<SeoToolsPage />} />

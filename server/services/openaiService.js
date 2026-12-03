@@ -739,3 +739,142 @@ export async function generateAndStoreImages({
     throw err;
   }
 }
+
+/**
+ * Group supplied SEO keywords into semantic topic clusters using OpenAI JSON mode.
+ * Organizes only supplied keywords into primary/secondary keywords, pillar topics, and supporting articles
+ * without fabricating or altering provider metrics (volume, difficulty, CPC, competition).
+ */
+export async function generateKeywordClustersWithAI({
+  websiteDomain = '',
+  websiteName = '',
+  keywords = [],
+  targetClusterCount = null,
+  mockHandler = null
+}) {
+  if (!Array.isArray(keywords) || keywords.length < 2) {
+    throw createOpenAIImageError(
+      'At least 2 keywords are required for AI topic clustering.',
+      'INVALID_CLUSTERING_INPUT',
+      400
+    );
+  }
+
+  const model = (process.env.OPENAI_MODEL || 'gpt-4o-mini').trim();
+  const compactKeywords = keywords.slice(0, 100).map((item) => ({
+    keyword: String(item.keyword || item).trim(),
+    ...(item.searchIntent ? { intent: item.searchIntent } : {}),
+    ...(typeof item.searchVolume === 'number' ? { searchVolume: item.searchVolume } : {}),
+    ...(typeof item.keywordDifficulty === 'number' ? { difficulty: item.keywordDifficulty } : {})
+  }));
+
+  let rawResult;
+  if (mockHandler && typeof mockHandler === 'function') {
+    rawResult = await mockHandler({
+      websiteDomain,
+      websiteName,
+      keywords: compactKeywords,
+      targetClusterCount,
+      model
+    });
+  } else {
+    const client = getOpenAIClient({ maxRetries: 1, timeout: 45000 });
+    if (!client) {
+      throw createOpenAIImageError(
+        'OpenAI API key is not configured on the backend server.',
+        'OPENAI_NOT_CONFIGURED',
+        503
+      );
+    }
+
+    const clusterGuidance =
+      Number.isInteger(targetClusterCount) && targetClusterCount > 0
+        ? `Aim for roughly ${targetClusterCount} distinct clusters where topically coherent.`
+        : 'Create the most cohesive set of clusters without over-fragmenting.';
+
+    const systemPrompt = [
+      'You are an SEO content strategist organizing keywords into topic clusters.',
+      'Strictly return a valid JSON object matching:',
+      '{"clusters":[{"name":"string","primaryKeyword":"string","secondaryKeywords":["string"],"intentSummary":"string","pillarTopic":{"title":"string","targetKeyword":"string","angle":"string"},"supportingTopics":[{"title":"string","targetKeyword":"string","searchIntent":"informational|navigational|commercial|transactional","keywords":["string"],"notes":"string"}]}]}',
+      'Rules:',
+      '1. Use ONLY keywords present in the provided list. Do NOT invent new keywords.',
+      '2. Do NOT fabricate search volumes, difficulty scores, CPC, or competition values.',
+      '3. Select the strongest broad head term in each group as primaryKeyword and assign remaining terms cleanly to secondaryKeywords.',
+      '4. Propose a clear pillarTopic and practical supportingTopics article ideas per cluster.'
+    ].join('\n');
+
+    const userPrompt = JSON.stringify({
+      websiteDomain,
+      websiteName,
+      guidance: clusterGuidance,
+      keywords: compactKeywords
+    });
+
+    try {
+      const completion = await client.chat.completions.create({
+        model,
+        response_format: { type: 'json_object' },
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt }
+        ]
+      });
+      const content = completion?.choices?.[0]?.message?.content;
+      rawResult = {
+        content,
+        model: completion?.model || model,
+        usage: completion?.usage || null
+      };
+    } catch (err) {
+      if (err?.status === 401) {
+        throw createOpenAIImageError('Configured OpenAI API key is invalid.', 'OPENAI_UNAUTHORIZED', 401);
+      }
+      if (err?.status === 429) {
+        throw createOpenAIImageError('OpenAI rate limit exceeded. Please retry shortly.', 'OPENAI_RATE_LIMIT', 429);
+      }
+      throw createOpenAIImageError(
+        err?.message || 'OpenAI keyword clustering request failed.',
+        'AI_CLUSTERING_FAILED',
+        err?.status || 502
+      );
+    }
+  }
+
+  let parsed = null;
+  if (rawResult && typeof rawResult === 'object' && Array.isArray(rawResult.clusters)) {
+    parsed = rawResult;
+  } else {
+    const rawText = typeof rawResult === 'string' ? rawResult : rawResult?.content;
+    if (typeof rawText !== 'string' || !rawText.trim()) {
+      throw createOpenAIImageError(
+        'AI clustering returned an empty response.',
+        'AI_CLUSTERING_INVALID_RESPONSE',
+        502
+      );
+    }
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw createOpenAIImageError(
+        'AI clustering returned malformed JSON.',
+        'AI_CLUSTERING_INVALID_RESPONSE',
+        502
+      );
+    }
+  }
+
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.clusters)) {
+    throw createOpenAIImageError(
+      'AI clustering response missing required "clusters" array.',
+      'AI_CLUSTERING_INVALID_RESPONSE',
+      502
+    );
+  }
+
+  return {
+    model: rawResult?.model || model,
+    clusters: parsed.clusters,
+    usage: rawResult?.usage || null
+  };
+}

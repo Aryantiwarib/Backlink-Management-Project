@@ -23,7 +23,8 @@ import {
   Mail,
   BarChart3,
   CreditCard,
-  Ticket
+  Ticket,
+  Search
 } from 'lucide-react';
 import { useDashboard } from '../context/DashboardContext';
 import { useAuth } from '../context/AuthContext';
@@ -85,6 +86,7 @@ export const Sidebar = () => {
     {
       group: 'CONTENT',
       items: [
+        { label: 'Keyword Research', path: '/keyword-research', icon: Search },
         { label: 'Content Planner', path: '/content-planner', icon: FileText }
       ]
     },
