@@ -16,7 +16,7 @@ export function setOpenAIClientOverride(mockClient) {
 }
 
 export function getImageGenerationConfig() {
-  const model = (process.env.OPENAI_IMAGE_MODEL || 'gpt-image-1').trim();
+  const model = (process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2').trim();
   const size = (process.env.OPENAI_IMAGE_SIZE || '1024x1024').trim();
   const quality = (process.env.OPENAI_IMAGE_QUALITY || 'medium').trim();
   const rawFormat = (process.env.OPENAI_IMAGE_FORMAT || 'png').trim().toLowerCase();

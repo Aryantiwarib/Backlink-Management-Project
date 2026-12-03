@@ -142,7 +142,7 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
     process.env.MEDIA_STORAGE_SECRET_ACCESS_KEY = 'mock_secret_key';
     process.env.MEDIA_PUBLIC_BASE_URL = 'https://cdn.linkora-test.io';
     process.env.OPENAI_API_KEY = 'sk-mock-test-key';
-    process.env.OPENAI_IMAGE_MODEL = 'gpt-image-1';
+    delete process.env.OPENAI_IMAGE_MODEL;
 
     installMockS3();
     setOpenAIClientOverride(null);
@@ -411,8 +411,30 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
   });
 
   it('5. orchestrates OpenAI image generation (b64 & timeout/error handling), refunds full failures, and settles partial batch failures accurately', async () => {
+    delete process.env.OPENAI_IMAGE_MODEL;
     const imgCfg = getImageGenerationConfig();
-    assert.equal(imgCfg.model, 'gpt-image-1');
+    assert.equal(imgCfg.model, 'gpt-image-2');
+
+    // Verify env-var override support
+    process.env.OPENAI_IMAGE_MODEL = 'gpt-image-2.5-sunburst';
+    assert.equal(getImageGenerationConfig().model, 'gpt-image-2.5-sunburst');
+    delete process.env.OPENAI_IMAGE_MODEL;
+
+    // Verify unset OPENAI_IMAGE_MODEL actually sends gpt-image-2 to OpenAI
+    let capturedRequestBody = null;
+    setOpenAIClientOverride({
+      images: {
+        generate: async (body) => {
+          capturedRequestBody = body;
+          return {
+            data: [{ b64_json: Buffer.from('default-model-png').toString('base64') }]
+          };
+        }
+      }
+    });
+    const probeBinary = await generateImageBinary({ prompt: 'Verify default image model' });
+    assert.equal(capturedRequestBody?.model, 'gpt-image-2');
+    assert.equal(probeBinary.model, 'gpt-image-2');
 
     // Grant 1 included + 4 purchased = 5 total credits
     await imageCreditService.grantIncludedCredits({ userId: userA._id, amount: 1 });
