@@ -417,15 +417,20 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
 
   it('5. orchestrates OpenAI image generation (b64 & timeout/error handling), refunds full failures, and settles partial batch failures accurately', async () => {
     delete process.env.OPENAI_IMAGE_MODEL;
+    delete process.env.OPENAI_IMAGE_QUALITY;
     const imgCfg = getImageGenerationConfig();
-    assert.equal(imgCfg.model, 'gpt-image-2');
+    assert.equal(imgCfg.model, 'gpt-image-2.5-flare');
+    assert.equal(imgCfg.quality, 'low');
 
     // Verify env-var override support
     process.env.OPENAI_IMAGE_MODEL = 'gpt-image-2.5-sunburst';
+    process.env.OPENAI_IMAGE_QUALITY = 'medium';
     assert.equal(getImageGenerationConfig().model, 'gpt-image-2.5-sunburst');
+    assert.equal(getImageGenerationConfig().quality, 'medium');
     delete process.env.OPENAI_IMAGE_MODEL;
+    delete process.env.OPENAI_IMAGE_QUALITY;
 
-    // Verify unset OPENAI_IMAGE_MODEL actually sends gpt-image-2 to OpenAI
+    // Verify unset env sends gpt-image-2.5-flare and quality: 'low' to OpenAI
     let capturedRequestBody = null;
     setOpenAIClientOverride({
       images: {
@@ -438,8 +443,10 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
       }
     });
     const probeBinary = await generateImageBinary({ prompt: 'Verify default image model' });
-    assert.equal(capturedRequestBody?.model, 'gpt-image-2');
-    assert.equal(probeBinary.model, 'gpt-image-2');
+    assert.equal(capturedRequestBody?.model, 'gpt-image-2.5-flare');
+    assert.equal(capturedRequestBody?.quality, 'low');
+    assert.equal(probeBinary.model, 'gpt-image-2.5-flare');
+    assert.equal(probeBinary.quality, 'low');
 
     // Grant 1 included + 4 purchased = 5 total credits
     await imageCreditService.grantIncludedCredits({ userId: userA._id, amount: 1 });

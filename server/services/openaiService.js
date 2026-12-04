@@ -15,10 +15,67 @@ export function setOpenAIClientOverride(mockClient) {
   openAiClientOverride = mockClient || null;
 }
 
+const IMAGE_TOKEN_RATES_PER_MILLION_USD = Object.freeze({
+  'gpt-image-2.5-flare': Object.freeze({ textInput: 5.0, imageInput: 8.0, imageOutput: 30.0, textOutput: 10.0 }),
+  'gpt-image-2.5-flare-2026-09-08': Object.freeze({ textInput: 5.0, imageInput: 8.0, imageOutput: 30.0, textOutput: 10.0 }),
+  'gpt-image-2.5-sunburst': Object.freeze({ textInput: 5.0, imageInput: 8.0, imageOutput: 30.0, textOutput: 10.0 }),
+  'gpt-image-2.5-sunburst-2026-09-08': Object.freeze({ textInput: 5.0, imageInput: 8.0, imageOutput: 30.0, textOutput: 10.0 })
+});
+
+export function normalizeImageUsage(rawUsage) {
+  if (!rawUsage || typeof rawUsage !== 'object') return null;
+  const toInt = (val) => (typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.trunc(val) : null);
+
+  const inputTokens = toInt(rawUsage.input_tokens ?? rawUsage.inputTokens);
+  const outputTokens = toInt(rawUsage.output_tokens ?? rawUsage.outputTokens);
+  const totalTokens = toInt(rawUsage.total_tokens ?? rawUsage.totalTokens);
+
+  const inDetails = rawUsage.input_tokens_details || rawUsage.inputTokensDetails || {};
+  const outDetails = rawUsage.output_tokens_details || rawUsage.outputTokensDetails || {};
+
+  const textInputTokens = toInt(inDetails.text_tokens ?? inDetails.textTokens) ?? inputTokens;
+  const imageInputTokens = toInt(inDetails.image_tokens ?? inDetails.imageTokens) ?? 0;
+  const imageOutputTokens = toInt(outDetails.image_tokens ?? outDetails.imageTokens) ?? outputTokens;
+  const textOutputTokens = toInt(outDetails.text_tokens ?? outDetails.textTokens) ?? 0;
+
+  if (inputTokens === null && outputTokens === null && totalTokens === null) {
+    return null;
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: totalTokens ?? ((inputTokens ?? 0) + (outputTokens ?? 0)),
+    textInputTokens,
+    imageInputTokens,
+    imageOutputTokens,
+    textOutputTokens
+  };
+}
+
+export function estimateImageGenerationCostUsd({ model, usage }) {
+  const normModel = typeof model === 'string' ? model.trim().toLowerCase() : '';
+  const rates = IMAGE_TOKEN_RATES_PER_MILLION_USD[normModel] || null;
+  const cleanUsage = normalizeImageUsage(usage);
+  if (!rates || !cleanUsage || cleanUsage.outputTokens === null || cleanUsage.inputTokens === null) {
+    return { usage: cleanUsage, estimatedCostUsd: null };
+  }
+
+  const textInCost = ((cleanUsage.textInputTokens ?? 0) * rates.textInput) / 1_000_000;
+  const imgInCost = ((cleanUsage.imageInputTokens ?? 0) * rates.imageInput) / 1_000_000;
+  const imgOutCost = ((cleanUsage.imageOutputTokens ?? 0) * rates.imageOutput) / 1_000_000;
+  const textOutCost = ((cleanUsage.textOutputTokens ?? 0) * rates.textOutput) / 1_000_000;
+
+  return {
+    usage: cleanUsage,
+    estimatedCostUsd: Number((textInCost + imgInCost + imgOutCost + textOutCost).toFixed(6))
+  };
+}
+
 export function getImageGenerationConfig() {
-  const model = (process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2').trim();
+  const model = (process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2.5-flare').trim();
   const size = (process.env.OPENAI_IMAGE_SIZE || '1024x1024').trim();
-  const quality = (process.env.OPENAI_IMAGE_QUALITY || 'medium').trim();
+  const quality = (process.env.OPENAI_IMAGE_QUALITY || 'low').trim();
   const rawFormat = (process.env.OPENAI_IMAGE_FORMAT || 'png').trim().toLowerCase();
   const outputFormat = ['png', 'jpeg', 'webp'].includes(rawFormat) ? rawFormat : 'png';
   const parsedTimeout = Number.parseInt(process.env.OPENAI_IMAGE_TIMEOUT_MS || '45000', 10);
@@ -467,6 +524,11 @@ export async function generateImageBinary({
     }
 
     const { width, height } = parseDimensionsFromSize(resolvedSize);
+    const { usage: normalizedUsage, estimatedCostUsd } = estimateImageGenerationCostUsd({
+      model: resolvedModel,
+      usage: response?.usage || null
+    });
+
     return {
       buffer,
       mimeType,
@@ -476,7 +538,9 @@ export async function generateImageBinary({
       size: resolvedSize,
       quality: resolvedQuality,
       prompt: cleanedPrompt,
-      revisedPrompt: imageItem.revised_prompt || null
+      revisedPrompt: imageItem.revised_prompt || null,
+      usage: normalizedUsage,
+      estimatedCostUsd
     };
   } catch (err) {
     if (err.code && err.status) throw err;
@@ -488,6 +552,16 @@ export async function generateImageBinary({
     }
     if (err.status === 401) {
       throw createOpenAIImageError('Configured OpenAI API key is invalid.', 'OPENAI_UNAUTHORIZED', 401);
+    }
+    if (
+      (err.status === 400 || err.status === 404) &&
+      /model.*(not found|does not exist|unavailable|unsupported|access)|invalid.*model/i.test(err.message || '')
+    ) {
+      throw createOpenAIImageError(
+        `Configured OpenAI image model "${resolvedModel}" is unavailable on this account.`,
+        'OPENAI_IMAGE_MODEL_UNAVAILABLE',
+        err.status
+      );
     }
     throw createOpenAIImageError(
       err.message || 'OpenAI image generation failed.',
@@ -607,6 +681,7 @@ export async function generateAndStoreImages({
   const reservationId = reservationResult.reservation._id;
   const assets = [];
   const failures = [];
+  const generatedBinariesMeta = [];
   let creditsSettled = false;
 
   try {
@@ -622,6 +697,11 @@ export async function generateAndStoreImages({
           style: reqItem.style || null,
           timeoutMs: reqItem.timeoutMs || null,
           mockHandler: mockImageGenerator
+        });
+
+        const { usage: cleanUsage, estimatedCostUsd } = estimateImageGenerationCostUsd({
+          model: binary.model,
+          usage: binary.usage || null
         });
 
         const asset = await mediaStorageService.uploadImageBuffer({
@@ -643,11 +723,20 @@ export async function generateAndStoreImages({
             prompt: binary.prompt,
             revisedPrompt: binary.revisedPrompt,
             size: binary.size,
-            quality: binary.quality
+            quality: binary.quality,
+            usage: cleanUsage,
+            estimatedCostUsd
           }
         });
 
         assets.push(asset);
+        generatedBinariesMeta.push({
+          model: binary.model,
+          quality: binary.quality,
+          size: binary.size,
+          usage: cleanUsage,
+          estimatedCostUsd
+        });
       } catch (itemErr) {
         failures.push({
           index: i,
@@ -658,12 +747,73 @@ export async function generateAndStoreImages({
       }
     }
 
+    const activeDefaults = getImageGenerationConfig();
+    const batchModel = generatedBinariesMeta[0]?.model || requests[0]?.model || activeDefaults.model;
+    const batchQuality = generatedBinariesMeta[0]?.quality || requests[0]?.quality || activeDefaults.quality;
+    const batchSize = generatedBinariesMeta[0]?.size || requests[0]?.size || activeDefaults.size;
+
+    const hasAnyUsage = generatedBinariesMeta.some((m) => Boolean(m.usage));
+    const aggregatedUsage = hasAnyUsage
+      ? generatedBinariesMeta.reduce(
+          (acc, m) => {
+            if (!m.usage) return acc;
+            acc.inputTokens += m.usage.inputTokens ?? 0;
+            acc.outputTokens += m.usage.outputTokens ?? 0;
+            acc.totalTokens += m.usage.totalTokens ?? 0;
+            acc.textInputTokens += m.usage.textInputTokens ?? 0;
+            acc.imageInputTokens += m.usage.imageInputTokens ?? 0;
+            acc.imageOutputTokens += m.usage.imageOutputTokens ?? 0;
+            acc.textOutputTokens += m.usage.textOutputTokens ?? 0;
+            return acc;
+          },
+          {
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            textInputTokens: 0,
+            imageInputTokens: 0,
+            imageOutputTokens: 0,
+            textOutputTokens: 0
+          }
+        )
+      : null;
+
+    const allHaveMeasuredCost =
+      generatedBinariesMeta.length > 0 &&
+      generatedBinariesMeta.every((m) => typeof m.estimatedCostUsd === 'number');
+    const totalEstimatedCostUsd = allHaveMeasuredCost
+      ? Number(
+          generatedBinariesMeta.reduce((sum, m) => sum + m.estimatedCostUsd, 0).toFixed(6)
+        )
+      : null;
+
+    const generationMetrics = {
+      model: batchModel,
+      quality: batchQuality,
+      size: batchSize,
+      requestedCount: requests.length,
+      generatedCount: assets.length,
+      failedCount: failures.length,
+      usage: aggregatedUsage,
+      estimatedCostUsd: totalEstimatedCostUsd
+    };
+
+    // Sanitized telemetry log (never exposes prompts, API keys, secrets, or signed URLs)
+    console.info(
+      JSON.stringify({
+        service: 'linkora-openai-image',
+        event: 'image_generation.completed',
+        ...generationMetrics
+      })
+    );
+
     if (assets.length === 0) {
       const releaseRes = await imageCreditService.releaseReservation({
         reservationId,
         userId,
         idempotencyKey: idempotencyKey ? `release:${idempotencyKey}` : null,
-        reason: `All ${requests.length} image generation/upload attempts failed; full credits refunded.`
+        reason: `All ${requests.length} image generation/upload attempts failed; full credits refunded.`,
+        metadata: { generationMetrics }
       });
       creditsSettled = true;
 
@@ -676,6 +826,7 @@ export async function generateAndStoreImages({
       err.failures = failures;
       err.creditsRefunded = requests.length;
       err.balance = releaseRes.balance;
+      err.generationMetrics = generationMetrics;
       throw err;
     }
 
@@ -687,7 +838,8 @@ export async function generateAndStoreImages({
       reason:
         failures.length > 0
           ? `Charged ${assets.length} credit(s) for succeeded images; refunded ${failures.length} failed.`
-          : `Charged ${assets.length} credit(s) for image generation.`
+          : `Charged ${assets.length} credit(s) for image generation.`,
+      metadata: { generationMetrics }
     });
     creditsSettled = true;
 
@@ -714,6 +866,7 @@ export async function generateAndStoreImages({
       partialSuccess: failures.length > 0,
       creditsCharged: assets.length,
       creditsRefunded: failures.length,
+      generationMetrics,
       reservation: confirmRes.reservation,
       deductionTransaction: confirmRes.deductionTransaction,
       partialRefundTransaction: confirmRes.partialRefundTransaction || null,

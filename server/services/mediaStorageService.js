@@ -250,7 +250,10 @@ export const mediaStorageService = {
             ? String(aiMetadata.revisedPrompt).slice(0, 4000)
             : null,
           size: aiMetadata.size || null,
-          quality: aiMetadata.quality || null
+          quality: aiMetadata.quality || null,
+          usage: aiMetadata.usage || null,
+          estimatedCostUsd:
+            typeof aiMetadata.estimatedCostUsd === 'number' ? aiMetadata.estimatedCostUsd : null
         },
         creditTransactionId: creditTransactionId || null,
         reservationId: reservationId || null,

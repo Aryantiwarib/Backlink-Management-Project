@@ -821,6 +821,7 @@ export class ArticleService {
         partialSuccess: Boolean(imageResult.partialSuccess),
         creditsCharged: imageResult.creditsCharged,
         creditsRefunded: imageResult.creditsRefunded,
+        generationMetrics: imageResult.generationMetrics || null,
         balance: imageResult.balance
       }
     };

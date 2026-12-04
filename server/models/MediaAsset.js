@@ -136,7 +136,9 @@ const mediaAssetSchema = new mongoose.Schema(
       prompt: { type: String, default: null, trim: true, maxlength: 4000 },
       revisedPrompt: { type: String, default: null, trim: true, maxlength: 4000 },
       size: { type: String, default: null, trim: true },
-      quality: { type: String, default: null, trim: true }
+      quality: { type: String, default: null, trim: true },
+      usage: { type: mongoose.Schema.Types.Mixed, default: null },
+      estimatedCostUsd: { type: Number, default: null, min: 0 }
     },
     creditTransactionId: {
       type: mongoose.Schema.Types.ObjectId,
