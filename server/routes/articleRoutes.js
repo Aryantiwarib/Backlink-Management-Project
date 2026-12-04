@@ -9,7 +9,8 @@ import {
   generateArticleImages,
   generateArticleMetadata,
   validateArticle,
-  previewArticle
+  previewArticle,
+  downloadArticlePdf
 } from '../controllers/articleController.js';
 
 const router = express.Router();
@@ -17,6 +18,7 @@ const router = express.Router();
 router.get('/credits/balance', getArticleImageCreditsBalance);
 router.post('/:websiteId/generate', generateArticle);
 router.get('/:websiteId', listArticles);
+router.get('/:websiteId/:articleId/pdf', downloadArticlePdf);
 router.get('/:websiteId/:articleId', getArticleDetails);
 router.patch('/:websiteId/:articleId', updateArticle);
 router.delete('/:websiteId/:articleId', deleteArticle);

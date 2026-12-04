@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Coins,
   CheckCircle2,
@@ -16,11 +16,23 @@ import { openRazorpayOrderCheckout } from '../../utils/razorpayCheckout';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 
+// Module-level package cache prevents redundant reloads and skeleton flicker across modal reopens
+let cachedPackagesData = null;
+let cachedGatewayStatus = null;
+
+export function resetImageCreditPackagesCacheForTests() {
+  cachedPackagesData = null;
+  cachedGatewayStatus = null;
+}
+
 const formatInr = (amount) =>
   `₹${Number(amount || 0).toLocaleString('en-IN', {
     minimumFractionDigits: Number.isInteger(Number(amount)) ? 0 : 2,
     maximumFractionDigits: 2
   })}`;
+
+const getErrorMessage = (err, fallback) =>
+  err?.response?.data?.message || err?.message || fallback;
 
 const PURCHASE_STATUS_BADGE = {
   completed: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/25',
@@ -40,17 +52,32 @@ export const BuyImageCreditsModal = ({
   const { user } = useAuth();
   const { addToast } = useToast();
 
+  // Keep latest callbacks in refs so inline parent handlers never trigger fetch loops
+  const onBalanceUpdatedRef = useRef(onBalanceUpdated);
+  const addToastRef = useRef(addToast);
+  useEffect(() => {
+    onBalanceUpdatedRef.current = onBalanceUpdated;
+  }, [onBalanceUpdated]);
+  useEffect(() => {
+    addToastRef.current = addToast;
+  }, [addToast]);
+
   const [tab, setTab] = useState(initialTab);
-  const [packages, setPackages] = useState([]);
-  const [gatewayStatus, setGatewayStatus] = useState(null);
+  const [packages, setPackages] = useState(() => cachedPackagesData || []);
+  const [gatewayStatus, setGatewayStatus] = useState(() => cachedGatewayStatus);
   const [balance, setBalance] = useState(currentBalance);
   const [history, setHistory] = useState([]);
-  const [loading, setLoading] = useState(false);
+
+  const [packagesLoading, setPackagesLoading] = useState(false);
+  const [packagesError, setPackagesError] = useState(null);
+  const [refreshingMeta, setRefreshingMeta] = useState(false);
 
   const [selectedPackage, setSelectedPackage] = useState(null);
   const [processingPackageId, setProcessingPackageId] = useState(null);
   const [reconcilingId, setReconcilingId] = useState(null);
   const [statusMessage, setStatusMessage] = useState(null);
+
+  const inFlightLoadRef = useRef(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -66,32 +93,75 @@ export const BuyImageCreditsModal = ({
     }
   }, [currentBalance]);
 
-  const loadModalData = useCallback(async () => {
+  const loadModalData = useCallback(async ({ forcePackagesRefresh = false } = {}) => {
     if (!isOpen) return;
-    setLoading(true);
-    try {
-      const [pkgRes, balRes, histRes] = await Promise.all([
-        imageCreditService.getPackages(),
-        imageCreditService.getBalance(),
-        imageCreditService.getPurchaseHistory({ page: 1, limit: 20 })
-      ]);
-      setPackages(pkgRes?.packages || []);
-      setGatewayStatus(pkgRes?.paymentGateway || null);
-      if (balRes?.balance) {
-        setBalance(balRes.balance);
-        if (onBalanceUpdated) onBalanceUpdated(balRes.balance);
-      }
-      setHistory(histRes?.purchases || []);
-    } catch (err) {
-      addToast(err.response?.data?.message || 'Unable to load image credit packages.', 'error');
-    } finally {
-      setLoading(false);
+    if (inFlightLoadRef.current) {
+      return inFlightLoadRef.current;
     }
-  }, [isOpen, addToast, onBalanceUpdated]);
+
+    const needPackagesFetch =
+      forcePackagesRefresh || !Array.isArray(cachedPackagesData) || cachedPackagesData.length === 0;
+
+    if (needPackagesFetch && (!Array.isArray(cachedPackagesData) || cachedPackagesData.length === 0)) {
+      setPackagesLoading(true);
+    } else {
+      setRefreshingMeta(true);
+    }
+    setPackagesError(null);
+
+    const task = (async () => {
+      try {
+        const packagesPromise = needPackagesFetch
+          ? imageCreditService.getPackages()
+          : Promise.resolve({
+              packages: cachedPackagesData,
+              paymentGateway: cachedGatewayStatus
+            });
+
+        const [pkgResult, balResult, histResult] = await Promise.allSettled([
+          packagesPromise,
+          imageCreditService.getBalance(),
+          imageCreditService.getPurchaseHistory({ page: 1, limit: 20 })
+        ]);
+
+        if (pkgResult.status === 'fulfilled') {
+          const list = Array.isArray(pkgResult.value?.packages) ? pkgResult.value.packages : [];
+          cachedPackagesData = list;
+          cachedGatewayStatus = pkgResult.value?.paymentGateway || null;
+          setPackages(list);
+          setGatewayStatus(cachedGatewayStatus);
+          setPackagesError(null);
+        } else {
+          const msg = getErrorMessage(pkgResult.reason, 'Unable to load image credit packages.');
+          setPackagesError(msg);
+        }
+
+        if (balResult.status === 'fulfilled' && balResult.value?.balance) {
+          setBalance(balResult.value.balance);
+          if (onBalanceUpdatedRef.current) {
+            onBalanceUpdatedRef.current(balResult.value.balance);
+          }
+        }
+
+        if (histResult.status === 'fulfilled') {
+          setHistory(histResult.value?.purchases || []);
+        }
+      } finally {
+        setPackagesLoading(false);
+        setRefreshingMeta(false);
+        inFlightLoadRef.current = null;
+      }
+    })();
+
+    inFlightLoadRef.current = task;
+    return task;
+  }, [isOpen]);
 
   useEffect(() => {
-    loadModalData();
-  }, [loadModalData]);
+    if (isOpen) {
+      loadModalData();
+    }
+  }, [isOpen, loadModalData]);
 
   const handleConfirmPurchase = async (pkg) => {
     if (!pkg) return;
@@ -128,10 +198,9 @@ export const BuyImageCreditsModal = ({
       }
 
       if (outcome?.status === 'failed') {
-        setStatusMessage(
-          outcome?.error?.description || 'Payment failed inside Razorpay Checkout.'
-        );
-        addToast(outcome?.error?.description || 'Payment failed.', 'error');
+        const failMsg = outcome?.error?.description || 'Payment failed inside Razorpay Checkout.';
+        setStatusMessage(failMsg);
+        addToastRef.current?.(failMsg, 'error');
         await loadModalData();
         return;
       }
@@ -146,13 +215,15 @@ export const BuyImageCreditsModal = ({
 
       if (verifyRes?.balance) {
         setBalance(verifyRes.balance);
-        if (onBalanceUpdated) onBalanceUpdated(verifyRes.balance);
+        if (onBalanceUpdatedRef.current) {
+          onBalanceUpdatedRef.current(verifyRes.balance);
+        }
       }
 
       if (verifyRes?.completed) {
         setSelectedPackage(null);
         setStatusMessage(null);
-        addToast(
+        addToastRef.current?.(
           `Added ${pkg.credits} purchased image credits to your account!`,
           'success'
         );
@@ -167,10 +238,9 @@ export const BuyImageCreditsModal = ({
         await loadModalData();
       }
     } catch (err) {
-      const msg =
-        err.response?.data?.message || err.message || 'Unable to complete credit purchase.';
+      const msg = getErrorMessage(err, 'Unable to complete credit purchase.');
       setStatusMessage(msg);
-      addToast(msg, 'error');
+      addToastRef.current?.(msg, 'error');
     } finally {
       setProcessingPackageId(null);
     }
@@ -182,20 +252,24 @@ export const BuyImageCreditsModal = ({
       const res = await imageCreditService.reconcilePurchase(purchaseId);
       if (res?.balance) {
         setBalance(res.balance);
-        if (onBalanceUpdated) onBalanceUpdated(res.balance);
+        if (onBalanceUpdatedRef.current) {
+          onBalanceUpdatedRef.current(res.balance);
+        }
       }
       if (res?.completed) {
-        addToast('Verified payment and updated credit balance.', 'success');
+        addToastRef.current?.('Verified payment and updated credit balance.', 'success');
       } else {
-        addToast('Checked Razorpay status — payment is not captured yet.', 'info');
+        addToastRef.current?.('Checked Razorpay status — payment is not captured yet.', 'info');
       }
       await loadModalData();
     } catch (err) {
-      addToast(err.response?.data?.message || 'Unable to check payment status.', 'error');
+      addToastRef.current?.(getErrorMessage(err, 'Unable to check payment status.'), 'error');
     } finally {
       setReconcilingId(null);
     }
   };
+
+  const showInitialSkeletons = packagesLoading && packages.length === 0 && !packagesError;
 
   return (
     <Modal
@@ -238,31 +312,39 @@ export const BuyImageCreditsModal = ({
         </div>
 
         {/* Sub-Tabs */}
-        <div className="flex items-center gap-2 border-b border-white/[0.08] pb-2.5">
-          <button
-            type="button"
-            onClick={() => setTab('buy')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-              tab === 'buy'
-                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                : 'border-white/10 text-text-secondary hover:text-text-primary'
-            }`}
-          >
-            <ShoppingBag className="w-3.5 h-3.5" />
-            Buy One-Time Packs
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('history')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-              tab === 'history'
-                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                : 'border-white/10 text-text-secondary hover:text-text-primary'
-            }`}
-          >
-            <Receipt className="w-3.5 h-3.5" />
-            Purchase History ({history.length})
-          </button>
+        <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] pb-2.5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setTab('buy')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                tab === 'buy'
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'border-white/10 text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              <ShoppingBag className="w-3.5 h-3.5" />
+              Buy One-Time Packs
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('history')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                tab === 'history'
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'border-white/10 text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              <Receipt className="w-3.5 h-3.5" />
+              Purchase History ({history.length})
+            </button>
+          </div>
+          {refreshingMeta && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-text-muted">
+              <RefreshCw className="w-3 h-3 animate-spin" />
+              Syncing balance...
+            </span>
+          )}
         </div>
 
         {statusMessage && (
@@ -293,10 +375,23 @@ export const BuyImageCreditsModal = ({
               </div>
             )}
 
-            {loading ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {packagesError && packages.length === 0 ? (
+              <div className="p-6 rounded-xl bg-rose-500/10 border border-rose-500/25 text-center space-y-3">
+                <AlertTriangle className="w-6 h-6 text-rose-400 mx-auto" />
+                <p className="text-xs text-rose-200">{packagesError}</p>
+                <button
+                  type="button"
+                  onClick={() => loadModalData({ forcePackagesRefresh: true })}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-black text-xs font-semibold"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Retry Loading Packages
+                </button>
+              </div>
+            ) : showInitialSkeletons ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" data-testid="packages-skeleton">
                 {[1, 2, 3, 4].map((n) => (
-                  <div key={n} className="h-32 rounded-xl bg-white/[0.03] animate-pulse" />
+                  <div key={n} className="h-32 rounded-xl bg-white/[0.04] border border-white/[0.06] animate-pulse" />
                 ))}
               </div>
             ) : (

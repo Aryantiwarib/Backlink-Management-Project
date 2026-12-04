@@ -113,5 +113,39 @@ export const articleService = {
       credentials: 'include'
     });
     return parseJsonResponse(res, 'Failed to build article preview');
+  },
+
+  async downloadArticlePdf(websiteId, articleId, filename = 'article.pdf') {
+    const headers = getAuthHeaders();
+    delete headers['Content-Type'];
+
+    const res = await fetch(`${API_BASE}/articles/${websiteId}/${articleId}/pdf`, {
+      method: 'GET',
+      headers,
+      credentials: 'include'
+    });
+
+    if (!res.ok) {
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      throw createApiError(data, 'Failed to download article PDF');
+    }
+
+    const blob = await res.blob();
+    const objectUrl = window.URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } finally {
+      window.URL.revokeObjectURL(objectUrl);
+    }
   }
 };

@@ -1,4 +1,6 @@
 import { articleService } from '../services/content/articleService.js';
+import { generateArticlePdfBuffer } from '../services/content/articlePdfService.js';
+import Website from '../models/Website.js';
 
 function handleArticleError(err, res, next) {
   if (err && typeof err.status === 'number' && err.status >= 400 && err.status <= 504) {
@@ -245,6 +247,43 @@ export async function previewArticle(req, res, next) {
       success: true,
       ...result
     });
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * GET /api/articles/:websiteId/:articleId/pdf
+ * Exports saved article content and attached images as a white-background multi-page PDF.
+ * Consumes 0 image credits and never modifies article data.
+ */
+export async function downloadArticlePdf(req, res, next) {
+  try {
+    const userId = req.user._id;
+    const { websiteId, articleId } = req.params;
+
+    const [article, website] = await Promise.all([
+      articleService.getArticleById({ userId, websiteId, articleId }),
+      Website.findOne({ _id: websiteId, userId }).select('domain name').lean()
+    ]);
+
+    const pdfBuffer = await generateArticlePdfBuffer({
+      article,
+      websiteDomain: website?.domain || '',
+      userId
+    });
+
+    const safeSlug =
+      String(article.slug || article.metadata?.slug || article.title || 'article')
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 80) || 'article';
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}.pdf"`);
+    res.setHeader('Content-Length', String(pdfBuffer.length));
+    return res.status(200).send(pdfBuffer);
   } catch (err) {
     return handleArticleError(err, res, next);
   }
