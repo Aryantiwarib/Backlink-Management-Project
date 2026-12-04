@@ -878,3 +878,238 @@ export async function generateKeywordClustersWithAI({
     usage: rawResult?.usage || null
   };
 }
+
+function parseStrictJsonPayload(rawResult, invalidCode = 'AI_ARTICLE_INVALID_RESPONSE') {
+  if (rawResult && typeof rawResult === 'object' && !('content' in rawResult)) {
+    return rawResult;
+  }
+  const rawText = typeof rawResult === 'string' ? rawResult : rawResult?.content;
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    throw createOpenAIImageError('AI returned an empty text response.', invalidCode, 502);
+  }
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Expected JSON object');
+    }
+    return parsed;
+  } catch {
+    throw createOpenAIImageError('AI returned malformed structured JSON.', invalidCode, 502);
+  }
+}
+
+async function runTextJsonCompletion({
+  systemPrompt,
+  userPayload,
+  timeoutMs = 60000,
+  temperature = 0.4,
+  invalidCode = 'AI_ARTICLE_INVALID_RESPONSE',
+  failedCode = 'AI_ARTICLE_GENERATION_FAILED',
+  mockHandler = null
+}) {
+  const model = (process.env.OPENAI_MODEL || 'gpt-4o-mini').trim();
+  let rawResult;
+
+  if (mockHandler && typeof mockHandler === 'function') {
+    rawResult = await mockHandler({ model, systemPrompt, userPayload });
+  } else {
+    const client = getOpenAIClient({ maxRetries: 1, timeout: timeoutMs });
+    if (!client) {
+      throw createOpenAIImageError(
+        'OpenAI API key is not configured on the backend server.',
+        'OPENAI_NOT_CONFIGURED',
+        503
+      );
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('OpenAI text request timed out')), timeoutMs);
+
+    try {
+      const completion = await client.chat.completions.create(
+        {
+          model,
+          response_format: { type: 'json_object' },
+          temperature,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: JSON.stringify(userPayload) }
+          ]
+        },
+        { signal: controller.signal, timeout: timeoutMs }
+      );
+      rawResult = {
+        content: completion?.choices?.[0]?.message?.content || '',
+        model: completion?.model || model,
+        usage: completion?.usage || null
+      };
+    } catch (err) {
+      if (err?.name === 'AbortError' || /timed out/i.test(err?.message || '')) {
+        throw createOpenAIImageError('OpenAI text generation timed out.', 'OPENAI_TIMEOUT', 504);
+      }
+      if (err?.status === 401) {
+        throw createOpenAIImageError('Configured OpenAI API key is invalid.', 'OPENAI_UNAUTHORIZED', 401);
+      }
+      if (err?.status === 429) {
+        throw createOpenAIImageError('OpenAI rate limit exceeded. Please retry later.', 'OPENAI_RATE_LIMIT', 429);
+      }
+      throw createOpenAIImageError(
+        err?.message || 'OpenAI text generation request failed.',
+        failedCode,
+        err?.status || 502
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const parsed = parseStrictJsonPayload(rawResult, invalidCode);
+  return {
+    model: rawResult?.model || model,
+    parsed,
+    usage: rawResult?.usage || null
+  };
+}
+
+/**
+ * Generate structured SEO article content using configured OPENAI_MODEL (JSON mode).
+ * Does NOT generate images or consume image credits.
+ */
+export async function generateStructuredArticleWithAI({
+  websiteDomain = '',
+  websiteName = '',
+  params = {},
+  mockHandler = null
+}) {
+  const systemPrompt = [
+    'You are an expert SEO editor writing well-structured, accurate long-form articles.',
+    'Return ONLY a valid JSON object matching this exact schema:',
+    '{"title":"string","introduction":"string","sections":[{"heading":"string","content":"string","subsections":[{"title":"string","content":"string"}]}],"conclusion":"string","faqs":[{"question":"string","answer":"string"}],"metadata":{"seoTitle":"string","metaDescription":"string","slug":"string","ogTitle":"string","ogDescription":"string","suggestedHeadings":["string"],"featuredImageAltText":"string"}}',
+    'Rules:',
+    '1. Write clear, helpful, well-formatted paragraphs in the requested tone and language.',
+    '2. Naturally include primaryKeyword and secondaryKeywords without keyword stuffing.',
+    '3. Include at least 3 substantive main sections (each with non-empty heading and content), a strong introduction, conclusion, and 3-5 FAQs.',
+    '4. Do NOT fabricate search volume, keyword difficulty scores, fake statistics, or ranking guarantees.'
+  ].join('\n');
+
+  const { model, parsed, usage } = await runTextJsonCompletion({
+    systemPrompt,
+    userPayload: {
+      websiteDomain,
+      websiteName,
+      titleOrTopic: params.title,
+      primaryKeyword: params.primaryKeyword,
+      secondaryKeywords: params.secondaryKeywords || [],
+      searchIntent: params.searchIntent || 'informational',
+      targetAudience: params.targetAudience || '',
+      tone: params.tone || 'informative',
+      language: params.language || 'en',
+      targetWordCount: params.targetWordCount || 1500,
+      additionalInstructions: params.additionalInstructions || '',
+      clusterContext: params.clusterContext || null
+    },
+    timeoutMs: 60000,
+    temperature: 0.45,
+    invalidCode: 'AI_ARTICLE_INVALID_RESPONSE',
+    failedCode: 'AI_ARTICLE_GENERATION_FAILED',
+    mockHandler
+  });
+
+  const cleanTitle = typeof parsed.title === 'string' ? parsed.title.trim() : '';
+  const cleanIntro = typeof parsed.introduction === 'string' ? parsed.introduction.trim() : '';
+  const rawSections = Array.isArray(parsed.sections) ? parsed.sections : [];
+
+  const validSections = rawSections
+    .filter((s) => s && typeof s.heading === 'string' && s.heading.trim() && typeof s.content === 'string' && s.content.trim())
+    .map((s, index) => ({
+      heading: s.heading.trim().slice(0, 240),
+      content: s.content.trim(),
+      order: index,
+      subsections: Array.isArray(s.subsections)
+        ? s.subsections
+            .filter((sub) => sub && typeof sub.title === 'string' && sub.title.trim())
+            .map((sub) => ({
+              title: sub.title.trim().slice(0, 240),
+              content: typeof sub.content === 'string' ? sub.content.trim() : ''
+            }))
+        : []
+    }));
+
+  if (!cleanTitle || validSections.length === 0) {
+    throw createOpenAIImageError(
+      'AI article generation response is missing a valid title or structured sections.',
+      'AI_ARTICLE_INVALID_RESPONSE',
+      502
+    );
+  }
+
+  const validFaqs = Array.isArray(parsed.faqs)
+    ? parsed.faqs
+        .filter((f) => f && typeof f.question === 'string' && f.question.trim())
+        .map((f) => ({
+          question: f.question.trim().slice(0, 300),
+          answer: typeof f.answer === 'string' ? f.answer.trim() : ''
+        }))
+    : [];
+
+  return {
+    model,
+    usage,
+    article: {
+      title: cleanTitle.slice(0, 240),
+      introduction: cleanIntro,
+      sections: validSections,
+      conclusion: typeof parsed.conclusion === 'string' ? parsed.conclusion.trim() : '',
+      faqs: validFaqs,
+      metadata: parsed.metadata && typeof parsed.metadata === 'object' ? parsed.metadata : {}
+    }
+  };
+}
+
+/**
+ * Generate SEO & Open Graph metadata for an existing article using OPENAI_MODEL.
+ * Never consumes image credits or invents keyword volume/difficulty scores.
+ */
+export async function generateArticleMetadataWithAI({
+  websiteDomain = '',
+  article = {},
+  mockHandler = null
+}) {
+  const systemPrompt = [
+    'You are an SEO metadata specialist.',
+    'Return ONLY a valid JSON object matching:',
+    '{"seoTitle":"string (50-60 chars ideal)","metaDescription":"string (140-160 chars ideal)","slug":"lowercase-hyphenated-slug","ogTitle":"string","ogDescription":"string","suggestedHeadings":["string"],"featuredImageAltText":"string"}',
+    'Never invent search metrics or ranking promises.'
+  ].join('\n');
+
+  const { model, parsed, usage } = await runTextJsonCompletion({
+    systemPrompt,
+    userPayload: {
+      websiteDomain,
+      title: article.title,
+      primaryKeyword: article.primaryKeyword,
+      secondaryKeywords: article.secondaryKeywords || [],
+      introduction: String(article.introduction || '').slice(0, 600),
+      sectionHeadings: (article.sections || []).map((s) => s.heading)
+    },
+    timeoutMs: 30000,
+    temperature: 0.3,
+    invalidCode: 'AI_METADATA_INVALID_RESPONSE',
+    failedCode: 'AI_METADATA_GENERATION_FAILED',
+    mockHandler
+  });
+
+  if (typeof parsed.seoTitle !== 'string' || !parsed.seoTitle.trim()) {
+    throw createOpenAIImageError(
+      'AI metadata response did not contain a valid seoTitle.',
+      'AI_METADATA_INVALID_RESPONSE',
+      502
+    );
+  }
+
+  return {
+    model,
+    usage,
+    metadata: parsed
+  };
+}

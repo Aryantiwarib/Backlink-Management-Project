@@ -87,7 +87,8 @@ export const Sidebar = () => {
       group: 'CONTENT',
       items: [
         { label: 'Keyword Research', path: '/keyword-research', icon: Search },
-        { label: 'Content Planner', path: '/content-planner', icon: FileText }
+        { label: 'Content Planner', path: '/content-planner', icon: FileText },
+        { label: 'Content Studio', path: '/content-studio', icon: Sparkles }
       ]
     },
     {

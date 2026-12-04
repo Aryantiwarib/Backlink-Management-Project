@@ -24,6 +24,7 @@ import adminDiscountTokenRoutes from './routes/adminDiscountTokenRoutes.js';
 import discountTokenRoutes from './routes/discountTokenRoutes.js';
 import keywordRoutes from './routes/keywordRoutes.js';
 import topicClusterRoutes from './routes/topicClusterRoutes.js';
+import articleRoutes from './routes/articleRoutes.js';
 import { ensureAuthenticated, ensureAdmin } from './middleware/authMiddleware.js';
 
 const app = express();
@@ -139,6 +140,7 @@ app.use('/api/discount-tokens', ensureAuthenticated, discountTokenRoutes);
 app.use('/api/admin/discount-tokens', ensureAuthenticated, ensureAdmin, adminDiscountTokenRoutes);
 app.use('/api/keywords', ensureAuthenticated, keywordRoutes);
 app.use('/api/clusters', ensureAuthenticated, topicClusterRoutes);
+app.use('/api/articles', ensureAuthenticated, articleRoutes);
 
 // 404 Handler for undefined API routes
 app.use('/api/*', (req, res) => {
