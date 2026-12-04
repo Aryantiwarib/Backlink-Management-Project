@@ -131,8 +131,9 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
       IMAGE_CREDITS_STARTER_MONTHLY: process.env.IMAGE_CREDITS_STARTER_MONTHLY
     };
 
-    delete process.env.IMAGE_CREDITS_FREE_MONTHLY;
-    delete process.env.IMAGE_CREDITS_STARTER_MONTHLY;
+    // Isolate accounting/reservation tests with 0 baseline included credits (Test 1 tests approved defaults explicitly)
+    process.env.IMAGE_CREDITS_FREE_MONTHLY = '0';
+    process.env.IMAGE_CREDITS_STARTER_MONTHLY = '0';
 
     process.env.MEDIA_STORAGE_PROVIDER = 'r2';
     process.env.MEDIA_STORAGE_BUCKET = 'linkora-test-media';
@@ -185,8 +186,12 @@ describe('LINKORA — Content SEO Phase 1: Image Credits, S3/R2 Media Storage & 
     ]);
     assert.deepEqual(CUMULATIVE_METRICS, ['websites', 'campaigns', 'savedProspects']);
 
-    assert.equal(getIncludedMonthlyImageCredits('free'), 0);
-    assert.equal(getIncludedMonthlyImageCredits('starter'), 0);
+    delete process.env.IMAGE_CREDITS_FREE_MONTHLY;
+    delete process.env.IMAGE_CREDITS_STARTER_MONTHLY;
+    assert.equal(getIncludedMonthlyImageCredits('free'), 2);
+    assert.equal(getIncludedMonthlyImageCredits('starter'), 5);
+    assert.equal(getIncludedMonthlyImageCredits('growth'), 15);
+    assert.equal(getIncludedMonthlyImageCredits('agency'), 40);
 
     process.env.IMAGE_CREDITS_STARTER_MONTHLY = '25';
     assert.equal(getIncludedMonthlyImageCredits('starter'), 25);

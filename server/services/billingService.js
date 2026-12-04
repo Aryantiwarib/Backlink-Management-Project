@@ -22,6 +22,7 @@ import {
 import { subscriptionService } from './subscriptionService.js';
 import { razorpayService } from './razorpayService.js';
 import { discountTokenService } from './discountTokenService.js';
+import { imageCreditPurchaseService } from './imageCreditPurchaseService.js';
 import { logWebhookEvent } from '../utils/webhookLogger.js';
 
 const PENDING_CHECKOUT_REUSE_WINDOW_MS = 30 * 60 * 1000;
@@ -1572,6 +1573,27 @@ export class BillingService {
       };
 
       if (!subId) {
+        const packageWebhook = await imageCreditPurchaseService.tryHandleWebhookPayload({
+          payload,
+          eventName
+        });
+        if (packageWebhook.handled) {
+          if (packageWebhook.outcome?.ignored) {
+            return await markIgnored(packageWebhook.outcome.reason || 'Ignored image credit event.');
+          }
+          eventRecord.processingStatus = 'processed';
+          eventRecord.processedAt = new Date();
+          await eventRecord.save();
+          if (logContext && typeof logContext === 'object') {
+            logContext.outcome = packageWebhook.outcome?.deduplicated ? 'duplicate' : 'processed';
+          }
+          return {
+            received: true,
+            eventId,
+            event: eventName,
+            ...packageWebhook.outcome
+          };
+        }
         return await markIgnored('No subscription ID in event payload.');
       }
 

@@ -82,6 +82,35 @@ export const razorpayService = {
   },
 
   /**
+   * Create a one-time Razorpay Order for add-on package checkouts.
+   */
+  async createOrder({ amountPaise, currency = 'INR', receipt, notes = {} }) {
+    const client = getRazorpayClient();
+    return client.orders.create({
+      amount: amountPaise,
+      currency,
+      receipt,
+      notes
+    });
+  },
+
+  /**
+   * Fetch authoritative Razorpay Order state.
+   */
+  async fetchOrder(razorpayOrderId) {
+    const client = getRazorpayClient();
+    return client.orders.fetch(razorpayOrderId);
+  },
+
+  /**
+   * Fetch all payment attempts associated with a Razorpay Order.
+   */
+  async fetchOrderPayments(razorpayOrderId) {
+    const client = getRazorpayClient();
+    return client.orders.fetchPayments(razorpayOrderId);
+  },
+
+  /**
    * Cancel a recurring subscription on Razorpay.
    * Note: Razorpay Node SDK cancel() accepts boolean cancelAtCycleEnd as 2nd argument.
    */

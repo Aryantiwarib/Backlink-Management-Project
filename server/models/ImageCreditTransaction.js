@@ -176,6 +176,33 @@ const imageCreditTransactionSchema = new mongoose.Schema(
       ref: 'User',
       default: null
     },
+    // Audit fields for one-time purchased credit pack transactions
+    packageId: {
+      type: String,
+      default: null,
+      trim: true
+    },
+    amountPaidPaise: {
+      type: Number,
+      default: null,
+      min: 0
+    },
+    currency: {
+      type: String,
+      default: null,
+      trim: true
+    },
+    razorpayOrderId: {
+      type: String,
+      default: null,
+      trim: true,
+      index: true
+    },
+    razorpayPaymentId: {
+      type: String,
+      default: null,
+      trim: true
+    },
     metadata: {
       type: mongoose.Schema.Types.Mixed,
       default: {}
@@ -194,6 +221,16 @@ imageCreditTransactionSchema.index(
   {
     unique: true,
     partialFilterExpression: { idempotencyKey: { $type: 'string' } }
+  }
+);
+imageCreditTransactionSchema.index(
+  { razorpayPaymentId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      razorpayPaymentId: { $type: 'string' },
+      transactionType: 'purchase'
+    }
   }
 );
 

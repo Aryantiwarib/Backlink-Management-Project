@@ -25,6 +25,9 @@ import discountTokenRoutes from './routes/discountTokenRoutes.js';
 import keywordRoutes from './routes/keywordRoutes.js';
 import topicClusterRoutes from './routes/topicClusterRoutes.js';
 import articleRoutes from './routes/articleRoutes.js';
+import imageCreditRoutes from './routes/imageCreditRoutes.js';
+import adminImageCreditRoutes from './routes/adminImageCreditRoutes.js';
+import { handleImageCreditWebhook } from './controllers/imageCreditController.js';
 import { ensureAuthenticated, ensureAdmin } from './middleware/authMiddleware.js';
 
 const app = express();
@@ -63,8 +66,13 @@ app.use(
   })
 );
 
-// Webhook route MUST be mounted before express.json() to preserve raw body bytes for HMAC signature verification
+// Webhook routes MUST be mounted before express.json() to preserve raw body bytes for HMAC signature verification
 app.use('/api/webhooks', webhookRoutes);
+app.post(
+  '/api/image-credits/webhook',
+  express.raw({ type: 'application/json', limit: '2mb' }),
+  handleImageCreditWebhook
+);
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -141,6 +149,8 @@ app.use('/api/admin/discount-tokens', ensureAuthenticated, ensureAdmin, adminDis
 app.use('/api/keywords', ensureAuthenticated, keywordRoutes);
 app.use('/api/clusters', ensureAuthenticated, topicClusterRoutes);
 app.use('/api/articles', ensureAuthenticated, articleRoutes);
+app.use('/api/image-credits', ensureAuthenticated, imageCreditRoutes);
+app.use('/api/admin/image-credits', ensureAuthenticated, ensureAdmin, adminImageCreditRoutes);
 
 // 404 Handler for undefined API routes
 app.use('/api/*', (req, res) => {

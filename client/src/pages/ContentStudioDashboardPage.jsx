@@ -17,6 +17,7 @@ import { articleService } from '../api/articleService';
 import { useWebsite } from '../context/WebsiteContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/common/Modal';
+import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
 
 const STATUS_BADGE_MAP = {
   draft: 'bg-white/[0.06] text-text-secondary border-white/10',
@@ -47,6 +48,8 @@ export const ContentStudioDashboardPage = () => {
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const [buyCreditsModalOpen, setBuyCreditsModalOpen] = useState(false);
+  const [buyCreditsInitialTab, setBuyCreditsInitialTab] = useState('buy');
 
   const loadDashboard = useCallback(async () => {
     try {
@@ -107,6 +110,17 @@ export const ContentStudioDashboardPage = () => {
               <span>{activeWebsite.domain}</span>
             </div>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              setBuyCreditsInitialTab('buy');
+              setBuyCreditsModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-semibold text-emerald-300 transition-colors"
+          >
+            <Coins className="w-4 h-4" />
+            Buy More Image Credits
+          </button>
           <Link
             to="/content-studio/create"
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-xs font-semibold text-black transition-colors"
@@ -138,11 +152,36 @@ export const ContentStudioDashboardPage = () => {
             {creditBalance ? creditBalance.purchased?.remaining ?? 0 : '—'}
           </p>
         </div>
-        <div className="surface-card rounded-2xl p-4">
-          <p className="text-xs text-text-muted">Total Available Image Credits</p>
-          <p className="text-2xl font-bold text-text-primary mt-1">
-            {creditBalance ? creditBalance.totalRemaining ?? 0 : '—'}
-          </p>
+        <div className="surface-card rounded-2xl p-4 flex flex-col justify-between gap-2">
+          <div>
+            <p className="text-xs text-text-muted">Total Available Image Credits</p>
+            <p className="text-2xl font-bold text-text-primary mt-1">
+              {creditBalance ? creditBalance.totalRemaining ?? 0 : '—'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setBuyCreditsInitialTab('buy');
+                setBuyCreditsModalOpen(true);
+              }}
+              className="text-[11px] font-semibold text-emerald-400 hover:underline"
+            >
+              Buy More Image Credits
+            </button>
+            <span className="text-text-muted text-[11px]">•</span>
+            <button
+              type="button"
+              onClick={() => {
+                setBuyCreditsInitialTab('history');
+                setBuyCreditsModalOpen(true);
+              }}
+              className="text-[11px] text-text-secondary hover:text-text-primary hover:underline"
+            >
+              Purchase History
+            </button>
+          </div>
         </div>
       </div>
 
@@ -345,6 +384,14 @@ export const ContentStudioDashboardPage = () => {
           </div>
         )}
       </Modal>
+
+      <BuyImageCreditsModal
+        isOpen={buyCreditsModalOpen}
+        onClose={() => setBuyCreditsModalOpen(false)}
+        initialTab={buyCreditsInitialTab}
+        currentBalance={creditBalance}
+        onBalanceUpdated={(nextBal) => setCreditBalance(nextBal)}
+      />
     </div>
   );
 };

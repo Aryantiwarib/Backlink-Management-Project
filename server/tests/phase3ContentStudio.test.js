@@ -302,7 +302,7 @@ describe('LINKORA — Phase 3: AI Content Studio (Mocked OpenAI + S3/R2 + MongoM
     });
     await Subscription.create({
       userId: userA._id,
-      planId: PLANS[PLAN_KEYS.GROWTH].id,
+      plan: PLANS[PLAN_KEYS.GROWTH].id,
       status: 'active',
       billingCycle: 'monthly',
       currentPeriodStart: now,
@@ -317,7 +317,7 @@ describe('LINKORA — Phase 3: AI Content Studio (Mocked OpenAI + S3/R2 + MongoM
     });
     await Subscription.create({
       userId: userB._id,
-      planId: PLANS[PLAN_KEYS.STARTER].id,
+      plan: PLANS[PLAN_KEYS.STARTER].id,
       status: 'active',
       billingCycle: 'monthly',
       currentPeriodStart: now,
@@ -671,13 +671,7 @@ describe('LINKORA — Phase 3: AI Content Studio (Mocked OpenAI + S3/R2 + MongoM
     const firstSectionId = visualArticle.sections[0]._id;
     const secondSectionId = visualArticle.sections[1]._id;
 
-    // 1. Grant both included and purchased credits to confirm included credits are consumed FIRST
-    await imageCreditService.grantIncludedCredits({
-      userId: userA._id,
-      amount: 5,
-      idempotencyKey: 'grant-included-phase3-test',
-      reason: 'Monthly included test'
-    });
+    // 1. User A (Growth plan) starts with 15 monthly included credits; grant 10 purchased credits to test included-first priority
     await imageCreditService.grantPurchasedCredits({
       userId: userA._id,
       amount: 10,
@@ -687,7 +681,7 @@ describe('LINKORA — Phase 3: AI Content Studio (Mocked OpenAI + S3/R2 + MongoM
     const beforeBal = await imageCreditService.getBalance(userA._id);
     const includedBefore = beforeBal.included.remaining;
     const purchasedBefore = beforeBal.purchased.remaining;
-    assert.equal(includedBefore, 5);
+    assert.equal(includedBefore, 15);
     assert.equal(purchasedBefore, 10);
 
     // 2. Partial batch: 2 requested (featured + section 1), second fails => 1 charged, 1 refunded
@@ -745,13 +739,7 @@ describe('LINKORA — Phase 3: AI Content Studio (Mocked OpenAI + S3/R2 + MongoM
     const afterFailBal = await imageCreditService.getBalance(userA._id);
     assert.equal(afterFailBal.included.remaining, includedBefore - 1);
 
-    // 5. Insufficient credits check using User B (Starter defaults to 0 credits unless granted; grant 2, request 3)
-    await imageCreditService.grantIncludedCredits({
-      userId: userB._id,
-      amount: 2,
-      idempotencyKey: 'grant-userb-2-credits',
-      reason: 'Insufficient threshold test'
-    });
+    // 5. Insufficient credits check using User B (Starter starts with 5 included credits; request 6 to trigger INSUFFICIENT_IMAGE_CREDITS)
     const visBRes = await request(app)
       .post(`/api/articles/${websiteB._id}/generate`)
       .set('Authorization', `Bearer ${tokenB}`)
@@ -762,9 +750,9 @@ describe('LINKORA — Phase 3: AI Content Studio (Mocked OpenAI + S3/R2 + MongoM
       });
     const artB = visBRes.body.article;
     const userBBal = await imageCreditService.getBalance(userB._id);
-    assert.equal(userBBal.totalRemaining, 2);
-    // Request 3 images (> 2 remaining) to trigger INSUFFICIENT_IMAGE_CREDITS
-    const tooManyRequests = Array.from({ length: 3 }, (_, idx) => ({
+    assert.equal(userBBal.totalRemaining, 5);
+    // Request 6 images (> 5 remaining) to trigger INSUFFICIENT_IMAGE_CREDITS
+    const tooManyRequests = Array.from({ length: 6 }, (_, idx) => ({
       sectionId: artB.sections[idx % artB.sections.length]._id,
       prompt: `Diagram ${idx + 1}`
     }));

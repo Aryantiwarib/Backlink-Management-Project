@@ -66,6 +66,13 @@ export const ALL_METRICS = Object.freeze([
   ...CUMULATIVE_METRICS
 ]);
 
+export const APPROVED_MONTHLY_IMAGE_CREDITS = Object.freeze({
+  [PLAN_KEYS.FREE]: 2,
+  [PLAN_KEYS.STARTER]: 5,
+  [PLAN_KEYS.GROWTH]: 15,
+  [PLAN_KEYS.AGENCY]: 40
+});
+
 /**
  * Central definition of all subscription tiers.
  */
@@ -74,6 +81,7 @@ export const PLANS = Object.freeze({
     id: PLAN_KEYS.FREE,
     name: 'Free',
     description: 'Basic access for individuals testing LINKORA SEO & link management.',
+    includedMonthlyImageCredits: APPROVED_MONTHLY_IMAGE_CREDITS[PLAN_KEYS.FREE],
     pricing: Object.freeze({
       currency: 'INR',
       monthly: 0,
@@ -102,6 +110,7 @@ export const PLANS = Object.freeze({
     id: PLAN_KEYS.STARTER,
     name: 'Starter',
     description: 'Essential tools for growing websites and solo link builders.',
+    includedMonthlyImageCredits: APPROVED_MONTHLY_IMAGE_CREDITS[PLAN_KEYS.STARTER],
     pricing: Object.freeze({
       currency: 'INR',
       monthly: 499,
@@ -130,6 +139,7 @@ export const PLANS = Object.freeze({
     id: PLAN_KEYS.GROWTH,
     name: 'Growth',
     description: 'Advanced automation and higher capacity for scaling businesses.',
+    includedMonthlyImageCredits: APPROVED_MONTHLY_IMAGE_CREDITS[PLAN_KEYS.GROWTH],
     pricing: Object.freeze({
       currency: 'INR',
       monthly: 999,
@@ -158,6 +168,7 @@ export const PLANS = Object.freeze({
     id: PLAN_KEYS.AGENCY,
     name: 'Agency',
     description: 'High-volume power limits for agencies and link management teams.',
+    includedMonthlyImageCredits: APPROVED_MONTHLY_IMAGE_CREDITS[PLAN_KEYS.AGENCY],
     pricing: Object.freeze({
       currency: 'INR',
       monthly: 2499,
@@ -274,9 +285,9 @@ export function getPlanPricePaise(planKey, billingCycle) {
 }
 
 /**
- * Resolve optional environment-configured monthly included image credits for a plan.
- * Defaults strictly to 0 unless explicitly configured via env variables so existing
- * subscription quotas and prices remain completely untouched.
+ * Resolve monthly included image credits for a plan.
+ * Returns approved plan defaults (Free: 2, Starter: 5, Growth: 15, Agency: 40)
+ * unless an explicit valid whole-integer env override (`>= 0`) is configured.
  */
 export function getIncludedMonthlyImageCredits(planKey) {
   const normalized = typeof planKey === 'string' ? planKey.toLowerCase().trim() : '';
@@ -287,11 +298,15 @@ export function getIncludedMonthlyImageCredits(planKey) {
     [PLAN_KEYS.AGENCY]: process.env.IMAGE_CREDITS_AGENCY_MONTHLY
   };
   const raw = envMap[normalized];
-  if (raw === undefined || raw === null || String(raw).trim() === '') {
-    return 0;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const parsed = Number.parseInt(String(raw).trim(), 10);
+    if (Number.isInteger(parsed) && parsed >= 0) {
+      return parsed;
+    }
   }
-  const parsed = Number.parseInt(String(raw).trim(), 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+  return Object.prototype.hasOwnProperty.call(APPROVED_MONTHLY_IMAGE_CREDITS, normalized)
+    ? APPROVED_MONTHLY_IMAGE_CREDITS[normalized]
+    : 0;
 }
 
 export default PLANS;

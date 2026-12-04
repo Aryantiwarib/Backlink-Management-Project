@@ -23,6 +23,7 @@ import { AiAssistantPage } from './pages/AiAssistantPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SubscriptionPage } from './pages/SubscriptionPage';
 import { AdminDiscountTokensPage } from './pages/AdminDiscountTokensPage';
+import { AdminImageCreditsPage } from './pages/AdminImageCreditsPage';
 import { KeywordResearchPage } from './pages/KeywordResearchPage';
 import { ContentPlannerPage } from './pages/ContentPlannerPage';
 import { ContentStudioDashboardPage } from './pages/ContentStudioDashboardPage';
@@ -79,6 +80,7 @@ function App() {
                       <Route path="billing" element={<Navigate to="/subscription" replace />} />
                       <Route element={<AdminRoute />}>
                         <Route path="admin/discount-tokens" element={<AdminDiscountTokensPage />} />
+                        <Route path="admin/image-credits" element={<AdminImageCreditsPage />} />
                       </Route>
                       <Route path="settings" element={<ComingSoonPage />} />
                     </Route>

@@ -23,6 +23,7 @@ import {
   Mail,
   BarChart3,
   CreditCard,
+  Coins,
   Ticket,
   Search
 } from 'lucide-react';
@@ -115,6 +116,12 @@ export const Sidebar = () => {
                 label: 'Discount Tokens',
                 path: '/admin/discount-tokens',
                 icon: Ticket,
+                badge: 'Admin'
+              },
+              {
+                label: 'Image Credits',
+                path: '/admin/image-credits',
+                icon: Coins,
                 badge: 'Admin'
               }
             ]

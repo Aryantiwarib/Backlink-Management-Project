@@ -242,6 +242,26 @@ export function verifyCheckoutSignature({
 }
 
 /**
+ * Verify Razorpay Order Payment Checkout signature:
+ * HMAC_SHA256(razorpay_order_id + '|' + razorpay_payment_id, RAZORPAY_KEY_SECRET)
+ */
+export function verifyOrderPaymentSignature({
+  razorpayOrderId,
+  razorpayPaymentId,
+  razorpaySignature,
+  secret
+}) {
+  const keySecret = secret ?? getRazorpayCredentials().keySecret;
+  if (!keySecret || !razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+    return false;
+  }
+
+  const payload = `${razorpayOrderId}|${razorpayPaymentId}`;
+  const expected = crypto.createHmac('sha256', keySecret).update(payload, 'utf8').digest('hex');
+  return safeHexEqual(expected, razorpaySignature);
+}
+
+/**
  * Verify Razorpay Webhook signature strictly against raw request bytes/string.
  * Never pass re-serialized JSON to this verifier.
  */

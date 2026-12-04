@@ -197,8 +197,45 @@ export class ImageCreditService {
       Number(usageDoc.includedImageCreditsPlanBaseline) || 0
     );
 
+    const periodStartIso = new Date(period.start).toISOString();
+    const periodEndIso = new Date(period.end).toISOString();
+
+    // Ensure initial monthly grant transaction is logged once per billing cycle
+    if (configuredIncluded > 0 && currentBaseline === configuredIncluded && (freshUsage.includedImageCreditsTotal || 0) >= configuredIncluded) {
+      const initialKey = `cycle_initial_grant:${userId}:${periodStartIso}:${periodEndIso}`;
+      const existingInitial = await ImageCreditTransaction.findOne({
+        userId,
+        idempotencyKey: initialKey
+      }).lean();
+      if (!existingInitial) {
+        const snap = buildCreditBalanceSnapshot({
+          usageDoc: freshUsage,
+          subscriptionDoc: subscription,
+          period
+        });
+        await ImageCreditTransaction.create({
+          userId,
+          subscriptionId: subscription._id,
+          usageId: freshUsage._id,
+          transactionType: CREDIT_TRANSACTION_TYPES.GRANT,
+          creditPool: CREDIT_POOLS.INCLUDED,
+          status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
+          amount: configuredIncluded,
+          includedAmount: configuredIncluded,
+          includedDelta: configuredIncluded,
+          includedRemainingAfter: snap.included.remaining,
+          purchasedRemainingAfter: snap.purchased.remaining,
+          totalRemainingAfter: snap.totalRemaining,
+          idempotencyKey: initialKey,
+          reason: `Monthly included image credits for ${plan.name} plan`
+        }).catch((err) => {
+          if (err.code !== 11000) throw err;
+        });
+      }
+    }
+
     if (configuredIncluded > currentBaseline) {
-      const cycleKey = `cycle_grant:${userId}:${new Date(period.start).toISOString()}:${new Date(period.end).toISOString()}:${configuredIncluded}`;
+      const cycleKey = `cycle_grant:${userId}:${periodStartIso}:${periodEndIso}:${configuredIncluded}`;
       const existingCycleGrant = await ImageCreditTransaction.findOne({
         userId,
         idempotencyKey: cycleKey
@@ -261,6 +298,85 @@ export class ImageCreditService {
                 currentBaseline > 0
                   ? `Mid-cycle upgrade included image credits adjustment for ${plan.name} plan`
                   : `Monthly included image credits for ${plan.name} plan`
+            }).catch((err) => {
+              if (err.code !== 11000) throw err;
+            });
+          }
+        }
+      }
+    } else if (configuredIncluded < currentBaseline) {
+      // Plan downgraded, expired, or cancelled mid-cycle: reduce only unspent excess baseline,
+      // preserving all already-used/reserved credits and keeping purchased credits intact.
+      const downgradeKey = `cycle_downgrade:${userId}:${periodStartIso}:${periodEndIso}:${currentBaseline}:${configuredIncluded}`;
+      const existingDowngrade = await ImageCreditTransaction.findOne({
+        userId,
+        idempotencyKey: downgradeKey
+      }).lean();
+
+      if (!existingDowngrade) {
+        const baselineGap = Math.max(0, currentBaseline - configuredIncluded);
+        const usedPlusReserved =
+          (freshUsage.includedImageCreditsUsed || 0) +
+          (freshUsage.includedImageCreditsReserved || 0);
+        const unusedAvailable = Math.max(
+          0,
+          (freshUsage.includedImageCreditsTotal || 0) - usedPlusReserved
+        );
+        const effectiveReduction = Math.min(baselineGap, unusedAvailable);
+
+        const lowered = await UserUsage.findOneAndUpdate(
+          {
+            _id: freshUsage._id,
+            includedImageCreditsPlanBaseline: currentBaseline,
+            ...(effectiveReduction > 0
+              ? {
+                  $expr: {
+                    $lte: [
+                      {
+                        $add: [
+                          '$includedImageCreditsUsed',
+                          '$includedImageCreditsReserved',
+                          effectiveReduction
+                        ]
+                      },
+                      '$includedImageCreditsTotal'
+                    ]
+                  }
+                }
+              : {})
+          },
+          {
+            ...(effectiveReduction > 0
+              ? { $inc: { includedImageCreditsTotal: -effectiveReduction } }
+              : {}),
+            $set: { includedImageCreditsPlanBaseline: configuredIncluded }
+          },
+          { returnDocument: 'after' }
+        );
+
+        if (lowered) {
+          freshUsage = lowered;
+          if (effectiveReduction > 0) {
+            const snap = buildCreditBalanceSnapshot({
+              usageDoc: freshUsage,
+              subscriptionDoc: subscription,
+              period
+            });
+            await ImageCreditTransaction.create({
+              userId,
+              subscriptionId: subscription._id,
+              usageId: freshUsage._id,
+              transactionType: CREDIT_TRANSACTION_TYPES.ADJUSTMENT,
+              creditPool: CREDIT_POOLS.INCLUDED,
+              status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
+              amount: effectiveReduction,
+              includedAmount: effectiveReduction,
+              includedDelta: -effectiveReduction,
+              includedRemainingAfter: snap.included.remaining,
+              purchasedRemainingAfter: snap.purchased.remaining,
+              totalRemainingAfter: snap.totalRemaining,
+              idempotencyKey: downgradeKey,
+              reason: `Plan change/cancellation monthly credit adjustment for ${plan.name} plan`
             }).catch((err) => {
               if (err.code !== 11000) throw err;
             });
@@ -745,6 +861,11 @@ export class ImageCreditService {
     idempotencyKey = null,
     reason = 'Image credit pack purchase',
     actorUserId = null,
+    packageId = null,
+    amountPaidPaise = null,
+    currency = null,
+    razorpayOrderId = null,
+    razorpayPaymentId = null,
     metadata = {}
   }) {
     if (!userId) {
@@ -752,10 +873,20 @@ export class ImageCreditService {
     }
     const creditsToAdd = assertPositiveInt(amount, 'amount');
     const cleanKey = normalizeIdempotencyKey(idempotencyKey);
+    const cleanPaymentId = normalizeIdempotencyKey(razorpayPaymentId);
 
     return withUserCreditLock(userId, async () => {
-      if (cleanKey) {
-        const existingTx = await ImageCreditTransaction.findOne({ userId, idempotencyKey: cleanKey });
+      if (cleanKey || cleanPaymentId) {
+        const dedupQuery = {
+          userId,
+          $or: [
+            ...(cleanKey ? [{ idempotencyKey: cleanKey }] : []),
+            ...(cleanPaymentId
+              ? [{ razorpayPaymentId: cleanPaymentId, transactionType: CREDIT_TRANSACTION_TYPES.PURCHASE }]
+              : [])
+          ]
+        };
+        const existingTx = await ImageCreditTransaction.findOne(dedupQuery);
         if (existingTx) {
           const { usageDoc, subscriptionDoc, period } =
             await this._ensureCycleAndSubscription(userId);
@@ -771,39 +902,90 @@ export class ImageCreditService {
       const { usageDoc, subscriptionDoc, period } =
         await this._ensureCycleAndSubscription(userId);
 
-      const updatedSub = await Subscription.findOneAndUpdate(
-        { _id: subscriptionDoc._id },
-        { $inc: { purchasedImageCredits: creditsToAdd } },
-        { returnDocument: 'after' }
-      );
+      return runWithOptionalTransaction(async (session) => {
+        const updatedSub = await Subscription.findOneAndUpdate(
+          { _id: subscriptionDoc._id },
+          { $inc: { purchasedImageCredits: creditsToAdd } },
+          { returnDocument: 'after', ...optSession(session) }
+        );
 
-      const balance = buildCreditBalanceSnapshot({
-        usageDoc,
-        subscriptionDoc: updatedSub,
-        period
+        const balance = buildCreditBalanceSnapshot({
+          usageDoc,
+          subscriptionDoc: updatedSub,
+          period
+        });
+
+        try {
+          const [tx] = await ImageCreditTransaction.create(
+            [
+              {
+                userId,
+                subscriptionId: updatedSub._id,
+                usageId: usageDoc._id,
+                transactionType: CREDIT_TRANSACTION_TYPES.PURCHASE,
+                creditPool: CREDIT_POOLS.PURCHASED,
+                status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
+                amount: creditsToAdd,
+                purchasedAmount: creditsToAdd,
+                includedDelta: 0,
+                purchasedDelta: creditsToAdd,
+                includedRemainingAfter: balance.included.remaining,
+                purchasedRemainingAfter: balance.purchased.remaining,
+                totalRemainingAfter: balance.totalRemaining,
+                idempotencyKey: cleanKey,
+                packageId: packageId || null,
+                amountPaidPaise: Number.isInteger(amountPaidPaise) ? amountPaidPaise : null,
+                currency: currency ? String(currency).trim().toUpperCase() : null,
+                razorpayOrderId: razorpayOrderId || null,
+                razorpayPaymentId: cleanPaymentId,
+                reason,
+                actorUserId,
+                metadata
+              }
+            ],
+            optSession(session)
+          );
+
+          return { granted: true, deduplicated: false, transaction: tx, balance };
+        } catch (err) {
+          if (err.code === 11000) {
+            if (!session) {
+              // Standalone fallback compensation: revert optimistic credit increment before returning existing tx
+              await Subscription.findOneAndUpdate(
+                { _id: subscriptionDoc._id, purchasedImageCredits: { $gte: creditsToAdd } },
+                { $inc: { purchasedImageCredits: -creditsToAdd } }
+              ).catch(() => {});
+            }
+            const dedupTx = await ImageCreditTransaction.findOne(
+              {
+                userId,
+                $or: [
+                  ...(cleanKey ? [{ idempotencyKey: cleanKey }] : []),
+                  ...(cleanPaymentId
+                    ? [{ razorpayPaymentId: cleanPaymentId, transactionType: CREDIT_TRANSACTION_TYPES.PURCHASE }]
+                    : [])
+                ]
+              },
+              null,
+              optSession(session)
+            );
+            if (dedupTx) {
+              const latestSub = await Subscription.findById(subscriptionDoc._id, null, optSession(session));
+              return {
+                granted: true,
+                deduplicated: true,
+                transaction: dedupTx,
+                balance: buildCreditBalanceSnapshot({
+                  usageDoc,
+                  subscriptionDoc: latestSub || subscriptionDoc,
+                  period
+                })
+              };
+            }
+          }
+          throw err;
+        }
       });
-
-      const tx = await ImageCreditTransaction.create({
-        userId,
-        subscriptionId: updatedSub._id,
-        usageId: usageDoc._id,
-        transactionType: CREDIT_TRANSACTION_TYPES.PURCHASE,
-        creditPool: CREDIT_POOLS.PURCHASED,
-        status: CREDIT_TRANSACTION_STATUSES.COMPLETED,
-        amount: creditsToAdd,
-        purchasedAmount: creditsToAdd,
-        includedDelta: 0,
-        purchasedDelta: creditsToAdd,
-        includedRemainingAfter: balance.included.remaining,
-        purchasedRemainingAfter: balance.purchased.remaining,
-        totalRemainingAfter: balance.totalRemaining,
-        idempotencyKey: cleanKey,
-        reason,
-        actorUserId,
-        metadata
-      });
-
-      return { granted: true, deduplicated: false, transaction: tx, balance };
     });
   }
 

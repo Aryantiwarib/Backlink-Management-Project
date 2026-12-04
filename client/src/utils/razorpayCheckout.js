@@ -153,3 +153,94 @@ export async function openRazorpaySubscriptionCheckout({
     rzp.open();
   });
 }
+
+/**
+ * Open Razorpay One-Time Order Checkout modal for add-on image credit packages.
+ * Resolves with:
+ * - { status: 'paid', payload: { razorpay_payment_id, razorpay_order_id, razorpay_signature } }
+ * - { status: 'dismissed' }
+ * - { status: 'failed', error }
+ */
+export async function openRazorpayOrderCheckout({
+  keyId,
+  orderId,
+  amountPaise,
+  currency = 'INR',
+  packageName,
+  credits,
+  prefill = {}
+}) {
+  if (checkoutOpenerOverride) {
+    return checkoutOpenerOverride({
+      mode: 'order',
+      keyId,
+      orderId,
+      amountPaise,
+      currency,
+      packageName,
+      credits,
+      prefill
+    });
+  }
+
+  const RazorpayConstructor = await loadRazorpayCheckoutScript();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const settleOnce = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const options = {
+      key: keyId,
+      order_id: orderId,
+      amount: amountPaise,
+      currency,
+      name: 'LINKORA',
+      description: `${packageName} Image Credit Pack (${credits} Credits • One-Time Purchase)`,
+      theme: {
+        color: '#10B981'
+      },
+      prefill: {
+        ...(prefill.name ? { name: prefill.name } : {}),
+        ...(prefill.email ? { email: prefill.email } : {})
+      },
+      handler: (response) => {
+        settleOnce({
+          status: 'paid',
+          payload: {
+            razorpay_payment_id: response?.razorpay_payment_id,
+            razorpay_order_id: response?.razorpay_order_id || orderId,
+            razorpay_signature: response?.razorpay_signature
+          }
+        });
+      },
+      modal: {
+        ondismiss: () => {
+          settleOnce({ status: 'dismissed' });
+        }
+      }
+    };
+
+    const rzp = new RazorpayConstructor(options);
+    if (typeof rzp.on === 'function') {
+      rzp.on('payment.failed', (failureEvent) => {
+        const errInfo = failureEvent?.error || {};
+        settleOnce({
+          status: 'failed',
+          error: {
+            code: errInfo.code || 'RAZORPAY_PAYMENT_FAILED',
+            description:
+              errInfo.description ||
+              errInfo.reason ||
+              'Payment could not be completed in Razorpay Checkout.'
+          }
+        });
+      });
+    }
+
+    rzp.open();
+  });
+}

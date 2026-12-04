@@ -23,6 +23,7 @@ import { articleService } from '../api/articleService';
 import { useWebsite } from '../context/WebsiteContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/common/Modal';
+import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
 
 const TABS = [
   { id: 'content', label: 'Content Editor', icon: FileText },
@@ -113,6 +114,7 @@ export const ArticleEditorPage = () => {
   const [featuredAltText, setFeaturedAltText] = useState('');
   const [selectedSections, setSelectedSections] = useState({});
   const [confirmImageModal, setConfirmImageModal] = useState(false);
+  const [buyCreditsModalOpen, setBuyCreditsModalOpen] = useState(false);
   const [generatingImages, setGeneratingImages] = useState(false);
   const [lastImageOutcome, setLastImageOutcome] = useState(null);
   const [pendingBatchKey, setPendingBatchKey] = useState(null);
@@ -578,12 +580,22 @@ export const ArticleEditorPage = () => {
         </div>
 
         {creditBalance && (
-          <div className="inline-flex items-center gap-2 text-xs px-3 py-1.5 rounded-lg bg-white/[0.04] border border-white/10 text-text-secondary">
+          <div className="inline-flex flex-wrap items-center gap-2.5 text-xs px-3 py-1.5 rounded-lg bg-white/[0.04] border border-white/10 text-text-secondary">
             <Coins className="w-3.5 h-3.5 text-emerald-400" />
             <span>
-              Image Credits:{' '}
+              Credits:{' '}
               <strong className="text-text-primary">{creditBalance.totalRemaining}</strong>
+              <span className="text-text-muted ml-1">
+                ({creditBalance.included?.remaining ?? 0} incl. / {creditBalance.purchased?.remaining ?? 0} purch.)
+              </span>
             </span>
+            <button
+              type="button"
+              onClick={() => setBuyCreditsModalOpen(true)}
+              className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 font-medium"
+            >
+              Buy More Image Credits
+            </button>
           </div>
         )}
       </div>
@@ -963,26 +975,37 @@ export const ArticleEditorPage = () => {
           )}
 
           {/* Credit Summary */}
-          <div className="surface-card p-5 grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="surface-card p-5 grid grid-cols-1 md:grid-cols-4 gap-4 items-center">
             <div>
-              <div className="text-xs text-text-muted">Total Remaining Credits</div>
-              <div className="text-2xl font-bold text-text-primary mt-1">
-                {creditBalance ? creditBalance.totalRemaining : '--'}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-text-muted">Included Monthly / Purchased</div>
-              <div className="text-sm font-medium text-text-secondary mt-1">
-                {creditBalance
-                  ? `${creditBalance.included?.remaining ?? 0} included + ${creditBalance.purchased?.remaining ?? 0} purchased`
-                  : '--'}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-text-muted">Selected Batch Cost</div>
+              <div className="text-xs text-text-muted">Monthly Included Remaining</div>
               <div className="text-2xl font-bold text-emerald-400 mt-1">
-                {requestedImageCount} credit{requestedImageCount === 1 ? '' : 's'}
+                {creditBalance ? creditBalance.included?.remaining ?? 0 : '--'}
               </div>
+            </div>
+            <div>
+              <div className="text-xs text-text-muted">Purchased Credits Remaining</div>
+              <div className="text-2xl font-bold text-text-primary mt-1">
+                {creditBalance ? creditBalance.purchased?.remaining ?? 0 : '--'}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-text-muted">Total Available / Batch Cost</div>
+              <div className="text-sm font-medium text-text-secondary mt-1">
+                <strong className="text-text-primary text-lg mr-2">
+                  {creditBalance ? creditBalance.totalRemaining : '--'}
+                </strong>
+                <span>• Selecting {requestedImageCount} credit{requestedImageCount === 1 ? '' : 's'}</span>
+              </div>
+            </div>
+            <div className="flex md:justify-end">
+              <button
+                type="button"
+                onClick={() => setBuyCreditsModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-xs font-semibold transition-colors"
+              >
+                <Coins className="w-4 h-4" />
+                Buy More Image Credits
+              </button>
             </div>
           </div>
 
@@ -1543,6 +1566,13 @@ export const ArticleEditorPage = () => {
           </div>
         </div>
       </Modal>
+
+      <BuyImageCreditsModal
+        isOpen={buyCreditsModalOpen}
+        onClose={() => setBuyCreditsModalOpen(false)}
+        currentBalance={creditBalance}
+        onBalanceUpdated={(nextBal) => setCreditBalance(nextBal)}
+      />
     </div>
   );
 };
