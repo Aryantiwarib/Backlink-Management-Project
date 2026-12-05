@@ -287,8 +287,15 @@ describe('LINKORA — Article Preview, Lightbox, PDF Action & Credit Modal UI', 
       )
     );
 
-    // Pure white full-screen overlay dialog + toolbar actions
+    // Floating modal dimensions, backdrop blur, animation classes, and separated popup toolbar
     assert.match(html, /role="dialog"/);
+    assert.match(html, /max-w-\[860px\]/);
+    assert.match(html, /h-\[92vh\] sm:h-\[88vh\]/);
+    assert.match(html, /bg-slate-950\/75 backdrop-blur-sm/);
+    assert.match(html, /article-preview-backdrop/);
+    assert.match(html, /article-preview-card/);
+    assert.match(html, /rounded-xl sm:rounded-2xl/);
+    assert.match(html, /Article Preview/);
     assert.match(html, /bg-white/);
     assert.match(html, /Download PDF/);
     assert.match(html, /aria-label="Close Preview"/);
@@ -347,5 +354,68 @@ describe('LINKORA — Article Preview, Lightbox, PDF Action & Credit Modal UI', 
     assert.match(p3, /Solar Energy Storage/i);
     assert.match(p3, /lithium batteries|backup power/i);
     assert.doesNotMatch(p1, /^[^a-z]*Section 1[^a-z]*$/i);
+  });
+
+  it('renders ArticleQualityPanel criteria breakdown, outdated-check notice after edits, loading state, and error isolation', async () => {
+    const { ArticleQualityPanel } = await vite.ssrLoadModule(
+      '/src/components/content/ArticleQualityPanel.jsx'
+    );
+
+    const sampleReport = {
+      checkedAt: '2026-12-05T05:30:00Z',
+      overallScore: 64,
+      summary: { passedCount: 9, warningCount: 4, failedCount: 5, wordCount: 410, avgWordsPerSentence: 17.5 },
+      criteriaBreakdown: [
+        { criterion: 'Title quality', score: 6.5, maxScore: 7, percentage: 93, status: 'pass' },
+        { criterion: 'Conclusion', score: 0, maxScore: 6, percentage: 0, status: 'fail' }
+      ],
+      checks: [
+        { key: 'conclusion_quality', label: 'Conclusion Quality', status: 'fail', score: 0, maxScore: 6, message: 'Conclusion is missing.' }
+      ],
+      warnings: ['Conclusion is missing — add a closing section summarizing key takeaways and next steps.'],
+      suggestions: ['Write a clear 35–120 word conclusion wrapping up the article.'],
+      disclaimer: 'This score does not verify factual accuracy or guarantee search engine rankings.'
+    };
+
+    const outdatedHtml = renderToStaticMarkup(
+      React.createElement(ArticleQualityPanel, {
+        qualityReport: sampleReport,
+        validating: false,
+        validationError: null,
+        isOutdated: true,
+        onRunQualityCheck: () => {}
+      })
+    );
+    assert.match(outdatedHtml, /64%/);
+    assert.match(outdatedHtml, /Previous quality result may be outdated/);
+    assert.match(outdatedHtml, /Criterion Score Breakdown/);
+    assert.match(outdatedHtml, /0\/6/);
+    assert.match(outdatedHtml, /Priority Warnings/);
+    assert.match(outdatedHtml, /Conclusion is missing/);
+    assert.match(outdatedHtml, /does not verify factual accuracy/i);
+
+    const loadingHtml = renderToStaticMarkup(
+      React.createElement(ArticleQualityPanel, {
+        qualityReport: sampleReport,
+        validating: true,
+        validationError: null,
+        isOutdated: false,
+        onRunQualityCheck: () => {}
+      })
+    );
+    assert.match(loadingHtml, /Checking Quality\.\.\./);
+
+    const errHtml = renderToStaticMarkup(
+      React.createElement(ArticleQualityPanel, {
+        qualityReport: sampleReport,
+        validating: false,
+        validationError: 'Service temporarily unavailable',
+        isOutdated: false,
+        onRunQualityCheck: () => {}
+      })
+    );
+    assert.match(errHtml, /Quality analysis failed/);
+    assert.match(errHtml, /Service temporarily unavailable/);
+    assert.doesNotMatch(errHtml, /64%/);
   });
 });

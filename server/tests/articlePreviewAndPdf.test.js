@@ -682,4 +682,242 @@ describe('LINKORA — Article Preview, Uncropped R2 Images & PDF Export Integrat
     assert.equal(savedPrompts.length, 4);
     assert.equal(new Set(savedPrompts).size, 4);
   });
+
+  it('produces genuinely varied quality scores across 6 diverse article profiles and re-evaluates live edited drafts cleanly', async () => {
+    const { validateArticleQuality } = await import('../services/content/articleQualityService.js');
+
+    const richMetadata = (title, kw) => ({
+      seoTitle: title.slice(0, 56),
+      metaDescription: `Comprehensive editorial walkthrough on ${kw}, covering setup architecture, measurable workflows, and long-term maintenance practices.`,
+      slug: title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 60),
+      ogTitle: title.slice(0, 60),
+      ogDescription: `Practical guide to ${kw} for modern teams.`
+    });
+
+    // 1. Very short article with no headings
+    const shortNoHeadings = {
+      title: 'Quick Tip',
+      primaryKeyword: 'cloud backup',
+      articleType: 'standard',
+      introduction: 'Cloud backup protects files.',
+      sections: [],
+      conclusion: '',
+      metadata: {}
+    };
+
+    // 2. Well-structured medium article (intro, headings, conclusion, lists)
+    const mediumStructured = {
+      title: 'Practical Guide to Automated Cloud Backup Workflows',
+      primaryKeyword: 'cloud backup',
+      articleType: 'standard',
+      introduction:
+        'Automated cloud backup keeps business records safe from hardware failure and accidental deletion. Implementing scheduled snapshots ensures reliable recovery when outages strike.',
+      sections: [
+        {
+          heading: 'Core Benefits of Automated Cloud Backup',
+          content:
+            'Scheduled off-site replication eliminates manual copying mistakes.\n\n- Daily incremental snapshots lower bandwidth cost\n- Immutable storage defends against ransomware\n\nSeparate backups geographically from primary production servers so a single regional failure never wipes both copies.'
+        },
+        {
+          heading: 'Selecting Backup Retention Tiers',
+          content:
+            'Balance compliance rules against monthly cold-storage pricing. Keep thirty days of hourly restore points for active databases and archive monthly snapshots for long-term audits.'
+        },
+        {
+          heading: 'Testing Recovery Procedures Regularly',
+          content:
+            'Unverified backups often fail during real emergencies. Schedule quarterly restoration drills in a staging namespace so engineering teams measure exact recovery time.'
+        }
+      ],
+      conclusion:
+        'Effective cloud backup pairs daily automation with encrypted off-site retention and routine restore drills so recovery remains predictable.',
+      faqs: [{ question: 'How often should cloud backup run?', answer: 'Hourly for databases and daily for static files.' }],
+      metadata: richMetadata('Automated Cloud Backup Workflow Guide (2026)', 'cloud backup')
+    };
+
+    // 3. Repeated paragraphs + keyword stuffing
+    const repeatedParagraph =
+      'Automated cloud backup systems require careful planning across encrypted cloud backup vaults and redundant cloud backup regions to keep data recoverable.';
+    const stuffedAndRepeated = {
+      title: 'Cloud Backup Cloud Backup Strategy Overview Guide',
+      primaryKeyword: 'cloud backup',
+      articleType: 'standard',
+      introduction: `${repeatedParagraph} Use cloud backup daily for cloud backup resilience.`,
+      sections: [
+        {
+          heading: 'Cloud Backup Advantages',
+          content: `${repeatedParagraph}\n\n${repeatedParagraph}\n\nUse cloud backup everywhere for cloud backup safety and cloud backup peace of mind.`
+        },
+        {
+          heading: 'Cloud Backup Advantages',
+          content: `${repeatedParagraph}\n\nAlways choose cloud backup tools that verify cloud backup archives automatically.`
+        }
+      ],
+      conclusion: 'Cloud backup completes the cloud backup plan.',
+      metadata: richMetadata('Cloud Backup Setup & Cloud Backup Strategy Guide', 'cloud backup')
+    };
+
+    // 4. Substantial well-organized article WITH conclusion vs identical copy MISSING conclusion
+    const makeSubstantial = (includeConclusion = true) => ({
+      title: 'Enterprise Cloud Backup Architecture: Resilient Recovery Playbook',
+      primaryKeyword: 'cloud backup',
+      articleType: 'standard',
+      introduction:
+        'Designing resilient cloud backup infrastructure requires clear recovery targets, immutable off-site storage, and predictable audit automation. This engineering playbook outlines how technical teams structure multi-tier backups cleanly across production databases and object stores.',
+      sections: [
+        {
+          heading: 'Defining Recovery Time and Point Objectives for Cloud Backup',
+          content:
+            'Every durable cloud backup design starts by measuring acceptable downtime alongside maximum tolerated data loss across customer services.\n\nProduction transactional stores frequently target fifteen-minute recovery points, whereas internal analytics warehouses function safely on six-hour snapshot cadences.\n\n- Document tier-zero database criticality metrics before provisioning storage\n- Separate operational availability budgets from archival compliance obligations',
+          subsections: [
+            {
+              title: 'Aligning Snapshot Schedules to Workload Writes',
+              content:
+                'High-churn relational databases benefit from continuous write-ahead log shipping combined with nightly full snapshots. Static asset buckets rely on event-driven cross-region object replication.'
+            }
+          ]
+        },
+        {
+          heading: 'Immutable Storage Vaults and Zero-Trust Key Isolation',
+          content:
+            'Ransomware incidents commonly target backup management consoles right after compromising primary credentials. Locking snapshot buckets with write-once-read-many policies prevents premature deletion even from administrative sessions.\n\nEncrypt backup artifacts using isolated customer-managed keys stored outside the source compute environment. Automated key rotation schedules limit exposure windows while preserving decryptability for older archives.',
+          subsections: [
+            {
+              title: 'Cross-Account Replication Guardrails',
+              content:
+                'Isolate destination replication accounts under separate billing and identity policies so compromised staging or production roles cannot alter vault retention timers.'
+            }
+          ]
+        },
+        {
+          heading: 'Cost Governance Across Hot, Cool, and Glacier Tiers',
+          content:
+            'Unchecked retention growth inflates cloud storage invoices unnecessarily. Apply lifecycle rules that graduate snapshots from instant-restore hot storage into warm access after thirty days and deep cold vaults after ninety days.\n\n1. Audit orphaned snapshots left by decommissioned ephemeral clusters\n2. Enable block-level deduplication and Zstandard compression before transfer\n3. Tag backup buckets cleanly by service owner and environment'
+        },
+        {
+          heading: 'Automated Restore Testing and Integrity Verification',
+          content:
+            'Snapshots only prove their worth after successful end-to-end restoration under realistic load. Ephemeral staging environments should replay sanitized database dumps weekly while validating row checksums, foreign key constraints, and startup migrations.\n\n> An untested backup is merely an optimistic assumption until an actual restore drill proves exact recovery timing.'
+        }
+      ],
+      conclusion: includeConclusion
+        ? 'Reliable enterprise cloud backup combines explicit recovery objectives, immutable cross-account storage vaults, disciplined tiering lifecycle rules, and automated weekly restore verification so engineering teams recover calmly under pressure.'
+        : '',
+      faqs: [
+        {
+          question: 'How does the 3-2-1 rule apply to cloud backup?',
+          answer: 'Maintain three copies across two distinct storage classes, with at least one immutable off-region vault isolated from production IAM roles.'
+        },
+        {
+          question: 'How often should backup restores be tested?',
+          answer: 'Run automated staging restores weekly for tier-zero transactional databases and monthly for secondary services.'
+        }
+      ],
+      metadata: richMetadata('Enterprise Cloud Backup Architecture Playbook', 'cloud backup')
+    });
+
+    const missingConclusionArticle = makeSubstantial(false);
+    const substantialCompleteArticle = makeSubstantial(true);
+
+    // 5. Poor paragraph structure (huge unbroken paragraphs + long run-on sentences + zero lists)
+    const runOnClause = Array.from({ length: 42 }, () => 'operational database backup validation pipelines').join(' ');
+    const hugeParagraph = Array.from({ length: 185 }, () => 'backup').join(' ');
+    const poorParagraphStructure = {
+      title: 'Cloud Backup Engineering Operations Review',
+      primaryKeyword: 'cloud backup',
+      articleType: 'standard',
+      introduction: `Teams monitor cloud backup schedules because ${runOnClause}.`,
+      sections: [
+        {
+          heading: 'Single Unformatted Operations Section',
+          content: `${hugeParagraph} furthermore cloud backup workflows rely on ${runOnClause} while teams review storage logs carefully.`
+        },
+        {
+          heading: 'Secondary Unsplit Paragraph Section',
+          content: `${hugeParagraph} additionally recovery checks must validate snapshots.`
+        }
+      ],
+      conclusion: 'Maintain disciplined monitoring across all backup schedules.',
+      metadata: richMetadata('Cloud Backup Operations Review and Audit Notes', 'cloud backup')
+    };
+
+    const [rShort, rMedium, rStuffed, rNoConc, rPoorPara, rSubstantial] = await Promise.all([
+      validateArticleQuality({ article: shortNoHeadings, userId: userA._id, websiteId: websiteA._id }),
+      validateArticleQuality({ article: mediumStructured, userId: userA._id, websiteId: websiteA._id }),
+      validateArticleQuality({ article: stuffedAndRepeated, userId: userA._id, websiteId: websiteA._id }),
+      validateArticleQuality({ article: missingConclusionArticle, userId: userA._id, websiteId: websiteA._id }),
+      validateArticleQuality({ article: poorParagraphStructure, userId: userA._id, websiteId: websiteA._id }),
+      validateArticleQuality({ article: substantialCompleteArticle, userId: userA._id, websiteId: websiteA._id })
+    ]);
+
+    console.log('QUALITY_SCORES_BY_SAMPLE:', {
+      shortNoHeadings: rShort.overallScore,
+      mediumStructured: rMedium.overallScore,
+      stuffedAndRepeated: rStuffed.overallScore,
+      missingConclusionArticle: rNoConc.overallScore,
+      poorParagraphStructure: rPoorPara.overallScore,
+      substantialCompleteArticle: rSubstantial.overallScore
+    });
+
+    // Verify genuine differentiation — never frozen on 88%
+    assert.ok(rShort.overallScore < 40, `Expected short article < 40, got ${rShort.overallScore}`);
+    assert.ok(
+      rSubstantial.overallScore >= 85 && rSubstantial.overallScore > rMedium.overallScore,
+      `Expected substantial (${rSubstantial.overallScore}) >= 85 and > medium (${rMedium.overallScore})`
+    );
+    assert.ok(
+      rNoConc.overallScore < rSubstantial.overallScore,
+      `Expected missing conclusion (${rNoConc.overallScore}) < complete (${rSubstantial.overallScore})`
+    );
+    assert.ok(
+      rStuffed.overallScore < rMedium.overallScore,
+      `Expected stuffed/repeated (${rStuffed.overallScore}) < medium (${rMedium.overallScore})`
+    );
+    assert.ok(
+      rPoorPara.overallScore < rMedium.overallScore,
+      `Expected poor paragraph structure (${rPoorPara.overallScore}) < medium (${rMedium.overallScore})`
+    );
+
+    const noConcMap = Object.fromEntries(rNoConc.checks.map((c) => [c.key, c]));
+    assert.equal(noConcMap.conclusion_quality.status, 'fail');
+    assert.ok(rNoConc.warnings.some((w) => /Conclusion is missing/i.test(w)));
+
+    const stuffedMap = Object.fromEntries(rStuffed.checks.map((c) => [c.key, c]));
+    assert.equal(stuffedMap.repetition_duplication.status, 'fail');
+    assert.equal(stuffedMap.keyword_usage_density.status, 'fail');
+    assert.ok(rStuffed.warnings.some((w) => /Keyword stuffing/i.test(w)));
+    assert.ok(rStuffed.warnings.some((w) => /duplication|duplicated/i.test(w)));
+
+    const poorParaMap = Object.fromEntries(rPoorPara.checks.map((c) => [c.key, c]));
+    assert.equal(poorParaMap.paragraph_length.status, 'fail');
+    assert.equal(poorParaMap.readability.status, 'fail');
+
+    // End-to-end API /validate with live draftSnapshot recalculates score on edited article content
+    const savedDoc = await Article.create({
+      userId: userA._id,
+      websiteId: websiteA._id,
+      slug: 'enterprise-cloud-backup-test',
+      status: 'draft',
+      ...shortNoHeadings
+    });
+
+    const firstVal = await request(app)
+      .post(`/api/articles/${websiteA._id}/${savedDoc._id}/validate`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ draftSnapshot: shortNoHeadings });
+    assert.equal(firstVal.status, 200);
+    const firstScore = firstVal.body.qualityReport.overallScore;
+
+    const editedVal = await request(app)
+      .post(`/api/articles/${websiteA._id}/${savedDoc._id}/validate`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ draftSnapshot: substantialCompleteArticle });
+    assert.equal(editedVal.status, 200);
+    assert.equal(editedVal.body.validatedUnsavedDraft, true);
+    const updatedScore = editedVal.body.qualityReport.overallScore;
+    assert.ok(
+      updatedScore > firstScore + 30,
+      `Expected live edit recheck to raise score substantially (${firstScore} -> ${updatedScore})`
+    );
+  });
 });

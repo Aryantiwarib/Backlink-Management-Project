@@ -6,9 +6,6 @@ import {
   Eye,
   Sparkles,
   Image as ImageIcon,
-  CheckCircle2,
-  AlertTriangle,
-  XCircle,
   Plus,
   Trash2,
   ArrowUp,
@@ -25,6 +22,7 @@ import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/common/Modal';
 import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
 import { ArticlePreviewOverlayModal } from '../components/content/ArticlePreviewOverlayModal';
+import { ArticleQualityPanel } from '../components/content/ArticleQualityPanel';
 import {
   buildFeaturedImagePromptClient,
   buildSectionImagePromptClient
@@ -108,6 +106,9 @@ export const ArticleEditorPage = () => {
     featuredImageAltText: ''
   });
   const [qualityReport, setQualityReport] = useState(null);
+  const [validationError, setValidationError] = useState(null);
+  const [savedContentFingerprint, setSavedContentFingerprint] = useState('');
+  const [lastCheckedFingerprint, setLastCheckedFingerprint] = useState('');
 
   const [saving, setSaving] = useState(false);
   const [regeneratingMetadata, setRegeneratingMetadata] = useState(false);
@@ -168,7 +169,7 @@ export const ArticleEditorPage = () => {
         introduction: doc.introduction
       })
     );
-    setMetadata({
+    const normalizedMeta = {
       seoTitle: doc.metadata?.seoTitle || '',
       metaDescription: doc.metadata?.metaDescription || '',
       slug: doc.metadata?.slug || doc.slug || '',
@@ -178,8 +179,49 @@ export const ArticleEditorPage = () => {
       ogTitle: doc.metadata?.ogTitle || '',
       ogDescription: doc.metadata?.ogDescription || '',
       featuredImageAltText: doc.metadata?.featuredImageAltText || ''
+    };
+    const normalizedSec = [...(doc.sections || [])]
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+      .map((sec, idx) => ({
+        _id: sec._id || undefined,
+        heading: sec.heading || '',
+        content: sec.content || '',
+        order: idx,
+        subsections: (sec.subsections || []).map((sub) => ({
+          _id: sub._id || undefined,
+          title: sub.title || '',
+          content: sub.content || ''
+        })),
+        mediaAssetId: sec.mediaAssetId || null,
+        imageUrl: sec.imageUrl || null,
+        imageAltText: sec.imageAltText || ''
+      }));
+    const normalizedFaqs = (doc.faqs || []).map((f) => ({
+      _id: f._id || undefined,
+      question: f.question || '',
+      answer: f.answer || ''
+    }));
+    const secondaryStr = (doc.secondaryKeywords || []).join(', ');
+    const fp = JSON.stringify({
+      title: doc.title || '',
+      slug: doc.slug || doc.metadata?.slug || '',
+      primaryKeyword: doc.primaryKeyword || '',
+      secondaryKeywordsText: secondaryStr,
+      introduction: doc.introduction || '',
+      sections: normalizedSec,
+      conclusion: doc.conclusion || '',
+      faqs: normalizedFaqs,
+      featuredImage: doc.featuredImage || null,
+      metadata: normalizedMeta
     });
+
+    setMetadata(normalizedMeta);
     setQualityReport(doc.qualityReport || null);
+    setValidationError(null);
+    setSavedContentFingerprint(fp);
+    if (doc.qualityReport) {
+      setLastCheckedFingerprint(fp);
+    }
   }, []);
 
   const loadData = useCallback(async () => {
@@ -470,16 +512,77 @@ export const ArticleEditorPage = () => {
     }
   };
 
+  const currentContentFingerprint = useMemo(
+    () =>
+      JSON.stringify({
+        title,
+        slug,
+        primaryKeyword,
+        secondaryKeywordsText,
+        introduction,
+        sections,
+        conclusion,
+        faqs,
+        featuredImage,
+        metadata
+      }),
+    [
+      title,
+      slug,
+      primaryKeyword,
+      secondaryKeywordsText,
+      introduction,
+      sections,
+      conclusion,
+      faqs,
+      featuredImage,
+      metadata
+    ]
+  );
+
+  const isQualityReportOutdated = Boolean(
+    qualityReport && lastCheckedFingerprint && currentContentFingerprint !== lastCheckedFingerprint
+  );
+  const hasUnsavedEdits = Boolean(
+    savedContentFingerprint && currentContentFingerprint !== savedContentFingerprint
+  );
+
   const handleRunQualityCheck = async () => {
     if (!websiteId || !articleId) return;
     setValidating(true);
+    setValidationError(null);
+    const snapshotFingerprint = currentContentFingerprint;
+    const parsedSecondary = secondaryKeywordsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
     try {
-      const res = await articleService.validateArticle(websiteId, articleId);
-      if (res?.article) hydrateFromArticle(res.article);
-      if (res?.qualityReport) setQualityReport(res.qualityReport);
-      addToast('Quality validation completed.', 'success');
+      const draftSnapshot = {
+        title,
+        slug,
+        primaryKeyword,
+        secondaryKeywords: parsedSecondary,
+        introduction,
+        sections,
+        conclusion,
+        faqs,
+        featuredImage,
+        metadata
+      };
+      const res = await articleService.validateArticle(websiteId, articleId, draftSnapshot);
+      if (res?.article && !res.validatedUnsavedDraft) {
+        hydrateFromArticle(res.article);
+      }
+      if (res?.qualityReport) {
+        setQualityReport(res.qualityReport);
+        setLastCheckedFingerprint(snapshotFingerprint);
+      }
+      addToast('Quality analysis updated for your current article.', 'success');
     } catch (err) {
-      addToast(err.response?.data?.message || 'Quality validation failed.', 'error');
+      const msg = err?.message || err?.response?.data?.message || 'Quality validation failed.';
+      setValidationError(msg);
+      addToast(msg, 'error');
     } finally {
       setValidating(false);
     }
@@ -1358,175 +1461,13 @@ export const ArticleEditorPage = () => {
 
       {/* TAB 4: QUALITY CHECK */}
       {activeTab === 'quality' && (
-        <div className="space-y-5">
-          <div className="surface-card p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div>
-              <h2 className="text-base font-semibold text-text-primary">Content Quality Validation</h2>
-              <p className="text-xs text-text-muted mt-0.5">
-                Structural, readability, metadata, and image alt-text checks. Save latest edits before re-checking.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={handleRunQualityCheck}
-              disabled={validating}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-medium disabled:opacity-50"
-            >
-              <ShieldCheck className="w-4 h-4" />
-              {validating ? 'Validating...' : 'Run Quality Check'}
-            </button>
-          </div>
-
-          {!qualityReport ? (
-            <div className="surface-card p-8 text-center text-sm text-text-secondary">
-              No quality report generated yet. Click Run Quality Check above to evaluate this article.
-            </div>
-          ) : (
-            <div className="space-y-5">
-              {/* Summary Strip */}
-              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-                <div className="surface-card p-4">
-                  <div className="text-xs text-text-muted">Quality Score</div>
-                  <div className="text-2xl font-bold text-emerald-400 mt-1">
-                    {qualityReport.overallScore}%
-                  </div>
-                </div>
-                <div className="surface-card p-4">
-                  <div className="text-xs text-text-muted">Passed</div>
-                  <div className="text-2xl font-bold text-text-primary mt-1">
-                    {qualityReport.summary?.passedCount ?? 0}
-                  </div>
-                </div>
-                <div className="surface-card p-4">
-                  <div className="text-xs text-text-muted">Warnings</div>
-                  <div className="text-2xl font-bold text-amber-400 mt-1">
-                    {qualityReport.summary?.warningCount ?? 0}
-                  </div>
-                </div>
-                <div className="surface-card p-4">
-                  <div className="text-xs text-text-muted">Failed</div>
-                  <div className="text-2xl font-bold text-red-400 mt-1">
-                    {qualityReport.summary?.failedCount ?? 0}
-                  </div>
-                </div>
-                <div className="surface-card p-4">
-                  <div className="text-xs text-text-muted">Avg Sentence</div>
-                  <div className="text-2xl font-bold text-text-primary mt-1">
-                    {qualityReport.summary?.avgWordsPerSentence ?? 0} w
-                  </div>
-                </div>
-              </div>
-
-              {/* Measured Keyword Data (from Phase 2) */}
-              {qualityReport.measuredKeywordData && (
-                <div className="surface-card p-5 space-y-2 border border-emerald-500/20">
-                  <div className="text-xs font-semibold text-emerald-400 uppercase tracking-wider">
-                    Measured Phase 2 Keyword Metrics ({qualityReport.measuredKeywordData.source})
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
-                    <div>
-                      <span className="text-text-muted block">Keyword</span>
-                      <span className="text-text-primary font-medium">
-                        {qualityReport.measuredKeywordData.keyword}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-text-muted block">Search Volume</span>
-                      <span className="text-text-primary font-medium">
-                        {qualityReport.measuredKeywordData.searchVolume ?? 'N/A'}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-text-muted block">Difficulty</span>
-                      <span className="text-text-primary font-medium">
-                        {qualityReport.measuredKeywordData.keywordDifficulty ?? 'N/A'}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-text-muted block">CPC</span>
-                      <span className="text-text-primary font-medium">
-                        {qualityReport.measuredKeywordData.cpc ?? 'N/A'}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-text-muted block">Intent</span>
-                      <span className="text-text-primary font-medium capitalize">
-                        {qualityReport.measuredKeywordData.searchIntent || 'N/A'}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Checklist */}
-              <div className="surface-card p-5 space-y-3">
-                <h3 className="text-sm font-semibold text-text-primary">Validation Checks</h3>
-                <div className="divide-y divide-white/[0.06]">
-                  {(qualityReport.checks || []).map((chk) => (
-                    <div key={chk.key} className="py-3 flex items-start gap-3">
-                      {chk.status === 'pass' && (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                      )}
-                      {chk.status === 'warning' && (
-                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                      )}
-                      {chk.status === 'fail' && (
-                        <XCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                      )}
-                      <div className="space-y-0.5">
-                        <div className="text-xs font-semibold text-text-primary">{chk.label}</div>
-                        <div className="text-xs text-text-secondary">{chk.message}</div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Warnings / Suggestions + Internal Linking */}
-              {(qualityReport.suggestions?.length > 0 ||
-                qualityReport.internalLinkOpportunities?.length > 0) && (
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                  {qualityReport.suggestions?.length > 0 && (
-                    <div className="surface-card p-5 space-y-2">
-                      <h3 className="text-sm font-semibold text-text-primary">Suggestions</h3>
-                      <ul className="list-disc pl-4 space-y-1.5 text-xs text-text-secondary">
-                        {qualityReport.suggestions.map((s, i) => (
-                          <li key={i}>{s}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  {qualityReport.internalLinkOpportunities?.length > 0 && (
-                    <div className="surface-card p-5 space-y-2">
-                      <h3 className="text-sm font-semibold text-text-primary">
-                        Internal Link Opportunities
-                      </h3>
-                      <ul className="space-y-2 text-xs">
-                        {qualityReport.internalLinkOpportunities.map((opp, i) => (
-                          <li
-                            key={i}
-                            className="p-2.5 rounded-lg bg-[#0B0D10]/60 border border-white/[0.06]"
-                          >
-                            <div className="font-medium text-text-primary">{opp.title}</div>
-                            <div className="text-text-muted">
-                              Anchor suggestion: {opp.anchorSuggestion}
-                              {opp.slug ? ` • Slug: ${opp.slug}` : ''}
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {qualityReport.disclaimer && (
-                <p className="text-xs text-text-muted italic">{qualityReport.disclaimer}</p>
-              )}
-            </div>
-          )}
-        </div>
+        <ArticleQualityPanel
+          qualityReport={qualityReport}
+          validating={validating}
+          validationError={validationError}
+          isOutdated={isQualityReportOutdated}
+          onRunQualityCheck={handleRunQualityCheck}
+        />
       )}
 
       {/* Credit Confirmation Modal */}
@@ -1596,6 +1537,7 @@ export const ArticleEditorPage = () => {
         isOpen={previewOpen}
         articleId={article?._id}
         websiteId={websiteId}
+        hasUnsavedEdits={hasUnsavedEdits}
         onClose={() => setPreviewOpen(false)}
       />
     </div>

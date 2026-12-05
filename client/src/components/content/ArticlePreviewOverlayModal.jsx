@@ -1,11 +1,12 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   X,
   Download,
   Loader2,
   ZoomIn,
   HelpCircle,
-  AlertCircle
+  AlertCircle,
+  FileText
 } from 'lucide-react';
 import { articleService } from '../../api/articleService';
 import { useWebsite } from '../../context/WebsiteContext';
@@ -14,9 +15,19 @@ import { useToast } from '../../context/ToastContext';
 import { ImageLightboxModal } from './ImageLightboxModal';
 import { FormattedProse } from './FormattedProse';
 
+const EXIT_ANIMATION_MS = 230;
+
+function prefersReducedMotion() {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 /**
- * Full-screen, distraction-free pure white editorial article preview modal.
- * Keeps surrounding app shell hidden while preserving editor/dashboard route state.
+ * Floating white editorial article popup modal with dark backdrop blur,
+ * smooth entrance/exit animation, separated toolbar, and independent image lightbox.
  */
 export const ArticlePreviewOverlayModal = ({
   isOpen,
@@ -43,6 +54,81 @@ export const ArticlePreviewOverlayModal = ({
 
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(0);
+
+  // Render & animation lifecycle so opening/closing animate smoothly and SSR renders open markup cleanly
+  const isServer = typeof window === 'undefined';
+  const [shouldRender, setShouldRender] = useState(Boolean(isOpen));
+  const [isAnimatingOpen, setIsAnimatingOpen] = useState(Boolean(isOpen && isServer));
+  const closeTimerRef = useRef(null);
+  const closingRequestedRef = useRef(false);
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) {
+      clearCloseTimer();
+      closingRequestedRef.current = false;
+      setShouldRender(true);
+      if (prefersReducedMotion()) {
+        setIsAnimatingOpen(true);
+        return undefined;
+      }
+      setIsAnimatingOpen(false);
+      let raf2 = 0;
+      const raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          setIsAnimatingOpen(true);
+        });
+      });
+      return () => {
+        window.cancelAnimationFrame(raf1);
+        window.cancelAnimationFrame(raf2);
+      };
+    }
+
+    if (shouldRender) {
+      setIsAnimatingOpen(false);
+      clearCloseTimer();
+      if (prefersReducedMotion()) {
+        setShouldRender(false);
+        return undefined;
+      }
+      closeTimerRef.current = setTimeout(() => {
+        setShouldRender(false);
+        closeTimerRef.current = null;
+      }, EXIT_ANIMATION_MS);
+    }
+
+    return undefined;
+  }, [isOpen, shouldRender, clearCloseTimer]);
+
+  useEffect(() => () => clearCloseTimer(), [clearCloseTimer]);
+
+  const handleRequestClose = useCallback(() => {
+    if (lightboxOpen || closingRequestedRef.current) return;
+    closingRequestedRef.current = true;
+    clearCloseTimer();
+
+    if (prefersReducedMotion()) {
+      setIsAnimatingOpen(false);
+      setShouldRender(false);
+      onClose?.();
+      return;
+    }
+
+    setIsAnimatingOpen(false);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      setShouldRender(false);
+      closingRequestedRef.current = false;
+      onClose?.();
+    }, EXIT_ANIMATION_MS);
+  }, [lightboxOpen, clearCloseTimer, onClose]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -82,16 +168,16 @@ export const ArticlePreviewOverlayModal = ({
     };
   }, [isOpen, websiteId, articleId, initialPreview]);
 
-  // Lock background page scroll and close cleanly on Escape (when Lightbox is closed)
+  // Lock background page scroll and close smoothly on Escape (only when Lightbox is closed)
   useEffect(() => {
-    if (!isOpen) return undefined;
+    if (!shouldRender) return undefined;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
 
     const handleKey = (e) => {
       if (e.key === 'Escape' && !lightboxOpen) {
         e.preventDefault();
-        onClose();
+        handleRequestClose();
       }
     };
     window.addEventListener('keydown', handleKey);
@@ -99,7 +185,7 @@ export const ArticlePreviewOverlayModal = ({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', handleKey);
     };
-  }, [isOpen, lightboxOpen, onClose]);
+  }, [shouldRender, lightboxOpen, handleRequestClose]);
 
   const orderedSections = useMemo(
     () =>
@@ -135,7 +221,7 @@ export const ArticlePreviewOverlayModal = ({
     return list;
   }, [preview, orderedSections]);
 
-  if (!isOpen) return null;
+  if (!shouldRender) return null;
 
   const openImageInLightbox = (key) => {
     const idx = galleryImages.findIndex((img) => img.key === key);
@@ -182,86 +268,110 @@ export const ArticlePreviewOverlayModal = ({
   const authorOrSite = user?.name || activeWebsite?.name || activeWebsite?.domain || null;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={preview?.title ? `Article Preview: ${preview.title}` : 'Article Preview'}
-      className="fixed inset-0 z-40 bg-white text-slate-900 flex flex-col overflow-hidden"
-    >
-      {/* Minimal White Toolbar (Excluded from PDF Export) */}
-      <header className="shrink-0 bg-white border-b border-slate-200 px-4 sm:px-8 py-3 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-xs font-medium text-slate-500 truncate">
-            {activeWebsite?.domain ? activeWebsite.domain : 'Article Preview'}
-          </span>
-          {hasUnsavedEdits && (
-            <span className="hidden sm:inline-block text-[11px] px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
-              Showing saved version — save edits first to update PDF
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={handleDownloadPdf}
-            disabled={downloadingPdf || loading || !preview}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium transition-colors disabled:opacity-50"
-          >
-            {downloadingPdf ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-600" />
-                Generating PDF...
-              </>
-            ) : (
-              <>
-                <Download className="w-3.5 h-3.5 text-slate-700" />
-                Download PDF
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close Preview"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium transition-colors"
-          >
-            <X className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Close Preview</span>
-          </button>
-        </div>
-      </header>
-
-      {/* Independently Scrollable Pure White Blog Reading Body */}
-      <main className="flex-1 overflow-y-auto bg-white">
-        {loading ? (
-          <div className="max-w-[740px] mx-auto px-5 sm:px-10 py-14 space-y-6">
-            <div className="h-5 w-32 bg-slate-100 rounded animate-pulse" />
-            <div className="h-12 w-full bg-slate-100 rounded animate-pulse" />
-            <div className="h-6 w-3/4 bg-slate-100 rounded animate-pulse" />
-            <div className="h-72 w-full bg-slate-100 rounded-xl animate-pulse" />
-            <div className="space-y-3">
-              <div className="h-4 w-full bg-slate-100 rounded animate-pulse" />
-              <div className="h-4 w-5/6 bg-slate-100 rounded animate-pulse" />
+    <>
+      {/* Dark translucent backdrop with subtle blur */}
+      <div
+        role="presentation"
+        onClick={handleRequestClose}
+        className={`fixed inset-0 z-40 flex items-center justify-center p-2.5 sm:p-6 md:p-8 bg-slate-950/75 backdrop-blur-sm article-preview-backdrop ${
+          isAnimatingOpen ? 'article-preview-backdrop--open' : 'article-preview-backdrop--closed'
+        }`}
+      >
+        {/* Centered floating editorial document popup (~860px desktop width, ~88vh height) */}
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={preview?.title ? `Article Preview: ${preview.title}` : 'Article Preview'}
+          onClick={(e) => e.stopPropagation()}
+          className={`w-full max-w-[860px] h-[92vh] sm:h-[88vh] max-h-[88vh] bg-white text-slate-900 rounded-xl sm:rounded-2xl shadow-[0_32px_90px_-16px_rgba(0,0,0,0.65)] ring-1 ring-black/10 flex flex-col overflow-hidden article-preview-card ${
+            isAnimatingOpen ? 'article-preview-card--open' : 'article-preview-card--closed'
+          }`}
+        >
+          {/* Visually separated minimal popup toolbar (excluded from PDF export) */}
+          <header className="shrink-0 bg-slate-50/95 border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold tracking-wide text-slate-800 shrink-0">
+                <FileText className="w-3.5 h-3.5 text-slate-500" />
+                Article Preview
+              </span>
+              {activeWebsite?.domain && (
+                <>
+                  <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="hidden sm:inline text-xs text-slate-500 truncate">
+                    {activeWebsite.domain}
+                  </span>
+                </>
+              )}
+              {hasUnsavedEdits && (
+                <span className="hidden md:inline-block text-[11px] px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 truncate">
+                  Saved version — save edits first to update PDF
+                </span>
+              )}
             </div>
-          </div>
-        ) : loadError || !preview ? (
-          <div className="max-w-lg mx-auto px-6 py-24 text-center space-y-4">
-            <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
-            <p className="text-sm text-slate-700">
-              {loadError || 'Unable to load article preview.'}
-            </p>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium"
-            >
-              Close Preview
-            </button>
-          </div>
-        ) : (
-          <article className="max-w-[740px] mx-auto px-5 sm:px-10 py-10 sm:py-16 space-y-8">
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleDownloadPdf}
+                disabled={downloadingPdf || loading || !preview}
+                className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-medium transition-colors disabled:opacity-50"
+              >
+                {downloadingPdf ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-600" />
+                    Generating PDF...
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-3.5 h-3.5 text-slate-700" />
+                    Download PDF
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRequestClose}
+                aria-label="Close Preview"
+                className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Close Preview</span>
+              </button>
+            </div>
+          </header>
+
+          {/* Independently Scrollable Pure White Blog Reading Surface */}
+          <main className="flex-1 overflow-y-auto bg-white">
+            {loading ? (
+              <div className="max-w-[680px] mx-auto px-5 sm:px-10 py-12 space-y-6">
+                <div className="h-5 w-32 bg-slate-100 rounded animate-pulse" />
+                <div className="h-12 w-full bg-slate-100 rounded animate-pulse" />
+                <div className="h-6 w-3/4 bg-slate-100 rounded animate-pulse" />
+                <div className="h-72 w-full bg-slate-100 rounded-xl animate-pulse" />
+                <div className="space-y-3">
+                  <div className="h-4 w-full bg-slate-100 rounded animate-pulse" />
+                  <div className="h-4 w-5/6 bg-slate-100 rounded animate-pulse" />
+                </div>
+              </div>
+            ) : loadError || !preview ? (
+              <div className="max-w-lg mx-auto px-6 py-24 text-center space-y-4">
+                <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
+                <p className="text-sm text-slate-700">
+                  {loadError || 'Unable to load article preview.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleRequestClose}
+                  className="px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium"
+                >
+                  Close Preview
+                </button>
+              </div>
+            ) : (
+              <article className="max-w-[680px] mx-auto px-5 sm:px-10 py-8 sm:py-12 space-y-8">
             {/* Editorial Blog Header */}
             <header className="space-y-4 border-b border-slate-200 pb-8">
               {preview.primaryKeyword && (
@@ -430,10 +540,12 @@ export const ArticlePreviewOverlayModal = ({
               </footer>
             )}
           </article>
-        )}
-      </main>
+            )}
+          </main>
+        </div>
+      </div>
 
-      {/* Full Image Lightbox */}
+      {/* Full Image Lightbox rendered outside transformed popup so viewport positioning & Escape remain independent */}
       <ImageLightboxModal
         isOpen={lightboxOpen}
         images={galleryImages}
@@ -441,6 +553,6 @@ export const ArticlePreviewOverlayModal = ({
         onClose={() => setLightboxOpen(false)}
         onSelectIndex={(idx) => setLightboxIndex(idx)}
       />
-    </div>
+    </>
   );
 };

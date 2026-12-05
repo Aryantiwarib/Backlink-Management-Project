@@ -888,7 +888,7 @@ export class ArticleService {
     };
   }
 
-  async validateArticle({ userId, websiteId, articleId }) {
+  async validateArticle({ userId, websiteId, articleId, draftSnapshot = null }) {
     await verifyOwnedWebsite(websiteId, userId);
     if (!mongoose.Types.ObjectId.isValid(String(articleId || ''))) {
       throw createArticleError('Valid articleId is required.', 'INVALID_ARTICLE_ID', 400);
@@ -899,16 +899,50 @@ export class ArticleService {
       throw createArticleError('Article not found.', 'ARTICLE_NOT_FOUND', 404);
     }
 
+    const baseObj = article.toObject();
+    const hasDraftSnapshot = Boolean(draftSnapshot && typeof draftSnapshot === 'object');
+    const evaluationTarget = hasDraftSnapshot
+      ? {
+          ...baseObj,
+          ...(draftSnapshot.title !== undefined ? { title: String(draftSnapshot.title || '') } : {}),
+          ...(draftSnapshot.slug !== undefined ? { slug: String(draftSnapshot.slug || '') } : {}),
+          ...(draftSnapshot.primaryKeyword !== undefined
+            ? { primaryKeyword: String(draftSnapshot.primaryKeyword || '') }
+            : {}),
+          ...(Array.isArray(draftSnapshot.secondaryKeywords)
+            ? { secondaryKeywords: draftSnapshot.secondaryKeywords }
+            : {}),
+          ...(draftSnapshot.introduction !== undefined
+            ? { introduction: String(draftSnapshot.introduction || '') }
+            : {}),
+          ...(Array.isArray(draftSnapshot.sections) ? { sections: draftSnapshot.sections } : {}),
+          ...(draftSnapshot.conclusion !== undefined
+            ? { conclusion: String(draftSnapshot.conclusion || '') }
+            : {}),
+          ...(Array.isArray(draftSnapshot.faqs) ? { faqs: draftSnapshot.faqs } : {}),
+          ...(draftSnapshot.featuredImage !== undefined
+            ? { featuredImage: draftSnapshot.featuredImage }
+            : {}),
+          ...(draftSnapshot.metadata && typeof draftSnapshot.metadata === 'object'
+            ? { metadata: { ...(baseObj.metadata || {}), ...draftSnapshot.metadata } }
+            : {})
+        }
+      : article;
+
     const qualityReport = await validateArticleQuality({
-      article,
+      article: evaluationTarget,
       userId,
       websiteId
     });
-    article.qualityReport = qualityReport;
-    await article.save();
+
+    if (!hasDraftSnapshot) {
+      article.qualityReport = qualityReport;
+      await article.save();
+    }
 
     return {
-      article: article.toObject(),
+      article: hasDraftSnapshot ? null : article.toObject(),
+      validatedUnsavedDraft: hasDraftSnapshot,
       qualityReport
     };
   }

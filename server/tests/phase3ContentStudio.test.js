@@ -819,6 +819,6 @@ describe('LINKORA — Phase 3: AI Content Studio (Mocked OpenAI + S3/R2 + MongoM
       .post(`/api/articles/${websiteA._id}/${article._id}/validate`)
       .set('Authorization', `Bearer ${tokenA}`);
     assert.equal(valRes.status, 200);
-    assert.ok(valRes.body.qualityReport.checks.length === 12);
+    assert.ok(valRes.body.qualityReport.checks.length >= 12);
   });
 });

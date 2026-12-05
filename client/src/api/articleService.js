@@ -97,11 +97,12 @@ export const articleService = {
     return parseJsonResponse(res, 'Failed to regenerate SEO metadata');
   },
 
-  async validateArticle(websiteId, articleId) {
+  async validateArticle(websiteId, articleId, draftSnapshot = null) {
     const res = await fetch(`${API_BASE}/articles/${websiteId}/${articleId}/validate`, {
       method: 'POST',
       headers: getAuthHeaders(),
-      credentials: 'include'
+      credentials: 'include',
+      ...(draftSnapshot ? { body: JSON.stringify({ draftSnapshot }) } : {})
     });
     return parseJsonResponse(res, 'Content quality validation failed');
   },

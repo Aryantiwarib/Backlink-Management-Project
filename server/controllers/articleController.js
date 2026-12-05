@@ -217,7 +217,8 @@ export async function validateArticle(req, res, next) {
     const result = await articleService.validateArticle({
       userId,
       websiteId,
-      articleId
+      articleId,
+      draftSnapshot: req.body?.draftSnapshot || null
     });
 
     return res.status(200).json({
