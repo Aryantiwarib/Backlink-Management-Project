@@ -115,8 +115,10 @@ export const TopHeader = () => {
         return { section: 'System', page: 'Subscription & Billing' };
       case '/admin/discount-tokens':
         return { section: 'Admin', page: 'Discount Tokens' };
+      case '/integrations/wordpress':
+        return { section: 'Integrations', page: 'WordPress Connections' };
       case '/settings':
-        return { section: 'System', page: 'Settings' };
+        return { section: 'System', page: 'WordPress & Integrations' };
       default:
         return { section: 'Overview', page: 'Dashboard' };
     }

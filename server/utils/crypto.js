@@ -52,3 +52,87 @@ export function decryptToken(encryptedData) {
     return null;
   }
 }
+
+const WP_SECRET_PREFIX = 'wp_v1';
+
+/**
+ * Resolves the server-side encryption key strictly from environment configuration.
+ * Never falls back to hardcoded secrets for WordPress credentials.
+ */
+export function resolveWordPressEncryptionKey() {
+  const configured =
+    process.env.WORDPRESS_ENCRYPTION_KEY?.trim() ||
+    process.env.ENCRYPTION_KEY?.trim() ||
+    '';
+
+  if (!configured) {
+    const err = new Error(
+      'Server encryption key is not configured (WORDPRESS_ENCRYPTION_KEY or ENCRYPTION_KEY).'
+    );
+    err.code = 'WORDPRESS_ENCRYPTION_KEY_MISSING';
+    err.status = 500;
+    throw err;
+  }
+
+  return crypto
+    .createHash('sha256')
+    .update(`linkora-wordpress-cred-v1:${configured}`)
+    .digest();
+}
+
+/**
+ * Encrypt a WordPress Application Password using AES-256-GCM and a fresh 16-byte IV.
+ * Output format: wp_v1:<ivHex>:<authTagHex>:<cipherHex>
+ */
+export function encryptWordPressSecret(plaintext) {
+  if (!plaintext || typeof plaintext !== 'string' || !plaintext.trim()) {
+    const err = new Error('WordPress Application Password cannot be empty.');
+    err.code = 'WP_APP_PASSWORD_REQUIRED';
+    err.status = 400;
+    throw err;
+  }
+
+  const key = resolveWordPressEncryptionKey();
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
+
+  let encrypted = cipher.update(plaintext, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const authTag = cipher.getAuthTag().toString('hex');
+
+  return `${WP_SECRET_PREFIX}:${iv.toString('hex')}:${authTag}:${encrypted}`;
+}
+
+/**
+ * Decrypt a stored WordPress Application Password strictly verifying prefix & GCM tag.
+ */
+export function decryptWordPressSecret(encryptedPayload) {
+  if (!encryptedPayload || typeof encryptedPayload !== 'string') {
+    return null;
+  }
+
+  const parts = encryptedPayload.split(':');
+  if (parts.length !== 4 || parts[0] !== WP_SECRET_PREFIX) {
+    return null;
+  }
+
+  const [, ivHex, tagHex, cipherHex] = parts;
+  const key = resolveWordPressEncryptionKey();
+
+  try {
+    const iv = Buffer.from(ivHex, 'hex');
+    const authTag = Buffer.from(tagHex, 'hex');
+    if (iv.length !== IV_LENGTH || authTag.length !== TAG_LENGTH) {
+      return null;
+    }
+
+    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+    decipher.setAuthTag(authTag);
+
+    let decrypted = decipher.update(cipherHex, 'hex', 'utf8');
+    decrypted += decipher.final('utf8');
+    return decrypted;
+  } catch {
+    return null;
+  }
+}

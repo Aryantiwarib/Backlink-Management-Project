@@ -30,6 +30,7 @@ import { ContentStudioDashboardPage } from './pages/ContentStudioDashboardPage';
 import { CreateArticlePage } from './pages/CreateArticlePage';
 import { ArticleEditorPage } from './pages/ArticleEditorPage';
 import { ArticlePreviewPage } from './pages/ArticlePreviewPage';
+import { WordPressIntegrationsPage } from './pages/WordPressIntegrationsPage';
 import { ComingSoonPage } from './pages/ComingSoonPage';
 import { LoginPage } from './pages/LoginPage';
 import { SignupPage } from './pages/SignupPage';
@@ -82,7 +83,8 @@ function App() {
                         <Route path="admin/discount-tokens" element={<AdminDiscountTokensPage />} />
                         <Route path="admin/image-credits" element={<AdminImageCreditsPage />} />
                       </Route>
-                      <Route path="settings" element={<ComingSoonPage />} />
+                      <Route path="integrations/wordpress" element={<WordPressIntegrationsPage />} />
+                      <Route path="settings" element={<WordPressIntegrationsPage />} />
                     </Route>
                   </Route>
 

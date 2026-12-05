@@ -25,7 +25,8 @@ import {
   CreditCard,
   Coins,
   Ticket,
-  Search
+  Search,
+  Plug
 } from 'lucide-react';
 import { useDashboard } from '../context/DashboardContext';
 import { useAuth } from '../context/AuthContext';
@@ -104,6 +105,7 @@ export const Sidebar = () => {
       group: 'SYSTEM',
       items: [
         { label: 'Subscription & Billing', path: '/subscription', icon: CreditCard },
+        { label: 'WordPress', path: '/integrations/wordpress', icon: Plug },
         { label: 'Settings', path: '/settings', icon: Settings }
       ]
     },

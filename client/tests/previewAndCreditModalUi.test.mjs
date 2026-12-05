@@ -418,4 +418,56 @@ describe('LINKORA — Article Preview, Lightbox, PDF Action & Credit Modal UI', 
     assert.match(errHtml, /Service temporarily unavailable/);
     assert.doesNotMatch(errHtml, /64%/);
   });
+
+  it('renders WordPressIntegrationsPage and WordPressConnectionModal with green LINKORA theme, Application Password guide, and masked secret inputs', async () => {
+    const { WordPressIntegrationsPage } = await vite.ssrLoadModule(
+      '/src/pages/WordPressIntegrationsPage.jsx'
+    );
+    const { WordPressConnectionModal } = await vite.ssrLoadModule(
+      '/src/components/integrations/WordPressConnectionModal.jsx'
+    );
+
+    const pageHtml = renderToStaticMarkup(
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(
+          AuthProvider,
+          null,
+          React.createElement(
+            WebsiteProvider,
+            null,
+            React.createElement(
+              MemoryRouter,
+              { initialEntries: ['/integrations/wordpress'] },
+              React.createElement(WordPressIntegrationsPage)
+            )
+          )
+        )
+      )
+    );
+
+    assert.match(pageHtml, /WordPress Website Connections/);
+    assert.match(pageHtml, /Application Passwords/);
+    assert.match(pageHtml, /AES-256-GCM/);
+    assert.match(pageHtml, /Connect WordPress Site/);
+    assert.match(pageHtml, /emerald-/);
+
+    const modalHtml = renderToStaticMarkup(
+      React.createElement(WordPressConnectionModal, {
+        isOpen: true,
+        mode: 'create',
+        websites: [{ _id: 'w1', name: 'Main Site', domain: 'example.com' }],
+        activeWebsiteId: 'w1',
+        onClose: () => {},
+        onSaved: () => {}
+      })
+    );
+
+    assert.match(modalHtml, /Connect WordPress Website/);
+    assert.match(modalHtml, /How to generate a WordPress Application Password/);
+    assert.match(modalHtml, /type="password"/);
+    assert.match(modalHtml, /Test Connection/);
+    assert.match(modalHtml, /Connect &amp; Verify Site/);
+  });
 });
