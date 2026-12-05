@@ -24,6 +24,11 @@ import { useWebsite } from '../context/WebsiteContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/common/Modal';
 import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
+import { ArticlePreviewOverlayModal } from '../components/content/ArticlePreviewOverlayModal';
+import {
+  buildFeaturedImagePromptClient,
+  buildSectionImagePromptClient
+} from '../utils/articleImagePrompts';
 
 const TABS = [
   { id: 'content', label: 'Content Editor', icon: FileText },
@@ -115,6 +120,7 @@ export const ArticleEditorPage = () => {
   const [selectedSections, setSelectedSections] = useState({});
   const [confirmImageModal, setConfirmImageModal] = useState(false);
   const [buyCreditsModalOpen, setBuyCreditsModalOpen] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [generatingImages, setGeneratingImages] = useState(false);
   const [lastImageOutcome, setLastImageOutcome] = useState(null);
   const [pendingBatchKey, setPendingBatchKey] = useState(null);
@@ -156,7 +162,11 @@ export const ArticleEditorPage = () => {
     setFeaturedImage(doc.featuredImage || null);
     setFeaturedAltText(doc.featuredImage?.altText || doc.metadata?.featuredImageAltText || '');
     setFeaturedPrompt(
-      `Editorial featured illustration representing ${doc.primaryKeyword || doc.title}, clean modern digital design`
+      buildFeaturedImagePromptClient({
+        title: doc.title,
+        primaryKeyword: doc.primaryKeyword,
+        introduction: doc.introduction
+      })
     );
     setMetadata({
       seoTitle: doc.metadata?.seoTitle || '',
@@ -356,11 +366,18 @@ export const ArticleEditorPage = () => {
         delete next[sec._id];
         return next;
       }
+      const sectionIndex = sections.findIndex((s) => String(s._id) === String(sec._id));
       return {
         ...prev,
         [sec._id]: {
           selected: true,
-          prompt: `Clean editorial illustration supporting article section: "${sec.heading}" for keyword "${primaryKeyword || title}"`,
+          prompt: buildSectionImagePromptClient({
+            title,
+            primaryKeyword,
+            section: sec,
+            sectionIndex: sectionIndex >= 0 ? sectionIndex : 0,
+            allSections: sections
+          }),
           altText: `${sec.heading} illustration`
         }
       };
@@ -535,13 +552,14 @@ export const ArticleEditorPage = () => {
             ))}
           </select>
 
-          <Link
-            to={`/content-studio/${article._id}/preview`}
+          <button
+            type="button"
+            onClick={() => setPreviewOpen(true)}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/10 text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-white/[0.04]"
           >
             <Eye className="w-4 h-4" />
-            Preview
-          </Link>
+            Preview Article
+          </button>
 
           <button
             type="button"
@@ -1572,6 +1590,13 @@ export const ArticleEditorPage = () => {
         onClose={() => setBuyCreditsModalOpen(false)}
         currentBalance={creditBalance}
         onBalanceUpdated={(nextBal) => setCreditBalance(nextBal)}
+      />
+
+      <ArticlePreviewOverlayModal
+        isOpen={previewOpen}
+        articleId={article?._id}
+        websiteId={websiteId}
+        onClose={() => setPreviewOpen(false)}
       />
     </div>
   );

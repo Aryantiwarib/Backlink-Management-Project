@@ -16,6 +16,7 @@ import {
 } from '../openaiService.js';
 import { imageCreditService } from '../imageCreditService.js';
 import { computeArticleWordCount, validateArticleQuality } from './articleQualityService.js';
+import { buildFeaturedImagePrompt, buildSectionImagePrompt } from './articleImagePromptService.js';
 
 function createArticleError(message, code, status = 400, extra = {}) {
   const err = new Error(message);
@@ -705,10 +706,10 @@ export class ArticleService {
 
     const requests = [];
     const requestTargets = [];
+    const usedArchetypes = new Set();
 
     if (includeFeatured) {
-      const prompt = String(featuredPrompt || '').trim() ||
-        `Clean editorial featured blog illustration for an article titled "${article.title}" focused on "${article.primaryKeyword}"`;
+      const prompt = String(featuredPrompt || '').trim() || buildFeaturedImagePrompt({ article });
       const altText = String(featuredAltText || article.metadata?.featuredImageAltText || article.title).trim().slice(0, 300);
 
       requests.push({
@@ -723,7 +724,8 @@ export class ArticleService {
     }
 
     const cleanSectionRequests = Array.isArray(sectionRequests) ? sectionRequests : [];
-    for (const reqItem of cleanSectionRequests) {
+    for (let reqIdx = 0; reqIdx < cleanSectionRequests.length; reqIdx += 1) {
+      const reqItem = cleanSectionRequests[reqIdx];
       const sectionId = String(reqItem?.sectionId || '');
       const targetSec = (article.sections || []).find((s) => String(s._id) === sectionId);
       if (!targetSec) {
@@ -733,8 +735,15 @@ export class ArticleService {
           404
         );
       }
-      const prompt = String(reqItem?.prompt || '').trim() ||
-        `Clear, informative editorial diagram or illustration supporting the section "${targetSec.heading}" in an article about "${article.primaryKeyword}"`;
+      const sectionPos = (article.sections || []).findIndex((s) => String(s._id) === sectionId);
+      const prompt =
+        String(reqItem?.prompt || '').trim() ||
+        buildSectionImagePrompt({
+          article,
+          section: targetSec,
+          sectionIndex: sectionPos >= 0 ? sectionPos : reqIdx,
+          usedArchetypes
+        });
       const altText = String(reqItem?.altText || targetSec.heading).trim().slice(0, 300);
 
       requests.push({

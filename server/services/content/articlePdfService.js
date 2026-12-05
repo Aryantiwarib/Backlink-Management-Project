@@ -178,7 +178,8 @@ function parseProseBlocks(text) {
 }
 
 function ensureSpace(doc, neededHeight) {
-  if (doc.y + neededHeight > PAGE_BOTTOM_Y && doc.y > PAGE_MARGIN + 20) {
+  const usableBottom = doc.page.height - doc.page.margins.bottom;
+  if (doc.y + neededHeight > usableBottom && doc.y > PAGE_MARGIN + 20) {
     doc.addPage();
   }
 }
@@ -356,9 +357,16 @@ export async function generateArticlePdfBuffer({
   const imageBufferMap = new Map(resolvedImages.map((item) => [item.key, item.buf]));
 
   return new Promise((resolve, reject) => {
+    const bodyMargins = {
+      top: PAGE_MARGIN,
+      bottom: PAGE_MARGIN + FOOTER_RESERVE,
+      left: PAGE_MARGIN,
+      right: PAGE_MARGIN
+    };
+
     const doc = new PDFDocument({
       size: 'A4',
-      margin: PAGE_MARGIN,
+      margins: bodyMargins,
       bufferPages: true,
       info: {
         Title: article.title,
@@ -544,10 +552,15 @@ export async function generateArticlePdfBuffer({
       }
     }
 
-    // Page footers ("Page X of Y") across all buffered pages
+    // Page footers ("Page X of Y") across all buffered pages.
+    // Temporarily clear bottom margin on each switched page so drawing in the footer band
+    // below bodyMargins.bottom never causes PDFKit to auto-append blank trailing pages.
     const range = doc.bufferedPageRange();
     for (let i = range.start; i < range.start + range.count; i += 1) {
       doc.switchToPage(i);
+      const savedBottom = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
+
       const pageNum = i - range.start + 1;
       const footerY = doc.page.height - PAGE_MARGIN + 8;
 
@@ -579,6 +592,8 @@ export async function generateArticlePdfBuffer({
           align: 'right',
           lineBreak: false
         });
+
+      doc.page.margins.bottom = savedBottom;
     }
 
     doc.end();

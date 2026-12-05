@@ -18,6 +18,7 @@ import { useWebsite } from '../context/WebsiteContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/common/Modal';
 import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
+import { ArticlePreviewOverlayModal } from '../components/content/ArticlePreviewOverlayModal';
 
 const STATUS_BADGE_MAP = {
   draft: 'bg-white/[0.06] text-text-secondary border-white/10',
@@ -50,6 +51,7 @@ export const ContentStudioDashboardPage = () => {
   const [deleting, setDeleting] = useState(false);
   const [buyCreditsModalOpen, setBuyCreditsModalOpen] = useState(false);
   const [buyCreditsInitialTab, setBuyCreditsInitialTab] = useState('buy');
+  const [previewArticleId, setPreviewArticleId] = useState(null);
 
   const loadDashboard = useCallback(async () => {
     try {
@@ -324,13 +326,14 @@ export const ContentStudioDashboardPage = () => {
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </Link>
-                        <Link
-                          to={`/content-studio/${art._id}/preview`}
+                        <button
+                          type="button"
+                          onClick={() => setPreviewArticleId(art._id)}
                           className="p-1.5 rounded-lg bg-white/[0.03] border border-white/[0.07] text-text-secondary hover:text-emerald-400"
                           title="Preview article"
                         >
                           <Eye className="w-3.5 h-3.5" />
-                        </Link>
+                        </button>
                         <button
                           type="button"
                           onClick={() => setDeleteTarget(art)}
@@ -391,6 +394,13 @@ export const ContentStudioDashboardPage = () => {
         initialTab={buyCreditsInitialTab}
         currentBalance={creditBalance}
         onBalanceUpdated={(nextBal) => setCreditBalance(nextBal)}
+      />
+
+      <ArticlePreviewOverlayModal
+        isOpen={Boolean(previewArticleId)}
+        articleId={previewArticleId}
+        websiteId={websiteId}
+        onClose={() => setPreviewArticleId(null)}
       />
     </div>
   );

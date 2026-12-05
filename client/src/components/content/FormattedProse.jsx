@@ -146,7 +146,7 @@ export const FormattedProse = ({ text, className = '' }) => {
           return (
             <blockquote
               key={idx}
-              className="border-l-4 border-emerald-600 bg-slate-50 px-5 py-3.5 rounded-r-lg text-slate-700 italic leading-relaxed"
+              className="border-l-4 border-slate-400 bg-slate-50 px-5 py-3.5 rounded-r-lg text-slate-700 italic leading-relaxed"
             >
               {renderInlineTokens(block.text, `q-${idx}`)}
             </blockquote>

@@ -204,6 +204,148 @@ describe('LINKORA — Article Preview, Lightbox, PDF Action & Credit Modal UI', 
         )
       )
     );
-    assert.match(html, /animate-pulse/);
+    assert.match(html, /role="dialog"/);
+    assert.match(html, /Close Preview/);
+  });
+
+  it('renders dedicated white ArticlePreviewOverlayModal without green dashboard chrome, keeps images uncropped, and generates unique section prompts', async () => {
+    const { ArticlePreviewOverlayModal } = await vite.ssrLoadModule(
+      '/src/components/content/ArticlePreviewOverlayModal.jsx'
+    );
+    const { buildFeaturedImagePromptClient, buildSectionImagePromptClient } = await vite.ssrLoadModule(
+      '/src/utils/articleImagePrompts.js'
+    );
+
+    const previewArticle = {
+      _id: 'art_solar_1',
+      title: 'Complete Guide to Residential Solar Energy',
+      articleType: 'visual',
+      status: 'ready_for_review',
+      primaryKeyword: 'solar energy',
+      wordCount: 920,
+      updatedAt: '2026-12-04T10:00:00Z',
+      metadata: {
+        seoTitle: 'Residential Solar Energy Guide',
+        metaDescription: 'Learn how home solar energy lowers bills, how installation works, and why battery storage matters.'
+      },
+      introduction: 'Solar power transforms rooftop sunlight into clean electricity for modern households.',
+      featuredImage: {
+        imageUrl: 'https://cdn.example.com/solar-hero.png',
+        altText: 'Modern home with rooftop solar array'
+      },
+      sections: [
+        {
+          heading: 'Benefits of Solar Energy',
+          order: 0,
+          content: 'Homeowners cut monthly utility bills, lower household carbon emissions, and gain clean energy independence.',
+          imageUrl: 'https://cdn.example.com/solar-benefits.png',
+          imageAltText: 'Sunny neighborhood home saving energy'
+        },
+        {
+          heading: 'Solar Panel Installation',
+          order: 1,
+          content: 'Certified technicians inspect roof rafters, mount aluminum racking rails, wire microinverters, and test grid tie-in.',
+          imageUrl: 'https://cdn.example.com/solar-install.png',
+          imageAltText: 'Technicians mounting rooftop panels'
+        },
+        {
+          heading: 'Solar Energy Storage',
+          order: 2,
+          content: 'Wall-mounted lithium batteries store midday surplus solar generation for evening backup power and peak-rate shifting.',
+          imageUrl: 'https://cdn.example.com/solar-storage.png',
+          imageAltText: 'Home battery wall unit'
+        }
+      ],
+      conclusion: 'Combine high-efficiency panels with smart battery storage for maximum resilience.',
+      faqs: [
+        { question: 'How long do solar panels last?', answer: 'Most Tier-1 panels carry a 25-year performance warranty.' }
+      ]
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(
+          AuthProvider,
+          null,
+          React.createElement(
+            WebsiteProvider,
+            null,
+            React.createElement(
+              MemoryRouter,
+              null,
+              React.createElement(ArticlePreviewOverlayModal, {
+                isOpen: true,
+                articleId: 'art_solar_1',
+                initialPreview: previewArticle,
+                onClose: () => {}
+              })
+            )
+          )
+        )
+      )
+    );
+
+    // Pure white full-screen overlay dialog + toolbar actions
+    assert.match(html, /role="dialog"/);
+    assert.match(html, /bg-white/);
+    assert.match(html, /Download PDF/);
+    assert.match(html, /aria-label="Close Preview"/);
+
+    // Zero green/emerald dashboard styling inside the editorial article preview
+    const articleStart = html.indexOf('<article');
+    assert.ok(articleStart > -1, 'Expected <article> reading container');
+    const articleHtml = html.slice(articleStart);
+    assert.doesNotMatch(articleHtml, /emerald-/);
+    assert.doesNotMatch(articleHtml, /bg-green-/);
+
+    // Title, subtitle, content, uncropped object-contain images & click-to-lightbox affordances
+    assert.match(articleHtml, /Complete Guide to Residential Solar Energy/);
+    assert.match(articleHtml, /Benefits of Solar Energy/);
+    assert.match(articleHtml, /Solar Panel Installation/);
+    assert.match(articleHtml, /Solar Energy Storage/);
+    assert.match(articleHtml, /object-contain/);
+    assert.doesNotMatch(articleHtml, /object-cover/);
+    assert.match(articleHtml, /View full featured image: Modern home with rooftop solar array/);
+    assert.match(articleHtml, /View full section image: Sunny neighborhood home saving energy/);
+
+    // Distinct contextual client image prompts across all 3 sections
+    const featuredPrompt = buildFeaturedImagePromptClient({
+      title: previewArticle.title,
+      primaryKeyword: previewArticle.primaryKeyword,
+      introduction: previewArticle.introduction
+    });
+    const p1 = buildSectionImagePromptClient({
+      title: previewArticle.title,
+      primaryKeyword: previewArticle.primaryKeyword,
+      section: previewArticle.sections[0],
+      sectionIndex: 0,
+      allSections: previewArticle.sections
+    });
+    const p2 = buildSectionImagePromptClient({
+      title: previewArticle.title,
+      primaryKeyword: previewArticle.primaryKeyword,
+      section: previewArticle.sections[1],
+      sectionIndex: 1,
+      allSections: previewArticle.sections
+    });
+    const p3 = buildSectionImagePromptClient({
+      title: previewArticle.title,
+      primaryKeyword: previewArticle.primaryKeyword,
+      section: previewArticle.sections[2],
+      sectionIndex: 2,
+      allSections: previewArticle.sections
+    });
+
+    assert.match(featuredPrompt, /Residential Solar Energy/i);
+    assert.equal(new Set([p1, p2, p3]).size, 3);
+    assert.match(p1, /Benefits of Solar Energy/i);
+    assert.match(p1, /utility bills|carbon emissions|energy independence/i);
+    assert.match(p2, /Solar Panel Installation/i);
+    assert.match(p2, /roof rafters|racking rails|microinverters/i);
+    assert.match(p3, /Solar Energy Storage/i);
+    assert.match(p3, /lithium batteries|backup power/i);
+    assert.doesNotMatch(p1, /^[^a-z]*Section 1[^a-z]*$/i);
   });
 });

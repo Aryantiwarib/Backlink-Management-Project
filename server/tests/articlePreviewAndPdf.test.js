@@ -14,7 +14,61 @@ import Article from '../models/Article.js';
 import { PLANS, PLAN_KEYS } from '../config/plans.js';
 import { createAuthToken } from '../utils/tokenHelper.js';
 import { setS3ClientOverride, mediaStorageService } from '../services/mediaStorageService.js';
+import { setOpenAIClientOverride } from '../services/openaiService.js';
 import { imageCreditService } from '../services/imageCreditService.js';
+import {
+  buildFeaturedImagePrompt,
+  buildSectionImagePrompt
+} from '../services/content/articleImagePromptService.js';
+import { generateArticlePdfBuffer } from '../services/content/articlePdfService.js';
+
+function inspectPdfPages(pdfBuffer) {
+  const latin1 = pdfBuffer.toString('latin1');
+  const pageMatches = [...latin1.matchAll(/\/Type \/Page\b(?!s)([\s\S]*?)>>/g)];
+  const pages = pageMatches.map((m, idx) => {
+    const dict = m[1];
+    const contentsMatch = dict.match(/\/Contents (\d+) 0 R/);
+    if (!contentsMatch) {
+      return { pageNumber: idx + 1, streamLength: 0, text: '', hasImage: false };
+    }
+    const objId = contentsMatch[1];
+    const objRegex = new RegExp(`\\b${objId} 0 obj\\s*<<([\\s\\S]*?)>>\\s*stream\\r?\\n`);
+    const headerMatch = objRegex.exec(latin1);
+    if (!headerMatch) {
+      return { pageNumber: idx + 1, streamLength: 0, text: '', hasImage: false };
+    }
+    const streamStart = headerMatch.index + headerMatch[0].length;
+    const endIdx = latin1.indexOf('\nendstream', streamStart);
+    const streamBuf = pdfBuffer.subarray(streamStart, endIdx);
+    const isFlate = /\/FlateDecode/.test(headerMatch[1]);
+    let decoded = streamBuf;
+    if (isFlate) {
+      try {
+        decoded = zlib.inflateSync(streamBuf);
+      } catch {
+        decoded = streamBuf;
+      }
+    }
+    const streamStr = decoded.toString('latin1');
+    const hasText = /\bBT\b[\s\S]*?\bET\b/.test(streamStr);
+    const hasImage = /\bDo\b/.test(streamStr);
+    const hasRealContent = hasText && /[^\s]/.test(streamStr) && !/^[\s\S]*\bPage \d+ of \d+\b[\s\S]*$/.test('')
+      ? streamStr
+          .replace(/Page \d+ of \d+/g, '')
+          .replace(/<[^>]+>/g, (hex) => hex)
+          .length > 0
+      : false;
+    return {
+      pageNumber: idx + 1,
+      streamLength: streamStr.length,
+      streamStr,
+      hasText,
+      hasImage,
+      hasNonFooterDrawing: streamStr.length > 120 || hasImage
+    };
+  });
+  return pages;
+}
 
 function crc32(buf) {
   let c = 0xffffffff;
@@ -118,6 +172,7 @@ describe('LINKORA — Article Preview, Uncropped R2 Images & PDF Export Integrat
   });
 
   after(async () => {
+    setOpenAIClientOverride(null);
     setS3ClientOverride(null);
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
@@ -396,5 +451,235 @@ describe('LINKORA — Article Preview, Uncropped R2 Images & PDF Export Integrat
       .set('Authorization', `Bearer ${tokenA}`);
     assert.equal(errRes.status, 502);
     assert.equal(errRes.body.code, 'PDF_IMAGE_LOAD_FAILED');
+  });
+
+  it('prevents spurious blank PDF pages across short, single-image, multi-section-image, and long headings/lists articles', async () => {
+    const imgFetcher = async ({ imageUrl }) => {
+      if (String(imageUrl || '').includes('tall')) return createSolidPngBuffer(80, 140, [30, 64, 175]);
+      return createSolidPngBuffer(140, 90, [15, 118, 110]);
+    };
+
+    // 1. Short text-only article -> strictly 1 page (previously produced 3 pages with 2 blanks)
+    const shortPdf = await generateArticlePdfBuffer({
+      article: {
+        title: 'Short SEO Note',
+        metadata: { metaDescription: 'Quick summary.' },
+        introduction: 'A concise intro paragraph.',
+        sections: [{ heading: 'Only Section', content: 'Short paragraph text.', subsections: [] }],
+        conclusion: 'Brief conclusion.'
+      },
+      websiteDomain: 'preview-blog.example',
+      userId: userA._id,
+      customImageFetcher: imgFetcher
+    });
+    const shortPages = inspectPdfPages(shortPdf);
+    assert.equal(shortPages.length, 1);
+    assert.ok(shortPages[0].hasText && shortPages[0].hasNonFooterDrawing);
+
+    // 2. Single featured-image article -> compact 1-2 pages, every page non-empty
+    const featuredOnlyPdf = await generateArticlePdfBuffer({
+      article: {
+        title: 'Single Image Editorial Overview',
+        featuredImage: {
+          imageUrl: 'https://cdn.linkora-test.dev/hero-tall.png',
+          altText: 'Hero diagram'
+        },
+        introduction: 'Focused introduction covering architecture and structured markup.',
+        sections: [{ heading: 'Core Concepts', content: 'Concise section walkthrough.', subsections: [] }],
+        conclusion: 'Wrap up cleanly.'
+      },
+      websiteDomain: 'preview-blog.example',
+      userId: userA._id,
+      customImageFetcher: imgFetcher
+    });
+    const featuredPages = inspectPdfPages(featuredOnlyPdf);
+    assert.ok(featuredPages.length >= 1 && featuredPages.length <= 2, `Unexpected page count ${featuredPages.length}`);
+    for (const p of featuredPages) {
+      assert.ok(p.hasText, `Page ${p.pageNumber} missing text stream`);
+      assert.ok(p.hasNonFooterDrawing || p.hasImage, `Page ${p.pageNumber} looks blank`);
+    }
+
+    // 3. Long multi-section visual article with 3 section images, long headings, lists, and blockquotes -> 0 blank pages
+    const longVisualPdf = await generateArticlePdfBuffer({
+      article: {
+        title: 'Complete Guide to Residential Solar Energy Systems & Battery Architecture',
+        metadata: {
+          metaDescription: 'Comprehensive technical reference on solar efficiency, installation workflows, and home energy storage.'
+        },
+        introduction: Array.from({ length: 6 }, () =>
+          'Modern rooftop photovoltaic installations combine high-efficiency monocrystalline cells with smart microinverters.'
+        ).join(' '),
+        featuredImage: {
+          imageUrl: 'https://cdn.linkora-test.dev/solar-featured.png',
+          altText: 'Residential rooftop solar'
+        },
+        sections: [
+          {
+            heading: 'Section 1: Financial and Environmental Benefits of Solar Energy for Modern Homeowners',
+            order: 0,
+            imageUrl: 'https://cdn.linkora-test.dev/solar-benefits.png',
+            imageAltText: 'Energy bill reductions',
+            content:
+              'Homeowners reduce monthly utility expenses and stabilize energy predictability.\n\n- Lower peak grid reliance\n- Measurable carbon reduction\n\n> Long-term solar ROI improves rapidly with time-of-use utility billing.',
+            subsections: [
+              {
+                title: '1.1 Annual Savings Drivers',
+                content: 'Compare net-metering tariffs and seasonal roof irradiance profiles across billing cycles.'
+              }
+            ]
+          },
+          {
+            heading: 'Section 2: Step-by-Step Roof Assessment, Racking, and Solar Panel Installation',
+            order: 1,
+            imageUrl: 'https://cdn.linkora-test.dev/solar-install-tall.png',
+            imageAltText: 'Mounting roof rails and wiring',
+            content: Array.from({ length: 6 }, () =>
+              'Licensed crews inspect rafters, flash roof penetrations against moisture, torque racking rails, and wire conduit cleanly.'
+            ).join(' ')
+          },
+          {
+            heading: 'Section 3: Home Lithium Battery Backup and Evening Solar Energy Storage',
+            order: 2,
+            imageUrl: 'https://cdn.linkora-test.dev/solar-storage.png',
+            imageAltText: 'Wall-mounted battery storage',
+            content: Array.from({ length: 6 }, () =>
+              'Integrated hybrid inverters route midday solar surplus into lithium iron phosphate battery banks for nighttime resilience.'
+            ).join(' ')
+          }
+        ],
+        conclusion: 'Pair thoughtful panel sizing with modular storage for multi-decade reliability.',
+        faqs: [
+          { question: 'How much maintenance is needed?', answer: 'Annual visual inspections and occasional panel rinsing.' }
+        ]
+      },
+      websiteDomain: 'preview-blog.example',
+      userId: userA._id,
+      customImageFetcher: imgFetcher
+    });
+
+    const longVisualPages = inspectPdfPages(longVisualPdf);
+    // Without footer auto-pagination inflation, this fits comfortably in <= 6 real pages (before fix it inflated 3x!)
+    assert.ok(
+      longVisualPages.length >= 2 && longVisualPages.length <= 6,
+      `Expected compact 2-6 pages without blank pagination bloat, got ${longVisualPages.length}`
+    );
+    for (const p of longVisualPages) {
+      assert.ok(p.hasText, `Page ${p.pageNumber} missing rendered text`);
+      assert.ok(
+        p.hasNonFooterDrawing || p.hasImage,
+        `Page ${p.pageNumber} appears blank (streamLength=${p.streamLength})`
+      );
+    }
+  });
+
+  it('builds unique context-specific image prompts for each article section and persists distinct prompts via generate-images without breaking credit accounting', async () => {
+    const solarArticleSpec = {
+      title: 'Residential Solar Energy Guide',
+      primaryKeyword: 'solar energy',
+      introduction: 'Solar power gives homeowners predictable electricity generation and lower emissions.',
+      sections: [
+        {
+          heading: 'Benefits of Solar Energy',
+          order: 0,
+          content: 'Lower utility bills, clean renewable daytime output, and long-term property value growth.',
+          subsections: [{ title: 'Utility Bill Predictability', content: 'Reduce exposure to seasonal peak electricity tariffs.' }]
+        },
+        {
+          heading: 'Solar Panel Installation',
+          order: 1,
+          content: 'Technicians measure roof pitch, bolt aluminum rails, connect microinverters, and test breaker panel tie-in.',
+          subsections: [{ title: 'Racking & Weatherproofing', content: 'Use flashed lag bolts across roof rafters.' }]
+        },
+        {
+          heading: 'Solar Energy Storage',
+          order: 2,
+          content: 'Lithium iron phosphate battery walls store daytime surplus power for outage backup and evening demand.',
+          subsections: [{ title: 'Hybrid Inverter Switching', content: 'Instant failover keeps critical home circuits energized.' }]
+        }
+      ]
+    };
+
+    const usedArchetypes = new Set();
+    const featuredPrompt = buildFeaturedImagePrompt({ article: solarArticleSpec });
+    const prompt1 = buildSectionImagePrompt({
+      article: solarArticleSpec,
+      section: solarArticleSpec.sections[0],
+      sectionIndex: 0,
+      usedArchetypes
+    });
+    const prompt2 = buildSectionImagePrompt({
+      article: solarArticleSpec,
+      section: solarArticleSpec.sections[1],
+      sectionIndex: 1,
+      usedArchetypes
+    });
+    const prompt3 = buildSectionImagePrompt({
+      article: solarArticleSpec,
+      section: solarArticleSpec.sections[2],
+      sectionIndex: 2,
+      usedArchetypes
+    });
+
+    assert.equal(new Set([featuredPrompt, prompt1, prompt2, prompt3]).size, 4);
+    assert.match(prompt1, /Benefits of Solar Energy/i);
+    assert.match(prompt1, /utility bills|property value/i);
+    assert.match(prompt2, /Solar Panel Installation/i);
+    assert.match(prompt2, /roof pitch|aluminum rails|microinverters/i);
+    assert.match(prompt3, /Solar Energy Storage/i);
+    assert.match(prompt3, /battery walls|outage backup/i);
+
+    // End-to-end controller verification with mocked OpenAI + mock R2 + real credit balance accounting
+    const capturedOpenAiPrompts = [];
+    const tinyPngB64 = createSolidPngBuffer(32, 32, [250, 204, 21]).toString('base64');
+    setOpenAIClientOverride({
+      images: {
+        generate: async (params) => {
+          capturedOpenAiPrompts.push(params.prompt);
+          return {
+            data: [{ b64_json: tinyPngB64 }],
+            usage: { input_tokens: 180, output_tokens: 150, total_tokens: 330 }
+          };
+        }
+      }
+    });
+
+    const articleDoc = await Article.create({
+      userId: userA._id,
+      websiteId: websiteA._id,
+      slug: 'residential-solar-energy-guide',
+      articleType: 'visual',
+      status: 'generated',
+      ...solarArticleSpec
+    });
+
+    const beforeBalance = await imageCreditService.getBalance(userA._id);
+    const genRes = await request(app)
+      .post(`/api/articles/${websiteA._id}/${articleDoc._id}/generate-images`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        includeFeatured: true,
+        sectionRequests: articleDoc.sections.map((sec) => ({ sectionId: String(sec._id) }))
+      });
+
+    assert.equal(genRes.status, 200);
+    assert.equal(capturedOpenAiPrompts.length, 4);
+    assert.equal(new Set(capturedOpenAiPrompts).size, 4);
+
+    // Verify all 4 generated assets are unique prompts, stored in R2, and billed cleanly (1 credit per image = 4 credits)
+    const afterBalance = await imageCreditService.getBalance(userA._id);
+    assert.equal(afterBalance.totalRemaining, beforeBalance.totalRemaining - 4);
+
+    const updated = genRes.body.article;
+    const linkedAssetIds = [
+      updated.featuredImage?.mediaAssetId,
+      ...(updated.sections || []).map((s) => s.mediaAssetId)
+    ].filter(Boolean);
+    assert.equal(linkedAssetIds.length, 4);
+
+    const savedAssets = await MediaAsset.find({ _id: { $in: linkedAssetIds } }).lean();
+    assert.equal(savedAssets.length, 4);
+    const savedPrompts = savedAssets.map((a) => a.aiMetadata?.prompt).filter(Boolean);
+    assert.equal(savedPrompts.length, 4);
+    assert.equal(new Set(savedPrompts).size, 4);
   });
 });
