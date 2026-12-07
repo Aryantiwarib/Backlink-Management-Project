@@ -279,6 +279,19 @@ const articleSchema = new mongoose.Schema(
       featuredMediaId: { type: Number, default: null },
       lastPublishedAt: { type: Date, default: null },
       lastUpdatedAt: { type: Date, default: null }
+    },
+    customApiPublishing: {
+      connectionId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'CustomApiConnection',
+        default: null
+      },
+      destinationArticleId: { type: String, default: null, trim: true },
+      destinationUrl: { type: String, default: null, trim: true },
+      publishStatus: { type: String, enum: ['draft', 'published', null], default: null },
+      endpointUrl: { type: String, default: null, trim: true },
+      lastPublishedAt: { type: Date, default: null },
+      lastUpdatedAt: { type: Date, default: null }
     }
   },
   {

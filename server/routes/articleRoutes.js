@@ -14,6 +14,10 @@ import {
   getWordPressPublishHistory,
   publishArticleToWordPress
 } from '../controllers/articleController.js';
+import {
+  getCustomApiPublishHistory,
+  publishArticleToCustomApi
+} from '../controllers/customApiController.js';
 
 const router = express.Router();
 
@@ -30,5 +34,9 @@ router.post('/:websiteId/:articleId/validate', validateArticle);
 router.post('/:websiteId/:articleId/preview', previewArticle);
 router.get('/:websiteId/:articleId/wordpress-history', getWordPressPublishHistory);
 router.post('/:websiteId/:articleId/publish/wordpress', publishArticleToWordPress);
+router.get('/:websiteId/:articleId/custom-api-history', getCustomApiPublishHistory);
+router.post('/:websiteId/:articleId/publish/custom-api', publishArticleToCustomApi);
+router.put('/:websiteId/:articleId/publish/custom-api', publishArticleToCustomApi);
+router.patch('/:websiteId/:articleId/publish/custom-api', publishArticleToCustomApi);
 
 export default router;

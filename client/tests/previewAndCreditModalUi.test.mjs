@@ -619,4 +619,151 @@ describe('LINKORA — Article Preview, Lightbox, PDF Action & Credit Modal UI', 
     assert.match(renderedToastHtml, /href="https:\/\/wp\.example\.com\/microgrid-guide\/"/);
     assert.match(renderedToastHtml, /View Article/);
   });
+
+  it('renders CustomApiIntegrationsPage, CustomApiConnectionModal, and CustomApiPublishModal with green LINKORA styling and zero disallowed colors', async () => {
+    const { CustomApiIntegrationsPage } = await vite.ssrLoadModule(
+      '/src/pages/CustomApiIntegrationsPage.jsx'
+    );
+    const { CustomApiConnectionModal } = await vite.ssrLoadModule(
+      '/src/components/integrations/CustomApiConnectionModal.jsx'
+    );
+    const { CustomApiPublishModal, buildCustomApiPublishToastPayload } =
+      await vite.ssrLoadModule('/src/components/content/CustomApiPublishModal.jsx');
+
+    const pageHtml = renderToStaticMarkup(
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(
+          AuthProvider,
+          null,
+          React.createElement(
+            WebsiteProvider,
+            null,
+            React.createElement(
+              MemoryRouter,
+              null,
+              React.createElement(CustomApiIntegrationsPage)
+            )
+          )
+        )
+      )
+    );
+    assert.match(pageHtml, /Custom API Publishing Connections/);
+    assert.match(pageHtml, /AES-256-GCM/);
+    assert.match(pageHtml, /Add Custom API/);
+    assert.match(pageHtml, /emerald-/);
+    assert.doesNotMatch(pageHtml, /\b(?:bg|text|border)-(?:purple|indigo|blue|violet)-/);
+
+    const connModalHtml = renderToStaticMarkup(
+      React.createElement(CustomApiConnectionModal, {
+        isOpen: true,
+        mode: 'create',
+        websites: [{ _id: 'w1', name: 'Headless Site', domain: 'cms.example.com' }],
+        activeWebsiteId: 'w1',
+        onClose: () => {},
+        onSaved: () => {}
+      })
+    );
+    assert.match(connModalHtml, /Add Custom API Connection/);
+    assert.match(connModalHtml, /Bearer Token/);
+    assert.match(connModalHtml, /API Key/);
+    assert.match(connModalHtml, /JSON Field &amp; Response Mapping/);
+    assert.match(connModalHtml, /Test Connection/);
+    assert.match(connModalHtml, /Save Connection/);
+    assert.doesNotMatch(connModalHtml, /\b(?:bg|text|border)-(?:purple|indigo|blue|violet)-/);
+
+    const emptyPublishHtml = renderToStaticMarkup(
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(
+          MemoryRouter,
+          null,
+          React.createElement(CustomApiPublishModal, {
+            isOpen: true,
+            websiteId: 'w1',
+            article: { _id: 'a1', title: 'Draft Title', slug: 'draft-title' },
+            initialConnections: [],
+            onClose: () => {},
+            onPublished: () => {}
+          })
+        )
+      )
+    );
+    assert.match(emptyPublishHtml, /No Custom API Connection Configured/);
+    assert.match(emptyPublishHtml, /Configure Custom API/);
+
+    const filledPublishHtml = renderToStaticMarkup(
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(
+          MemoryRouter,
+          null,
+          React.createElement(CustomApiPublishModal, {
+            isOpen: true,
+            websiteId: 'w1',
+            article: {
+              _id: 'a1',
+              title: 'Headless Guide',
+              slug: 'headless-guide',
+              featuredImage: { imageUrl: 'https://cdn.example.com/hero.png', altText: 'Hero diagram' },
+              metadata: { seoTitle: 'Headless SEO Title', metaDescription: 'Overview summary.' },
+              customApiPublishing: {
+                connectionId: 'c1',
+                destinationArticleId: 'ext-77',
+                destinationUrl: 'https://cms.example.com/posts/ext-77',
+                publishStatus: 'published'
+              }
+            },
+            initialConnections: [
+              {
+                id: 'c1',
+                connectionName: 'Production Headless API',
+                endpointUrl: 'https://api.example.com/v1/posts',
+                createMethod: 'POST',
+                updateMethod: 'PATCH',
+                supportsDraftStatus: true,
+                supportsUpdate: true,
+                authType: 'bearer',
+                authHeaderName: 'Authorization',
+                connectionStatus: 'connected'
+              }
+            ],
+            initialHistory: [
+              {
+                _id: 'h1',
+                operationType: 'create',
+                publishStatus: 'published',
+                resultStatus: 'succeeded',
+                httpStatusCode: 201,
+                createdAt: '2026-12-07T10:00:00Z'
+              }
+            ],
+            onClose: () => {},
+            onPublished: () => {}
+          })
+        )
+      )
+    );
+    assert.match(filledPublishHtml, /Publish via Custom REST API/);
+    assert.match(filledPublishHtml, /Production Headless API/);
+    assert.match(filledPublishHtml, /Previously published \(ID: ext-77\)/);
+    assert.match(filledPublishHtml, /Update Existing Article \(ext-77\)/);
+    assert.match(filledPublishHtml, /Publish as New Article/);
+    assert.match(filledPublishHtml, /Recent Custom API History/);
+    assert.doesNotMatch(filledPublishHtml, /\b(?:bg|text|border)-(?:purple|indigo|blue|violet)-/);
+
+    const pubToast = buildCustomApiPublishToastPayload({
+      destinationArticleId: 'ext-77',
+      destinationUrl: 'https://cms.example.com/posts/ext-77',
+      publishStatus: 'published',
+      operationType: 'create',
+      httpStatusCode: 201
+    });
+    assert.equal(pubToast.message, 'Article published via Custom API successfully!');
+    assert.match(pubToast.details, /Destination ID: ext-77/);
+    assert.equal(pubToast.action.label, 'View Article');
+  });
 });

@@ -31,6 +31,7 @@ import { CreateArticlePage } from './pages/CreateArticlePage';
 import { ArticleEditorPage } from './pages/ArticleEditorPage';
 import { ArticlePreviewPage } from './pages/ArticlePreviewPage';
 import { WordPressIntegrationsPage } from './pages/WordPressIntegrationsPage';
+import { CustomApiIntegrationsPage } from './pages/CustomApiIntegrationsPage';
 import { ComingSoonPage } from './pages/ComingSoonPage';
 import { LoginPage } from './pages/LoginPage';
 import { SignupPage } from './pages/SignupPage';
@@ -84,6 +85,7 @@ function App() {
                         <Route path="admin/image-credits" element={<AdminImageCreditsPage />} />
                       </Route>
                       <Route path="integrations/wordpress" element={<WordPressIntegrationsPage />} />
+                      <Route path="integrations/custom-api" element={<CustomApiIntegrationsPage />} />
                       <Route path="settings" element={<WordPressIntegrationsPage />} />
                     </Route>
                   </Route>

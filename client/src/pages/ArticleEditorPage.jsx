@@ -15,7 +15,8 @@ import {
   Tag,
   ShieldCheck,
   ExternalLink,
-  Send
+  Send,
+  Code2
 } from 'lucide-react';
 import { articleService } from '../api/articleService';
 import { useWebsite } from '../context/WebsiteContext';
@@ -28,6 +29,10 @@ import {
   WordPressPublishModal,
   buildWordPressPublishToastPayload
 } from '../components/content/WordPressPublishModal';
+import {
+  CustomApiPublishModal,
+  buildCustomApiPublishToastPayload
+} from '../components/content/CustomApiPublishModal';
 import {
   buildFeaturedImagePromptClient,
   buildSectionImagePromptClient
@@ -128,6 +133,7 @@ export const ArticleEditorPage = () => {
   const [buyCreditsModalOpen, setBuyCreditsModalOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [wpPublishOpen, setWpPublishOpen] = useState(false);
+  const [customApiPublishOpen, setCustomApiPublishOpen] = useState(false);
   const [generatingImages, setGeneratingImages] = useState(false);
   const [lastImageOutcome, setLastImageOutcome] = useState(null);
   const [pendingBatchKey, setPendingBatchKey] = useState(null);
@@ -274,6 +280,10 @@ export const ArticleEditorPage = () => {
     setWpPublishOpen(false);
   }, []);
 
+  const handleCloseCustomApiModal = useCallback(() => {
+    setCustomApiPublishOpen(false);
+  }, []);
+
   const handleWordPressPublished = useCallback(
     (updatedArticle, pubRes) => {
       if (updatedArticle) {
@@ -288,6 +298,30 @@ export const ArticleEditorPage = () => {
       }
 
       const toastPayload = buildWordPressPublishToastPayload(pubRes);
+      if (toastPayload) {
+        addToast(toastPayload.message, 'success', 7000, {
+          details: toastPayload.details,
+          action: toastPayload.action
+        });
+      }
+    },
+    [addToast]
+  );
+
+  const handleCustomApiPublished = useCallback(
+    (updatedArticle, pubRes) => {
+      if (updatedArticle) {
+        setArticle((prev) => ({
+          ...(prev || {}),
+          status: updatedArticle.status || prev?.status,
+          customApiPublishing: updatedArticle.customApiPublishing || prev?.customApiPublishing
+        }));
+        if (updatedArticle.status) {
+          setStatus(updatedArticle.status);
+        }
+      }
+
+      const toastPayload = buildCustomApiPublishToastPayload(pubRes);
       if (toastPayload) {
         addToast(toastPayload.message, 'success', 7000, {
           details: toastPayload.details,
@@ -721,6 +755,44 @@ export const ArticleEditorPage = () => {
                 )}
               </span>
             )}
+            {article.customApiPublishing?.destinationArticleId && (
+              <span className="inline-flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                    article.customApiPublishing.publishStatus === 'publish'
+                      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  }`}
+                >
+                  {article.customApiPublishing.publishStatus === 'publish'
+                    ? `API Published · ${article.customApiPublishing.destinationArticleId}`
+                    : `API Draft · ${article.customApiPublishing.destinationArticleId}`}
+                </span>
+                {(article.customApiPublishing.lastUpdatedAt ||
+                  article.customApiPublishing.lastPublishedAt) && (
+                  <span className="text-[11px] text-text-muted">
+                    Synced{' '}
+                    {new Date(
+                      article.customApiPublishing.lastUpdatedAt ||
+                        article.customApiPublishing.lastPublishedAt
+                    ).toLocaleString()}
+                  </span>
+                )}
+                {article.customApiPublishing.destinationUrl && (
+                  <a
+                    href={article.customApiPublishing.destinationUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-emerald-400 hover:underline font-medium"
+                  >
+                    {article.customApiPublishing.publishStatus === 'publish'
+                      ? 'View Live Article'
+                      : 'View Draft'}
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </span>
+            )}
           </div>
         </div>
 
@@ -757,6 +829,17 @@ export const ArticleEditorPage = () => {
           >
             <Send className="w-4 h-4" />
             {article.wordpressPublishing?.postId ? 'Update WordPress' : 'Publish to WordPress'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCustomApiPublishOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-400 transition-colors"
+          >
+            <Code2 className="w-4 h-4" />
+            {article.customApiPublishing?.destinationArticleId
+              ? 'Update Custom API'
+              : 'Publish via API'}
           </button>
 
           <button
@@ -1642,6 +1725,14 @@ export const ArticleEditorPage = () => {
         article={publishModalArticle}
         onClose={handleCloseWpModal}
         onPublished={handleWordPressPublished}
+      />
+
+      <CustomApiPublishModal
+        isOpen={customApiPublishOpen}
+        websiteId={websiteId}
+        article={publishModalArticle}
+        onClose={handleCloseCustomApiModal}
+        onPublished={handleCustomApiPublished}
       />
     </div>
   );

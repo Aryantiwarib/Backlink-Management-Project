@@ -313,6 +313,17 @@ export const ContentStudioDashboardPage = () => {
                           {art.wordpressPublishing.wpStatus === 'publish' ? 'Published' : 'Draft'}
                         </a>
                       )}
+                      {art.customApiPublishing?.destinationArticleId && (
+                        <a
+                          href={art.customApiPublishing.destinationUrl || '#'}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="block text-[10px] text-emerald-400 hover:underline mt-1"
+                        >
+                          API #{art.customApiPublishing.destinationArticleId} ·{' '}
+                          {art.customApiPublishing.publishStatus === 'publish' ? 'Published' : 'Draft'}
+                        </a>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-right font-mono text-text-primary">
                       {(art.wordCount || 0).toLocaleString()}

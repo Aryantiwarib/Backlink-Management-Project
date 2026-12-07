@@ -28,6 +28,7 @@ import articleRoutes from './routes/articleRoutes.js';
 import imageCreditRoutes from './routes/imageCreditRoutes.js';
 import adminImageCreditRoutes from './routes/adminImageCreditRoutes.js';
 import wordpressRoutes from './routes/wordpressRoutes.js';
+import customApiRoutes from './routes/customApiRoutes.js';
 import { handleImageCreditWebhook } from './controllers/imageCreditController.js';
 import { ensureAuthenticated, ensureAdmin } from './middleware/authMiddleware.js';
 
@@ -153,6 +154,7 @@ app.use('/api/articles', ensureAuthenticated, articleRoutes);
 app.use('/api/image-credits', ensureAuthenticated, imageCreditRoutes);
 app.use('/api/admin/image-credits', ensureAuthenticated, ensureAdmin, adminImageCreditRoutes);
 app.use('/api/integrations/wordpress', ensureAuthenticated, wordpressRoutes);
+app.use('/api/integrations/custom-api', ensureAuthenticated, customApiRoutes);
 
 // 404 Handler for undefined API routes
 app.use('/api/*', (req, res) => {

@@ -167,5 +167,24 @@ export const articleService = {
       body: JSON.stringify(payload)
     });
     return parseJsonResponse(res, 'Failed to publish article to WordPress');
+  },
+
+  async getCustomApiPublishHistory(websiteId, articleId) {
+    const res = await fetch(`${API_BASE}/articles/${websiteId}/${articleId}/custom-api-history`, {
+      method: 'GET',
+      headers: getAuthHeaders(),
+      credentials: 'include'
+    });
+    return parseJsonResponse(res, 'Failed to load Custom API publishing history');
+  },
+
+  async publishToCustomApi(websiteId, articleId, payload) {
+    const res = await fetch(`${API_BASE}/articles/${websiteId}/${articleId}/publish/custom-api`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      credentials: 'include',
+      body: JSON.stringify(payload)
+    });
+    return parseJsonResponse(res, 'Failed to publish article via Custom API');
   }
 };

@@ -136,3 +136,80 @@ export function decryptWordPressSecret(encryptedPayload) {
     return null;
   }
 }
+
+const CUSTOM_API_SECRET_PREFIX = 'capi_v1';
+
+/**
+ * Resolves encryption key for Custom API credentials strictly from environment variables.
+ */
+export function resolveCustomApiEncryptionKey() {
+  const configured =
+    process.env.CUSTOM_API_ENCRYPTION_KEY?.trim() ||
+    process.env.WORDPRESS_ENCRYPTION_KEY?.trim() ||
+    process.env.ENCRYPTION_KEY?.trim() ||
+    '';
+
+  if (!configured) {
+    const err = new Error(
+      'Server encryption key is not configured (CUSTOM_API_ENCRYPTION_KEY, WORDPRESS_ENCRYPTION_KEY, or ENCRYPTION_KEY).'
+    );
+    err.code = 'CUSTOM_API_ENCRYPTION_KEY_MISSING';
+    err.status = 500;
+    throw err;
+  }
+
+  return crypto
+    .createHash('sha256')
+    .update(`linkora-custom-api-cred-v1:${configured}`)
+    .digest();
+}
+
+export function encryptCustomApiSecret(plaintext) {
+  if (!plaintext || typeof plaintext !== 'string' || !plaintext.trim()) {
+    const err = new Error('API credential value cannot be empty.');
+    err.code = 'CUSTOM_API_SECRET_REQUIRED';
+    err.status = 400;
+    throw err;
+  }
+
+  const key = resolveCustomApiEncryptionKey();
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
+
+  let encrypted = cipher.update(plaintext, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const authTag = cipher.getAuthTag().toString('hex');
+
+  return `${CUSTOM_API_SECRET_PREFIX}:${iv.toString('hex')}:${authTag}:${encrypted}`;
+}
+
+export function decryptCustomApiSecret(encryptedPayload) {
+  if (!encryptedPayload || typeof encryptedPayload !== 'string') {
+    return null;
+  }
+
+  const parts = encryptedPayload.split(':');
+  if (parts.length !== 4 || parts[0] !== CUSTOM_API_SECRET_PREFIX) {
+    return null;
+  }
+
+  const [, ivHex, tagHex, cipherHex] = parts;
+  const key = resolveCustomApiEncryptionKey();
+
+  try {
+    const iv = Buffer.from(ivHex, 'hex');
+    const authTag = Buffer.from(tagHex, 'hex');
+    if (iv.length !== IV_LENGTH || authTag.length !== TAG_LENGTH) {
+      return null;
+    }
+
+    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+    decipher.setAuthTag(authTag);
+
+    let decrypted = decipher.update(cipherHex, 'hex', 'utf8');
+    decrypted += decipher.final('utf8');
+    return decrypted;
+  } catch {
+    return null;
+  }
+}

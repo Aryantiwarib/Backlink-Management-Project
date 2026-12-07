@@ -481,7 +481,7 @@ export class ArticleService {
     const [articles, total] = await Promise.all([
       Article.find(query)
         .select(
-          'title slug articleType status primaryKeyword wordCount generationStatus generationError featuredImage metadata.seoTitle qualityReport.overallScore wordpressPublishing createdAt updatedAt'
+          'title slug articleType status primaryKeyword wordCount generationStatus generationError featuredImage metadata.seoTitle qualityReport.overallScore wordpressPublishing customApiPublishing createdAt updatedAt'
         )
         .sort({ updatedAt: -1 })
         .skip(skip)
