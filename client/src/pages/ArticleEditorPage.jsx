@@ -24,7 +24,10 @@ import { Modal } from '../components/common/Modal';
 import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
 import { ArticlePreviewOverlayModal } from '../components/content/ArticlePreviewOverlayModal';
 import { ArticleQualityPanel } from '../components/content/ArticleQualityPanel';
-import { WordPressPublishModal } from '../components/content/WordPressPublishModal';
+import {
+  WordPressPublishModal,
+  buildWordPressPublishToastPayload
+} from '../components/content/WordPressPublishModal';
 import {
   buildFeaturedImagePromptClient,
   buildSectionImagePromptClient
@@ -255,6 +258,45 @@ export const ArticleEditorPage = () => {
     setActiveTab(tabId);
     setSearchParams({ tab: tabId }, { replace: true });
   };
+
+  const publishModalArticle = useMemo(() => {
+    if (!article) return null;
+    return {
+      ...article,
+      title,
+      slug,
+      featuredImage,
+      metadata
+    };
+  }, [article, title, slug, featuredImage, metadata]);
+
+  const handleCloseWpModal = useCallback(() => {
+    setWpPublishOpen(false);
+  }, []);
+
+  const handleWordPressPublished = useCallback(
+    (updatedArticle, pubRes) => {
+      if (updatedArticle) {
+        setArticle((prev) => ({
+          ...(prev || {}),
+          status: updatedArticle.status || prev?.status,
+          wordpressPublishing: updatedArticle.wordpressPublishing || prev?.wordpressPublishing
+        }));
+        if (updatedArticle.status) {
+          setStatus(updatedArticle.status);
+        }
+      }
+
+      const toastPayload = buildWordPressPublishToastPayload(pubRes);
+      if (toastPayload) {
+        addToast(toastPayload.message, 'success', 7000, {
+          details: toastPayload.details,
+          action: toastPayload.action
+        });
+      }
+    },
+    [addToast]
+  );
 
   const liveWordCount = useMemo(
     () => computeWordCountLocal({ title, introduction, sections, conclusion, faqs }),
@@ -642,15 +684,42 @@ export const ArticleEditorPage = () => {
             <span>Primary keyword: {primaryKeyword}</span>
             {activeWebsite?.domain && <span>Website: {activeWebsite.domain}</span>}
             {article.wordpressPublishing?.postId && (
-              <a
-                href={article.wordpressPublishing.publishedUrl || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-emerald-400 hover:underline"
-              >
-                WordPress #{article.wordpressPublishing.postId} ({article.wordpressPublishing.wpStatus})
-                <ExternalLink className="w-3 h-3" />
-              </a>
+              <span className="inline-flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                    article.wordpressPublishing.wpStatus === 'publish'
+                      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                  }`}
+                >
+                  {article.wordpressPublishing.wpStatus === 'publish'
+                    ? `WP Published · #${article.wordpressPublishing.postId}`
+                    : `WP Draft · #${article.wordpressPublishing.postId}`}
+                </span>
+                {(article.wordpressPublishing.lastUpdatedAt ||
+                  article.wordpressPublishing.lastPublishedAt) && (
+                  <span className="text-[11px] text-text-muted">
+                    Synced{' '}
+                    {new Date(
+                      article.wordpressPublishing.lastUpdatedAt ||
+                        article.wordpressPublishing.lastPublishedAt
+                    ).toLocaleString()}
+                  </span>
+                )}
+                {article.wordpressPublishing.publishedUrl && (
+                  <a
+                    href={article.wordpressPublishing.publishedUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-emerald-400 hover:underline font-medium"
+                  >
+                    {article.wordpressPublishing.wpStatus === 'publish'
+                      ? 'View Article'
+                      : 'View Draft'}
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </span>
             )}
           </div>
         </div>
@@ -664,9 +733,12 @@ export const ArticleEditorPage = () => {
           >
             {EDITABLE_STATUSES.map((opt) => (
               <option key={opt.value} value={opt.value}>
-                Status: {opt.label}
+                LINKORA: {opt.label}
               </option>
             ))}
+            {status === 'published' && (
+              <option value="published">LINKORA: Published</option>
+            )}
           </select>
 
           <button
@@ -1567,25 +1639,9 @@ export const ArticleEditorPage = () => {
       <WordPressPublishModal
         isOpen={wpPublishOpen}
         websiteId={websiteId}
-        article={{
-          ...article,
-          title,
-          slug,
-          featuredImage,
-          metadata
-        }}
-        onClose={() => setWpPublishOpen(false)}
-        onPublished={(updatedArticle, pubRes) => {
-          if (updatedArticle) {
-            hydrateFromArticle(updatedArticle);
-          }
-          addToast(
-            pubRes?.operationType === 'update'
-              ? `Updated WordPress Post #${pubRes.postId}.`
-              : `Published to WordPress (Post #${pubRes?.postId}).`,
-            'success'
-          );
-        }}
+        article={publishModalArticle}
+        onClose={handleCloseWpModal}
+        onPublished={handleWordPressPublished}
       />
     </div>
   );

@@ -2,13 +2,20 @@ import React, { createContext, useContext, useState, useCallback } from 'react';
 
 const ToastContext = createContext(null);
 
-export const ToastProvider = ({ children }) => {
-  const [toasts, setToasts] = useState([]);
+export const ToastProvider = ({ children, initialToasts = [] }) => {
+  const [toasts, setToasts] = useState(initialToasts);
 
-  const addToast = useCallback((message, type = 'success', duration = 4000) => {
+  const addToast = useCallback((message, type = 'success', duration = 4000, options = {}) => {
     const text = typeof message === 'string' ? message : message?.message || String(message || 'Notification');
     const id = `toast-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    const newToast = { id, message: text, type, duration };
+    const newToast = {
+      id,
+      message: text,
+      type,
+      duration,
+      details: options?.details || null,
+      action: options?.action || null
+    };
 
     setToasts((prev) => [...prev, newToast]);
 

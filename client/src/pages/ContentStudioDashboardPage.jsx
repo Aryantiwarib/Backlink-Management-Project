@@ -309,7 +309,8 @@ export const ContentStudioDashboardPage = () => {
                           rel="noopener noreferrer"
                           className="block text-[10px] text-emerald-400 hover:underline mt-1"
                         >
-                          WP #{art.wordpressPublishing.postId} ({art.wordpressPublishing.wpStatus})
+                          WP #{art.wordpressPublishing.postId} ·{' '}
+                          {art.wordpressPublishing.wpStatus === 'publish' ? 'Published' : 'Draft'}
                         </a>
                       )}
                     </td>

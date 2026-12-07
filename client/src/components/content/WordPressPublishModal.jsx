@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Send,
@@ -22,6 +22,42 @@ function createPublishIdempotencyKey() {
     return `wp-pub-${crypto.randomUUID()}`;
   }
   return `wp-pub-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Maps verified WordPress publishResult payload to the exact toast title, status metadata,
+ * and external view action required for Draft, Published, and Updated operations.
+ */
+export function buildWordPressPublishToastPayload(publishResult) {
+  if (!publishResult || !publishResult.postId) return null;
+
+  const isUpdate = publishResult.operationType === 'update';
+  const isPublished = publishResult.wpStatus === 'publish';
+  const statusLabel = isPublished ? 'Published' : 'Draft';
+
+  let message = 'Article published successfully!';
+  if (isUpdate) {
+    message = 'WordPress article updated successfully!';
+  } else if (!isPublished) {
+    message = 'Draft saved successfully!';
+  }
+
+  const actionLabel = isPublished ? 'View Article' : 'View Draft';
+  const detailsParts = [`WordPress Post #${publishResult.postId}`, `Status: ${statusLabel}`];
+  if (publishResult.seoMetadataReport?.unavailable?.length > 0) {
+    detailsParts.push('Note: Check SEO summary in history for plugin field support');
+  }
+
+  return {
+    message,
+    details: detailsParts.join(' · '),
+    action: publishResult.publishedUrl
+      ? {
+          label: actionLabel,
+          href: publishResult.publishedUrl
+        }
+      : null
+  };
 }
 
 export const WordPressPublishModal = ({
@@ -68,30 +104,45 @@ export const WordPressPublishModal = ({
   const [publishSuccess, setPublishSuccess] = useState(null);
   const [idempotencyKey, setIdempotencyKey] = useState('');
 
-  useEffect(() => {
-    if (!isOpen || !article) return;
+  const submittingRef = useRef(false);
+  const articleSnapshotRef = useRef(article);
+  articleSnapshotRef.current = article;
+  const initialConnectionsRef = useRef(initialConnections);
+  initialConnectionsRef.current = initialConnections;
+  const articleId = article?._id || article?.id || null;
+  const hasInitialConnections = Boolean(initialConnections);
 
-    setTitle(article.title || '');
-    setSlug(article.slug || article.metadata?.slug || '');
-    setSeoTitle(article.metadata?.seoTitle || article.title || '');
-    setMetaDescription(article.metadata?.metaDescription || '');
-    setWpStatus(article.wordpressPublishing?.wpStatus === 'publish' ? 'publish' : 'draft');
-    setIncludeFeaturedImage(Boolean(article.featuredImage?.imageUrl || article.featuredImage?.mediaAssetId));
+  // Initialize form fields & load connections ONLY when opening the modal (never on parent re-renders)
+  useEffect(() => {
+    if (!isOpen || !articleId) return undefined;
+
+    const currentArticle = articleSnapshotRef.current;
+    const presetConnections = initialConnectionsRef.current;
+
+    setTitle(currentArticle?.title || '');
+    setSlug(currentArticle?.slug || currentArticle?.metadata?.slug || '');
+    setSeoTitle(currentArticle?.metadata?.seoTitle || currentArticle?.title || '');
+    setMetaDescription(currentArticle?.metadata?.metaDescription || '');
+    setWpStatus(currentArticle?.wordpressPublishing?.wpStatus === 'publish' ? 'publish' : 'draft');
+    setIncludeFeaturedImage(
+      Boolean(currentArticle?.featuredImage?.imageUrl || currentArticle?.featuredImage?.mediaAssetId)
+    );
     setPublishAsNewPost(false);
     setPublishError(null);
     setPublishSuccess(null);
     setIdempotencyKey(createPublishIdempotencyKey());
+    submittingRef.current = false;
 
-    if (initialConnections) {
-      setConnections(initialConnections);
+    if (presetConnections) {
+      setConnections(presetConnections);
       setLoadingConnections(false);
       const preferred =
-        article.wordpressPublishing?.connectionId ||
-        initialConnections[0]?.id ||
-        initialConnections[0]?._id ||
+        currentArticle?.wordpressPublishing?.connectionId ||
+        presetConnections[0]?.id ||
+        presetConnections[0]?._id ||
         '';
       setSelectedConnectionId(preferred);
-      return;
+      return undefined;
     }
 
     let cancelled = false;
@@ -99,9 +150,9 @@ export const WordPressPublishModal = ({
 
     Promise.all([
       wordpressService.listConnections().catch(() => ({ connections: [] })),
-      websiteId && (article._id || article.id)
+      websiteId && articleId
         ? articleService
-            .getWordPressPublishHistory(websiteId, article._id || article.id)
+            .getWordPressPublishHistory(websiteId, articleId)
             .catch(() => ({ history: [] }))
         : Promise.resolve({ history: [] })
     ])
@@ -113,7 +164,7 @@ export const WordPressPublishModal = ({
         setConnections(activeList);
         setHistory(histRes?.history || []);
 
-        const prevConnId = article.wordpressPublishing?.connectionId;
+        const prevConnId = currentArticle?.wordpressPublishing?.connectionId;
         const matchingLinked = activeList.find((c) => c.websiteId === websiteId);
         const matchingPrev = activeList.find((c) => (c.id || c._id) === prevConnId);
         const fallbackFirst = activeList[0];
@@ -127,7 +178,7 @@ export const WordPressPublishModal = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, article, websiteId, initialConnections]);
+  }, [isOpen, websiteId, articleId, hasInitialConnections]);
 
   const selectedConnection = useMemo(
     () => connections.find((c) => (c.id || c._id) === selectedConnectionId) || null,
@@ -147,14 +198,24 @@ export const WordPressPublishModal = ({
 
   const handlePublishSubmit = async (e) => {
     e.preventDefault();
-    if (!websiteId || !(article?._id || article?.id) || !selectedConnectionId || publishing) return;
+    // Synchronous ref lock prevents duplicate requests even if double-clicked in same React frame
+    if (
+      submittingRef.current ||
+      publishing ||
+      !websiteId ||
+      !articleId ||
+      !selectedConnectionId
+    ) {
+      return;
+    }
 
+    submittingRef.current = true;
     setPublishing(true);
     setPublishError(null);
     setPublishSuccess(null);
 
     try {
-      const res = await articleService.publishToWordPress(websiteId, article._id || article.id, {
+      const res = await articleService.publishToWordPress(websiteId, articleId, {
         connectionId: selectedConnectionId,
         title: title.trim(),
         slug: slug.trim(),
@@ -162,27 +223,27 @@ export const WordPressPublishModal = ({
         metaDescription: metaDescription.trim(),
         wpStatus,
         includeFeaturedImage: Boolean(
-          includeFeaturedImage && (article.featuredImage?.imageUrl || article.featuredImage?.mediaAssetId)
+          includeFeaturedImage && (article?.featuredImage?.imageUrl || article?.featuredImage?.mediaAssetId)
         ),
         mode: isUpdateMode ? 'update' : 'create',
         publishAsNewPost,
         idempotencyKey
       });
 
-      setPublishSuccess(res.publishResult);
       if (res.log) {
         setHistory((prev) => [res.log, ...prev.filter((h) => h._id !== res.log._id)]);
       }
-      // Refresh key cleanly if user makes another edit & publishes again inside open modal
-      setIdempotencyKey(createPublishIdempotencyKey());
+      setPublishSuccess(res.publishResult);
       onPublished?.(res.article, res.publishResult);
+      // Close modal smoothly after backend confirmation; toast displays actionable success feedback
+      onClose?.();
     } catch (err) {
       setPublishError(err?.message || 'Failed to publish article to WordPress.');
-      // If request failed definitively cleanly, allow retry with fresh key unless lock collision
       if (err?.code !== 'WP_PUBLISH_IN_PROGRESS') {
         setIdempotencyKey(createPublishIdempotencyKey());
       }
     } finally {
+      submittingRef.current = false;
       setPublishing(false);
     }
   };

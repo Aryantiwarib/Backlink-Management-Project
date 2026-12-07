@@ -547,4 +547,76 @@ describe('LINKORA — Article Preview, Lightbox, PDF Action & Credit Modal UI', 
     assert.match(withSiteHtml, /Update Existing Post \(#501\)/);
     assert.match(withSiteHtml, /Publish as New Post/);
   });
+
+  it('builds distinct WordPress publish notifications (Published, Draft, Updated) with View Article / View Draft action links in ToastContainer', async () => {
+    const { buildWordPressPublishToastPayload } = await vite.ssrLoadModule(
+      '/src/components/content/WordPressPublishModal.jsx'
+    );
+    const { ToastContainer } = await vite.ssrLoadModule('/src/components/common/Toast.jsx');
+    const toastCtxMod = await vite.ssrLoadModule('/src/context/ToastContext.jsx');
+
+    // A. New Article Published
+    const publishedToast = buildWordPressPublishToastPayload({
+      postId: 501,
+      publishedUrl: 'https://wp.example.com/microgrid-guide/',
+      wpStatus: 'publish',
+      operationType: 'create'
+    });
+    assert.equal(publishedToast.message, 'Article published successfully!');
+    assert.match(publishedToast.details, /WordPress Post #501/);
+    assert.match(publishedToast.details, /Status: Published/);
+    assert.equal(publishedToast.action.label, 'View Article');
+    assert.equal(publishedToast.action.href, 'https://wp.example.com/microgrid-guide/');
+
+    // B. New Article Saved as Draft
+    const draftToast = buildWordPressPublishToastPayload({
+      postId: 502,
+      publishedUrl: 'https://wp.example.com/?p=502',
+      wpStatus: 'draft',
+      operationType: 'create'
+    });
+    assert.equal(draftToast.message, 'Draft saved successfully!');
+    assert.match(draftToast.details, /WordPress Post #502/);
+    assert.match(draftToast.details, /Status: Draft/);
+    assert.equal(draftToast.action.label, 'View Draft');
+
+    // C. Existing Article Updated (to Published or Draft)
+    const updatedToast = buildWordPressPublishToastPayload({
+      postId: 501,
+      publishedUrl: 'https://wp.example.com/microgrid-guide/',
+      wpStatus: 'publish',
+      operationType: 'update'
+    });
+    assert.equal(updatedToast.message, 'WordPress article updated successfully!');
+    assert.match(updatedToast.details, /WordPress Post #501/);
+    assert.match(updatedToast.details, /Status: Published/);
+    assert.equal(updatedToast.action.label, 'View Article');
+
+    // Failure / missing result returns null (never triggers fake success toast)
+    assert.equal(buildWordPressPublishToastPayload(null), null);
+
+    // Verify ToastProvider + ToastContainer renders full success notification + View Article link cleanly
+    const renderedToastHtml = renderToStaticMarkup(
+      React.createElement(
+        toastCtxMod.ToastProvider,
+        {
+          initialToasts: [
+            {
+              id: 't-wp-1',
+              type: 'success',
+              message: publishedToast.message,
+              details: publishedToast.details,
+              action: publishedToast.action
+            }
+          ]
+        },
+        React.createElement(ToastContainer)
+      )
+    );
+    assert.match(renderedToastHtml, /Article published successfully!/);
+    assert.match(renderedToastHtml, /WordPress Post #501/);
+    assert.match(renderedToastHtml, /Status: Published/);
+    assert.match(renderedToastHtml, /href="https:\/\/wp\.example\.com\/microgrid-guide\/"/);
+    assert.match(renderedToastHtml, /View Article/);
+  });
 });
