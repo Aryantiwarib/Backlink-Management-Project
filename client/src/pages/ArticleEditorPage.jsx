@@ -14,7 +14,8 @@ import {
   FileText,
   Tag,
   ShieldCheck,
-  ExternalLink
+  ExternalLink,
+  Send
 } from 'lucide-react';
 import { articleService } from '../api/articleService';
 import { useWebsite } from '../context/WebsiteContext';
@@ -23,6 +24,7 @@ import { Modal } from '../components/common/Modal';
 import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
 import { ArticlePreviewOverlayModal } from '../components/content/ArticlePreviewOverlayModal';
 import { ArticleQualityPanel } from '../components/content/ArticleQualityPanel';
+import { WordPressPublishModal } from '../components/content/WordPressPublishModal';
 import {
   buildFeaturedImagePromptClient,
   buildSectionImagePromptClient
@@ -122,6 +124,7 @@ export const ArticleEditorPage = () => {
   const [confirmImageModal, setConfirmImageModal] = useState(false);
   const [buyCreditsModalOpen, setBuyCreditsModalOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [wpPublishOpen, setWpPublishOpen] = useState(false);
   const [generatingImages, setGeneratingImages] = useState(false);
   const [lastImageOutcome, setLastImageOutcome] = useState(null);
   const [pendingBatchKey, setPendingBatchKey] = useState(null);
@@ -285,7 +288,7 @@ export const ArticleEditorPage = () => {
       const payload = overrideUpdates || {
         title: title.trim(),
         slug: slug.trim(),
-        status: status === 'published' ? 'ready_for_review' : status,
+        status: status === 'published' && !article?.wordpressPublishing?.postId ? 'ready_for_review' : status,
         primaryKeyword: primaryKeyword.trim(),
         secondaryKeywords: parsedSecondary,
         introduction,
@@ -638,6 +641,17 @@ export const ArticleEditorPage = () => {
             <span>{liveWordCount.toLocaleString()} words</span>
             <span>Primary keyword: {primaryKeyword}</span>
             {activeWebsite?.domain && <span>Website: {activeWebsite.domain}</span>}
+            {article.wordpressPublishing?.postId && (
+              <a
+                href={article.wordpressPublishing.publishedUrl || '#'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-emerald-400 hover:underline"
+              >
+                WordPress #{article.wordpressPublishing.postId} ({article.wordpressPublishing.wpStatus})
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
           </div>
         </div>
 
@@ -662,6 +676,15 @@ export const ArticleEditorPage = () => {
           >
             <Eye className="w-4 h-4" />
             Preview Article
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setWpPublishOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-400 transition-colors"
+          >
+            <Send className="w-4 h-4" />
+            {article.wordpressPublishing?.postId ? 'Update WordPress' : 'Publish to WordPress'}
           </button>
 
           <button
@@ -1539,6 +1562,30 @@ export const ArticleEditorPage = () => {
         websiteId={websiteId}
         hasUnsavedEdits={hasUnsavedEdits}
         onClose={() => setPreviewOpen(false)}
+      />
+
+      <WordPressPublishModal
+        isOpen={wpPublishOpen}
+        websiteId={websiteId}
+        article={{
+          ...article,
+          title,
+          slug,
+          featuredImage,
+          metadata
+        }}
+        onClose={() => setWpPublishOpen(false)}
+        onPublished={(updatedArticle, pubRes) => {
+          if (updatedArticle) {
+            hydrateFromArticle(updatedArticle);
+          }
+          addToast(
+            pubRes?.operationType === 'update'
+              ? `Updated WordPress Post #${pubRes.postId}.`
+              : `Published to WordPress (Post #${pubRes?.postId}).`,
+            'success'
+          );
+        }}
       />
     </div>
   );

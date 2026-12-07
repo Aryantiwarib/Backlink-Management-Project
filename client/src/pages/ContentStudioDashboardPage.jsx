@@ -302,6 +302,16 @@ export const ContentStudioDashboardPage = () => {
                       {art.generationStatus === 'failed' && (
                         <p className="text-[10px] text-rose-400 mt-1">Generation failed</p>
                       )}
+                      {art.wordpressPublishing?.postId && (
+                        <a
+                          href={art.wordpressPublishing.publishedUrl || '#'}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="block text-[10px] text-emerald-400 hover:underline mt-1"
+                        >
+                          WP #{art.wordpressPublishing.postId} ({art.wordpressPublishing.wpStatus})
+                        </a>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-right font-mono text-text-primary">
                       {(art.wordCount || 0).toLocaleString()}

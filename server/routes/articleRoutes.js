@@ -10,7 +10,9 @@ import {
   generateArticleMetadata,
   validateArticle,
   previewArticle,
-  downloadArticlePdf
+  downloadArticlePdf,
+  getWordPressPublishHistory,
+  publishArticleToWordPress
 } from '../controllers/articleController.js';
 
 const router = express.Router();
@@ -26,5 +28,7 @@ router.post('/:websiteId/:articleId/generate-images', generateArticleImages);
 router.post('/:websiteId/:articleId/generate-metadata', generateArticleMetadata);
 router.post('/:websiteId/:articleId/validate', validateArticle);
 router.post('/:websiteId/:articleId/preview', previewArticle);
+router.get('/:websiteId/:articleId/wordpress-history', getWordPressPublishHistory);
+router.post('/:websiteId/:articleId/publish/wordpress', publishArticleToWordPress);
 
 export default router;

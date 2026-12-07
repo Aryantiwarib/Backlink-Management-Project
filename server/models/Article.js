@@ -265,6 +265,20 @@ const articleSchema = new mongoose.Schema(
       model: { type: String, default: null },
       lastGeneratedAt: { type: Date, default: null },
       lastMetadataGeneratedAt: { type: Date, default: null }
+    },
+    wordpressPublishing: {
+      connectionId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'WordPressConnection',
+        default: null
+      },
+      postId: { type: Number, default: null },
+      publishedUrl: { type: String, default: null, trim: true },
+      wpStatus: { type: String, enum: ['draft', 'publish', null], default: null },
+      websiteUrl: { type: String, default: null, trim: true },
+      featuredMediaId: { type: Number, default: null },
+      lastPublishedAt: { type: Date, default: null },
+      lastUpdatedAt: { type: Date, default: null }
     }
   },
   {

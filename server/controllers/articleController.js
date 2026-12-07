@@ -1,5 +1,6 @@
 import { articleService } from '../services/content/articleService.js';
 import { generateArticlePdfBuffer } from '../services/content/articlePdfService.js';
+import { wordpressPublishingService } from '../services/wordpress/wordpressPublishingService.js';
 import Website from '../models/Website.js';
 
 function handleArticleError(err, res, next) {
@@ -285,6 +286,76 @@ export async function downloadArticlePdf(req, res, next) {
     res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}.pdf"`);
     res.setHeader('Content-Length', String(pdfBuffer.length));
     return res.status(200).send(pdfBuffer);
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * GET /api/articles/:websiteId/:articleId/wordpress-history
+ */
+export async function getWordPressPublishHistory(req, res, next) {
+  try {
+    const userId = req.user._id;
+    const { websiteId, articleId } = req.params;
+
+    const result = await wordpressPublishingService.listPublishHistory({
+      userId,
+      websiteId,
+      articleId
+    });
+
+    return res.status(200).json({
+      success: true,
+      ...result
+    });
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * POST /api/articles/:websiteId/:articleId/publish/wordpress
+ */
+export async function publishArticleToWordPress(req, res, next) {
+  try {
+    const userId = req.user._id;
+    const { websiteId, articleId } = req.params;
+    const {
+      connectionId,
+      title,
+      slug,
+      seoTitle,
+      metaDescription,
+      wpStatus = 'draft',
+      includeFeaturedImage,
+      mode = 'auto',
+      publishAsNewPost = false,
+      idempotencyKey = null
+    } = req.body || {};
+
+    const result = await wordpressPublishingService.publishArticle({
+      userId,
+      websiteId,
+      articleId,
+      connectionId,
+      publishOptions: {
+        title,
+        slug,
+        seoTitle,
+        metaDescription,
+        wpStatus,
+        includeFeaturedImage,
+        mode,
+        publishAsNewPost,
+        idempotencyKey: idempotencyKey || req.headers['idempotency-key'] || null
+      }
+    });
+
+    return res.status(200).json({
+      success: true,
+      ...result
+    });
   } catch (err) {
     return handleArticleError(err, res, next);
   }

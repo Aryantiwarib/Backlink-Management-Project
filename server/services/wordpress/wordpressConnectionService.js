@@ -255,7 +255,7 @@ function isSameLogicalHost(hostA, hostB) {
   return Boolean(a && b && a === b);
 }
 
-function classifyNetworkOrSslError(err) {
+export function classifyNetworkOrSslError(err) {
   if (err?.code && String(err.code).startsWith('WP_')) {
     return err;
   }
@@ -300,9 +300,16 @@ function classifyNetworkOrSslError(err) {
  * Executes an HTTPS request to a WordPress endpoint without following arbitrary redirects
  * and without ever exposing credentials on untrusted redirects or logs.
  */
-async function safeWordPressFetch(
+export async function safeWordPressRequest(
   targetUrl,
-  { headers = {}, httpFetcher = null, dnsResolver = null } = {}
+  {
+    method = 'GET',
+    headers = {},
+    body = undefined,
+    timeoutMs = REQUEST_TIMEOUT_MS,
+    httpFetcher = null,
+    dnsResolver = null
+  } = {}
 ) {
   const fetcher = httpFetcher || testHttpFetcherOverride || globalThis.fetch;
   if (typeof fetcher !== 'function') {
@@ -316,17 +323,18 @@ async function safeWordPressFetch(
     const { hostname: currentHost } = await assertSafeWordPressDestination(currentUrl, { dnsResolver });
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     let response;
     try {
       response = await fetcher(currentUrl, {
-        method: 'GET',
+        method,
         headers: {
           Accept: 'application/json',
           'User-Agent': 'LINKORA-WordPress-Connector/1.0',
           ...headers
         },
+        ...(body !== undefined ? { body } : {}),
         redirect: 'manual',
         signal: controller.signal
       });
@@ -346,6 +354,15 @@ async function safeWordPressFetch(
       if (!locationHeader) {
         throw createWpError(
           'WordPress endpoint returned an incomplete redirect response.',
+          'WP_REDIRECT_BLOCKED',
+          422
+        );
+      }
+
+      // Only follow 307/308 or GET redirects cleanly to same canonical domain
+      if (method !== 'GET' && status !== 307 && status !== 308) {
+        throw createWpError(
+          'Unexpected redirect on WordPress write request was blocked for safety.',
           'WP_REDIRECT_BLOCKED',
           422
         );
@@ -409,7 +426,11 @@ async function safeWordPressFetch(
   }
 }
 
-function buildBasicAuthHeader(username, appPassword) {
+async function safeWordPressFetch(targetUrl, options = {}) {
+  return safeWordPressRequest(targetUrl, { ...options, method: 'GET' });
+}
+
+export function buildBasicAuthHeader(username, appPassword) {
   const cleanUser = String(username || '').trim();
   const cleanSecret = String(appPassword || '').trim();
   const encoded = Buffer.from(`${cleanUser}:${cleanSecret}`, 'utf8').toString('base64');

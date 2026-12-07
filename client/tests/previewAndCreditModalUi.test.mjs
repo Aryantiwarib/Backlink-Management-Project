@@ -470,4 +470,81 @@ describe('LINKORA — Article Preview, Lightbox, PDF Action & Credit Modal UI', 
     assert.match(modalHtml, /Test Connection/);
     assert.match(modalHtml, /Connect &amp; Verify Site/);
   });
+
+  it('renders WordPressPublishModal pre-filled with article data, Draft/Publish selector, featured image preview, and Update Existing Post toggle', async () => {
+    const { WordPressPublishModal } = await vite.ssrLoadModule(
+      '/src/components/content/WordPressPublishModal.jsx'
+    );
+
+    const noSiteHtml = renderToStaticMarkup(
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(
+          MemoryRouter,
+          null,
+          React.createElement(WordPressPublishModal, {
+            isOpen: true,
+            websiteId: 'w1',
+            article: { _id: 'a1', title: 'Draft Title', slug: 'draft-title' },
+            initialConnections: [],
+            onClose: () => {},
+            onPublished: () => {}
+          })
+        )
+      )
+    );
+    assert.match(noSiteHtml, /No WordPress Website Connected/);
+    assert.match(noSiteHtml, /Connect WordPress Site/);
+
+    const withSiteHtml = renderToStaticMarkup(
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(
+          MemoryRouter,
+          null,
+          React.createElement(WordPressPublishModal, {
+            isOpen: true,
+            websiteId: 'w1',
+            article: {
+              _id: 'a1',
+              title: 'Microgrid Guide',
+              slug: 'microgrid-guide',
+              featuredImage: { imageUrl: 'https://cdn.example.com/hero.png', altText: 'Hero diagram' },
+              metadata: { seoTitle: 'Microgrid SEO Title', metaDescription: 'Detailed microgrid overview.' },
+              wordpressPublishing: {
+                connectionId: 'wp1',
+                postId: 501,
+                publishedUrl: 'https://wp.example.com/microgrid-guide/',
+                wpStatus: 'draft'
+              }
+            },
+            initialConnections: [
+              {
+                id: 'wp1',
+                connectionName: 'Main Blog',
+                websiteUrl: 'https://wp.example.com',
+                wordpressUsername: 'alice',
+                connectionStatus: 'connected',
+                siteMetadata: { siteName: 'WP Editorial' }
+              }
+            ],
+            onClose: () => {},
+            onPublished: () => {}
+          })
+        )
+      )
+    );
+
+    assert.match(withSiteHtml, /Publish to WordPress/);
+    assert.match(withSiteHtml, /Microgrid Guide/);
+    assert.match(withSiteHtml, /Save as Draft/);
+    assert.match(withSiteHtml, /Publish Live/);
+    assert.match(withSiteHtml, /SEO Metadata Preview/);
+    assert.match(withSiteHtml, /object-contain/);
+    assert.match(withSiteHtml, /Already linked to WordPress Post #501/);
+    assert.match(withSiteHtml, /Update Existing Post \(#501\)/);
+    assert.match(withSiteHtml, /Publish as New Post/);
+  });
 });

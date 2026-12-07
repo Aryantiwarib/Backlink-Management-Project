@@ -148,5 +148,24 @@ export const articleService = {
     } finally {
       window.URL.revokeObjectURL(objectUrl);
     }
+  },
+
+  async getWordPressPublishHistory(websiteId, articleId) {
+    const res = await fetch(`${API_BASE}/articles/${websiteId}/${articleId}/wordpress-history`, {
+      method: 'GET',
+      headers: getAuthHeaders(),
+      credentials: 'include'
+    });
+    return parseJsonResponse(res, 'Failed to load WordPress publishing history');
+  },
+
+  async publishToWordPress(websiteId, articleId, payload) {
+    const res = await fetch(`${API_BASE}/articles/${websiteId}/${articleId}/publish/wordpress`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      credentials: 'include',
+      body: JSON.stringify(payload)
+    });
+    return parseJsonResponse(res, 'Failed to publish article to WordPress');
   }
 };
