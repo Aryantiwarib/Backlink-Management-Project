@@ -24,6 +24,7 @@ import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/common/Modal';
 import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
 import { ArticlePreviewOverlayModal } from '../components/content/ArticlePreviewOverlayModal';
+import { ArticleExportDropdown } from '../components/content/ArticleExportDropdown';
 import { ArticleQualityPanel } from '../components/content/ArticleQualityPanel';
 import {
   WordPressPublishModal,
@@ -821,6 +822,14 @@ export const ArticleEditorPage = () => {
             <Eye className="w-4 h-4" />
             Preview Article
           </button>
+
+          <ArticleExportDropdown
+            websiteId={websiteId}
+            articleId={article?._id}
+            articleSlug={slug}
+            articleTitle={title}
+            hasUnsavedEdits={hasUnsavedEdits}
+          />
 
           <button
             type="button"

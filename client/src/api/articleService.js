@@ -14,6 +14,44 @@ async function parseJsonResponse(res, fallbackMessage) {
   return data;
 }
 
+function triggerBlobDownload(blob, filename) {
+  const objectUrl = window.URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  } finally {
+    window.URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function downloadBinaryEndpoint(url, defaultFilename, fallbackMessage) {
+  const headers = getAuthHeaders();
+  delete headers['Content-Type'];
+
+  const res = await fetch(url, {
+    method: 'GET',
+    headers,
+    credentials: 'include'
+  });
+
+  if (!res.ok) {
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    throw createApiError(data, res.status, data?.message || fallbackMessage);
+  }
+
+  const blob = await res.blob();
+  triggerBlobDownload(blob, defaultFilename);
+}
+
 export const articleService = {
   async getImageCreditsBalance() {
     const res = await fetch(`${API_BASE}/articles/credits/balance`, {
@@ -117,37 +155,21 @@ export const articleService = {
   },
 
   async downloadArticlePdf(websiteId, articleId, filename = 'article.pdf') {
-    const headers = getAuthHeaders();
-    delete headers['Content-Type'];
+    return downloadBinaryEndpoint(
+      `${API_BASE}/articles/${websiteId}/${articleId}/pdf`,
+      filename,
+      'Failed to download article PDF'
+    );
+  },
 
-    const res = await fetch(`${API_BASE}/articles/${websiteId}/${articleId}/pdf`, {
-      method: 'GET',
-      headers,
-      credentials: 'include'
-    });
-
-    if (!res.ok) {
-      let data = null;
-      try {
-        data = await res.json();
-      } catch {
-        data = null;
-      }
-      throw createApiError(data, 'Failed to download article PDF');
-    }
-
-    const blob = await res.blob();
-    const objectUrl = window.URL.createObjectURL(blob);
-    try {
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-    } finally {
-      window.URL.revokeObjectURL(objectUrl);
-    }
+  async exportArticle(websiteId, articleId, format, filename) {
+    const cleanFormat = String(format || 'pdf').trim().toLowerCase();
+    const ext = cleanFormat === 'markdown' ? 'md' : cleanFormat;
+    return downloadBinaryEndpoint(
+      `${API_BASE}/articles/${websiteId}/${articleId}/export?format=${encodeURIComponent(cleanFormat)}`,
+      filename || `article.${ext}`,
+      `Failed to export article as ${cleanFormat.toUpperCase()}`
+    );
   },
 
   async getWordPressPublishHistory(websiteId, articleId) {

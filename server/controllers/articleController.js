@@ -1,5 +1,9 @@
 import { articleService } from '../services/content/articleService.js';
 import { generateArticlePdfBuffer } from '../services/content/articlePdfService.js';
+import {
+  exportArticleDocument,
+  normalizeExportFormat
+} from '../services/content/articleExportService.js';
 import { wordpressPublishingService } from '../services/wordpress/wordpressPublishingService.js';
 import Website from '../models/Website.js';
 
@@ -286,6 +290,39 @@ export async function downloadArticlePdf(req, res, next) {
     res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}.pdf"`);
     res.setHeader('Content-Length', String(pdfBuffer.length));
     return res.status(200).send(pdfBuffer);
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * GET /api/articles/:websiteId/:articleId/export?format=html|markdown|docx|pdf
+ * Exports saved article content in the requested format.
+ * Consumes 0 AI image credits and never modifies stored article data.
+ */
+export async function exportArticle(req, res, next) {
+  try {
+    const userId = req.user._id;
+    const { websiteId, articleId } = req.params;
+    const format = normalizeExportFormat(req.query?.format);
+
+    const [article, website] = await Promise.all([
+      articleService.getArticleById({ userId, websiteId, articleId }),
+      Website.findOne({ _id: websiteId, userId }).select('domain name').lean()
+    ]);
+
+    const exported = await exportArticleDocument({
+      article,
+      format,
+      websiteDomain: website?.domain || '',
+      websiteName: website?.name || '',
+      userId
+    });
+
+    res.setHeader('Content-Type', exported.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${exported.filename}"`);
+    res.setHeader('Content-Length', String(exported.buffer.length));
+    return res.status(200).send(exported.buffer);
   } catch (err) {
     return handleArticleError(err, res, next);
   }

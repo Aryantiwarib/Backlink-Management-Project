@@ -51,7 +51,7 @@ async function bodyToBuffer(body) {
  * Resolve image bytes directly from R2/S3 via MediaAsset (avoids browser CORS),
  * or fallback safely to validated HTTPS URL fetch.
  */
-async function loadArticleImageBuffer({ userId, mediaAssetId = null, imageUrl = null, customFetcher = null }) {
+export async function loadArticleImageBuffer({ userId, mediaAssetId = null, imageUrl = null, customFetcher = null }) {
   if (customFetcher && typeof customFetcher === 'function') {
     return customFetcher({ mediaAssetId, imageUrl });
   }
@@ -97,15 +97,81 @@ async function loadArticleImageBuffer({ userId, mediaAssetId = null, imageUrl = 
   return null;
 }
 
-function stripInlineMarkdown(text) {
-  return String(text || '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\*([^*]+)\*/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
+function sanitizeHrefUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (/^https?:\/\/.+/i.test(clean) || /^\/(?!\/)/.test(clean)) {
+    return clean;
+  }
+  return '';
+}
+
+/**
+ * Splits inline prose into structured runs supporting **bold**, *italic*, `code`,
+ * and Markdown links [label](url). Used cleanly across HTML, DOCX, and PDF exporters.
+ */
+export function parseInlineRuns(text) {
+  const source = String(text || '');
+  const tokenRegex = /(\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
+  const runs = [];
+  let lastIndex = 0;
+  let match;
+
+  while ((match = tokenRegex.exec(source)) !== null) {
+    if (match.index > lastIndex) {
+      runs.push({ type: 'text', text: source.slice(lastIndex, match.index) });
+    }
+    const token = match[0];
+    if (token.startsWith('[')) {
+      const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
+      if (linkMatch) {
+        const safeUrl = sanitizeHrefUrl(linkMatch[2]);
+        if (safeUrl) {
+          runs.push({ type: 'link', text: linkMatch[1], url: safeUrl });
+        } else {
+          runs.push({ type: 'text', text: linkMatch[1] });
+        }
+      } else {
+        runs.push({ type: 'text', text: token });
+      }
+    } else if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      runs.push({ type: 'bold', text: token.slice(2, -2) });
+    } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
+      runs.push({ type: 'italic', text: token.slice(1, -1) });
+    } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+      runs.push({ type: 'code', text: token.slice(1, -1) });
+    } else {
+      runs.push({ type: 'text', text: token });
+    }
+    lastIndex = match.index + token.length;
+  }
+
+  if (lastIndex < source.length) {
+    runs.push({ type: 'text', text: source.slice(lastIndex) });
+  }
+
+  return runs;
+}
+
+export function stripInlineMarkdown(text) {
+  return parseInlineRuns(text)
+    .map((r) => r.text)
+    .join('')
     .trim();
 }
 
-function parseProseBlocks(text) {
+function splitTableCells(line) {
+  const trimmed = String(line || '').trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((cell) => cell.trim());
+}
+
+function isTableSeparatorLine(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed.includes('|')) return false;
+  const cells = splitTableCells(trimmed);
+  return cells.length >= 2 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
+}
+
+export function parseProseBlocks(text) {
   const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
   const blocks = [];
   let i = 0;
@@ -119,8 +185,30 @@ function parseProseBlocks(text) {
 
     const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
-      blocks.push({ type: 'heading', level: headingMatch[1].length, text: stripInlineMarkdown(headingMatch[2]) });
+      blocks.push({
+        type: 'heading',
+        level: headingMatch[1].length,
+        rawText: headingMatch[2].trim(),
+        text: stripInlineMarkdown(headingMatch[2])
+      });
       i += 1;
+      continue;
+    }
+
+    // Markdown pipe table (header row + separator row + optional body rows)
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitTableCells(trimmed);
+      i += 2;
+      const rows = [];
+      while (i < lines.length) {
+        const rowTrimmed = lines[i].trim();
+        if (!rowTrimmed || !rowTrimmed.includes('|')) break;
+        const cells = splitTableCells(rowTrimmed);
+        while (cells.length < headers.length) cells.push('');
+        rows.push(cells.slice(0, headers.length));
+        i += 1;
+      }
+      blocks.push({ type: 'table', headers, rows });
       continue;
     }
 
@@ -130,27 +218,38 @@ function parseProseBlocks(text) {
         quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
         i += 1;
       }
-      blocks.push({ type: 'quote', text: stripInlineMarkdown(quoteLines.join(' ')) });
+      const joined = quoteLines.join(' ');
+      blocks.push({
+        type: 'quote',
+        rawText: joined,
+        text: stripInlineMarkdown(joined)
+      });
       continue;
     }
 
     if (/^[-*•]\s+/.test(trimmed)) {
       const items = [];
+      const rawItems = [];
       while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
-        items.push(stripInlineMarkdown(lines[i].trim().replace(/^[-*•]\s+/, '')));
+        const itemRaw = lines[i].trim().replace(/^[-*•]\s+/, '').trim();
+        rawItems.push(itemRaw);
+        items.push(stripInlineMarkdown(itemRaw));
         i += 1;
       }
-      blocks.push({ type: 'ul', items });
+      blocks.push({ type: 'ul', items, rawItems });
       continue;
     }
 
     if (/^\d+\.\s+/.test(trimmed)) {
       const items = [];
+      const rawItems = [];
       while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        items.push(stripInlineMarkdown(lines[i].trim().replace(/^\d+\.\s+/, '')));
+        const itemRaw = lines[i].trim().replace(/^\d+\.\s+/, '').trim();
+        rawItems.push(itemRaw);
+        items.push(stripInlineMarkdown(itemRaw));
         i += 1;
       }
-      blocks.push({ type: 'ol', items });
+      blocks.push({ type: 'ol', items, rawItems });
       continue;
     }
 
@@ -162,7 +261,8 @@ function parseProseBlocks(text) {
         /^(#{1,4})\s+/.test(cur) ||
         cur.startsWith('>') ||
         /^[-*•]\s+/.test(cur) ||
-        /^\d+\.\s+/.test(cur)
+        /^\d+\.\s+/.test(cur) ||
+        (cur.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
       ) {
         break;
       }
@@ -170,7 +270,12 @@ function parseProseBlocks(text) {
       i += 1;
     }
     if (paraLines.length > 0) {
-      blocks.push({ type: 'paragraph', text: stripInlineMarkdown(paraLines.join(' ')) });
+      const joined = paraLines.join(' ');
+      blocks.push({
+        type: 'paragraph',
+        rawText: joined,
+        text: stripInlineMarkdown(joined)
+      });
     }
   }
 
@@ -190,9 +295,58 @@ function paintWhitePageBackground(doc) {
   doc.restore();
 }
 
+function renderTableToPdf(doc, headers, rows) {
+  if (!Array.isArray(headers) || headers.length === 0) return;
+  const colCount = headers.length;
+  const colWidth = CONTENT_WIDTH / colCount;
+  const cellPadX = 6;
+  const cellPadY = 5;
+
+  const drawRow = (cells, isHeader = false) => {
+    doc.font(isHeader ? 'Helvetica-Bold' : 'Helvetica').fontSize(9.5);
+    const cleaned = cells.map((c) => stripInlineMarkdown(c));
+    const maxTextH = cleaned.reduce((maxH, cellText) => {
+      const h = doc.heightOfString(cellText || ' ', { width: Math.max(24, colWidth - cellPadX * 2) });
+      return Math.max(maxH, h);
+    }, 12);
+    const rowHeight = maxTextH + cellPadY * 2;
+    ensureSpace(doc, rowHeight + 4);
+
+    const rowY = doc.y;
+    cleaned.forEach((cellText, colIdx) => {
+      const cellX = PAGE_MARGIN + colIdx * colWidth;
+      doc.save();
+      if (isHeader) {
+        doc.rect(cellX, rowY, colWidth, rowHeight).fillAndStroke('#ECFDF5', '#CBD5E1');
+      } else {
+        doc.rect(cellX, rowY, colWidth, rowHeight).fillAndStroke('#FFFFFF', '#E2E8F0');
+      }
+      doc.restore();
+
+      doc
+        .font(isHeader ? 'Helvetica-Bold' : 'Helvetica')
+        .fontSize(9.5)
+        .fillColor('#0F172A')
+        .text(cellText || '', cellX + cellPadX, rowY + cellPadY, {
+          width: Math.max(24, colWidth - cellPadX * 2)
+        });
+    });
+    doc.y = rowY + rowHeight;
+  };
+
+  drawRow(headers, true);
+  rows.forEach((row) => drawRow(row, false));
+  doc.moveDown(0.75);
+}
+
 function renderProseBlocksToPdf(doc, text) {
   const blocks = parseProseBlocks(text);
   for (const block of blocks) {
+    if (block.type === 'table') {
+      renderTableToPdf(doc, block.headers, block.rows);
+      continue;
+    }
+
     if (block.type === 'heading') {
       doc.font('Helvetica-Bold').fontSize(block.level <= 2 ? 13.5 : 12);
       const h = doc.heightOfString(block.text, { width: CONTENT_WIDTH });

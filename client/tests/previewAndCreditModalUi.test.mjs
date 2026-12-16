@@ -671,6 +671,7 @@ describe('LINKORA — Article Preview, Lightbox, PDF Action & Credit Modal UI', 
     assert.match(connModalHtml, /JSON Field &amp; Response Mapping/);
     assert.match(connModalHtml, /Test Connection/);
     assert.match(connModalHtml, /Save Connection/);
+    assert.doesNotMatch(connModalHtml, /WordPress|Application Password/i);
     assert.doesNotMatch(connModalHtml, /\b(?:bg|text|border)-(?:purple|indigo|blue|violet)-/);
 
     const emptyPublishHtml = renderToStaticMarkup(
@@ -765,5 +766,41 @@ describe('LINKORA — Article Preview, Lightbox, PDF Action & Credit Modal UI', 
     assert.equal(pubToast.message, 'Article published via Custom API successfully!');
     assert.match(pubToast.details, /Destination ID: ext-77/);
     assert.equal(pubToast.action.label, 'View Article');
+  });
+
+  it('renders ArticleExportDropdown with all 4 formats in LINKORA green styling and wires exportArticle download cleanly', async () => {
+    const { ArticleExportDropdown, EXPORT_FORMAT_OPTIONS, buildArticleExportFilename } =
+      await vite.ssrLoadModule('/src/components/content/ArticleExportDropdown.jsx');
+    const { articleService } = await vite.ssrLoadModule('/src/api/articleService.js');
+
+    assert.deepEqual(
+      EXPORT_FORMAT_OPTIONS.map((o) => o.id),
+      ['html', 'markdown', 'docx', 'pdf']
+    );
+    assert.equal(buildArticleExportFilename('solar-guide', 'Solar Guide', 'docx'), 'solar-guide.docx');
+
+    const dropdownHtml = renderToStaticMarkup(
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(ArticleExportDropdown, {
+          websiteId: 'w1',
+          articleId: 'a1',
+          articleSlug: 'solar-guide',
+          articleTitle: 'Solar Guide',
+          hasUnsavedEdits: false,
+          defaultOpen: true
+        })
+      )
+    );
+
+    assert.match(dropdownHtml, /Export/);
+    assert.match(dropdownHtml, /Download HTML/);
+    assert.match(dropdownHtml, /Download Markdown/);
+    assert.match(dropdownHtml, /Download DOCX/);
+    assert.match(dropdownHtml, /Download PDF/);
+    assert.match(dropdownHtml, /emerald-/);
+    assert.doesNotMatch(dropdownHtml, /\b(?:bg|text|border)-(?:purple|indigo|blue|violet)-/);
+    assert.equal(typeof articleService.exportArticle, 'function');
   });
 });
