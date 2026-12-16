@@ -158,32 +158,66 @@ export class DataForSeoKeywordProvider {
     }
 
     if (!response.ok) {
-      if (response.status === 401 || response.status === 403) {
+      const rawText = await response.text().catch(() => '');
+      let parsedErr = null;
+      try {
+        parsedErr = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        parsedErr = null;
+      }
+
+      const upstreamStatusCode =
+        typeof parsedErr?.status_code === 'number' ? parsedErr.status_code : null;
+      const upstreamMessage =
+        typeof parsedErr?.status_message === 'string' ? parsedErr.status_message.trim() : '';
+
+      if (response.status === 401 || upstreamStatusCode === 40100) {
         throw createProviderError(
           'DataForSEO authentication failed. Please verify DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD.',
           'PROVIDER_AUTH_FAILED',
-          401
+          401,
+          ...(upstreamStatusCode ? [{ upstreamStatusCode }] : [])
         );
       }
-      if (response.status === 402) {
+
+      if (response.status === 403) {
+        const isVerificationRequired =
+          upstreamStatusCode === 40104 || /verify your account/i.test(upstreamMessage);
+        const message = isVerificationRequired
+          ? `DataForSEO account verification required before using the API${upstreamStatusCode ? ` (${upstreamStatusCode})` : ''}. Complete verification in your DataForSEO dashboard.`
+          : `DataForSEO access denied (HTTP 403${upstreamStatusCode ? `, status ${upstreamStatusCode}` : ''}). Check account verification status, API permissions, or IP whitelist settings.${upstreamMessage ? ` Upstream: ${upstreamMessage}` : ''}`;
+
         throw createProviderError(
-          'DataForSEO account balance is insufficient to execute keyword research.',
+          message,
+          isVerificationRequired ? 'PROVIDER_ACCOUNT_UNVERIFIED' : 'PROVIDER_ACCESS_DENIED',
+          403,
+          ...(upstreamStatusCode ? [{ upstreamStatusCode }] : [])
+        );
+      }
+
+      if (response.status === 402 || upstreamStatusCode === 40200 || upstreamStatusCode === 40202) {
+        throw createProviderError(
+          upstreamMessage || 'DataForSEO account balance is insufficient to execute keyword research.',
           'PROVIDER_INSUFFICIENT_FUNDS',
-          402
+          402,
+          ...(upstreamStatusCode ? [{ upstreamStatusCode }] : [])
         );
       }
-      if (response.status === 429) {
+
+      if (response.status === 429 || upstreamStatusCode === 42900) {
         throw createProviderError(
-          'DataForSEO rate limit exceeded. Please wait before retrying.',
+          upstreamMessage || 'DataForSEO rate limit exceeded. Please wait before retrying.',
           'PROVIDER_RATE_LIMIT',
-          429
+          429,
+          ...(upstreamStatusCode ? [{ upstreamStatusCode }] : [])
         );
       }
-      const rawText = await response.text().catch(() => '');
+
       throw createProviderError(
-        `DataForSEO HTTP ${response.status}: ${rawText || response.statusText}`,
+        `DataForSEO HTTP ${response.status}${upstreamStatusCode ? ` (${upstreamStatusCode})` : ''}: ${upstreamMessage || rawText || response.statusText}`,
         'PROVIDER_HTTP_ERROR',
-        response.status >= 400 && response.status < 600 ? response.status : 502
+        response.status >= 400 && response.status < 600 ? response.status : 502,
+        ...(upstreamStatusCode ? [{ upstreamStatusCode }] : [])
       );
     }
 
@@ -199,29 +233,49 @@ export class DataForSeoKeywordProvider {
     if (rawResponse.status_code && rawResponse.status_code !== 20000) {
       if (rawResponse.status_code === 40100) {
         throw createProviderError(
-          'DataForSEO authentication failed.',
+          'DataForSEO authentication failed. Please verify DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD.',
           'PROVIDER_AUTH_FAILED',
-          401
+          401,
+          { upstreamStatusCode: rawResponse.status_code }
+        );
+      }
+      if (rawResponse.status_code === 40104) {
+        throw createProviderError(
+          'DataForSEO account verification required before using the API (40104). Complete verification in your DataForSEO dashboard.',
+          'PROVIDER_ACCOUNT_UNVERIFIED',
+          403,
+          { upstreamStatusCode: rawResponse.status_code }
+        );
+      }
+      if (rawResponse.status_code === 40300 || rawResponse.status_code === 40301) {
+        throw createProviderError(
+          rawResponse.status_message || 'DataForSEO access denied (IP restriction or insufficient permissions).',
+          'PROVIDER_ACCESS_DENIED',
+          403,
+          { upstreamStatusCode: rawResponse.status_code }
         );
       }
       if (rawResponse.status_code === 40200 || rawResponse.status_code === 40202) {
         throw createProviderError(
           rawResponse.status_message || 'DataForSEO account funds insufficient.',
           'PROVIDER_INSUFFICIENT_FUNDS',
-          402
+          402,
+          { upstreamStatusCode: rawResponse.status_code }
         );
       }
       if (rawResponse.status_code === 42900) {
         throw createProviderError(
-          'DataForSEO API rate limit exceeded.',
+          rawResponse.status_message || 'DataForSEO API rate limit exceeded.',
           'PROVIDER_RATE_LIMIT',
-          429
+          429,
+          { upstreamStatusCode: rawResponse.status_code }
         );
       }
       throw createProviderError(
         `DataForSEO error (${rawResponse.status_code}): ${rawResponse.status_message || 'Provider error'}`,
         'PROVIDER_API_ERROR',
-        502
+        502,
+        { upstreamStatusCode: rawResponse.status_code }
       );
     }
 

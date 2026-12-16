@@ -7,7 +7,8 @@ function handleKeywordError(err, res, next) {
       code: err.code || 'KEYWORD_RESEARCH_ERROR',
       message: err.message,
       ...(err.missingEnvVars ? { missingEnvVars: err.missingEnvVars } : {}),
-      ...(err.retryAfterSeconds ? { retryAfterSeconds: err.retryAfterSeconds } : {})
+      ...(err.retryAfterSeconds ? { retryAfterSeconds: err.retryAfterSeconds } : {}),
+      ...(err.upstreamStatusCode ? { upstreamStatusCode: err.upstreamStatusCode } : {})
     });
   }
   return next(err);

@@ -44,7 +44,7 @@ function hasValidBearerAuthorization(req) {
   const token = authHeader.slice(7).trim();
   if (!token) return false;
   const decoded = verifyAuthToken(token);
-  return Boolean(decoded && decoded.userId);
+  return Boolean(decoded && (decoded.id || decoded.userId));
 }
 
 function extractRefererOrigin(referer) {

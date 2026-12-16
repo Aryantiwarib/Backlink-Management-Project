@@ -336,8 +336,13 @@ export class KeywordResearchService {
           fetchImpl
         });
       } catch (err) {
-        // Do not penalize cooldown on auth or unconfigured errors
-        if (err.code === 'PROVIDER_UNCONFIGURED' || err.code === 'PROVIDER_AUTH_FAILED') {
+        // Do not penalize cooldown on unconfigured, auth, or access denied errors
+        if (
+          err.code === 'PROVIDER_UNCONFIGURED' ||
+          err.code === 'PROVIDER_AUTH_FAILED' ||
+          err.code === 'PROVIDER_ACCESS_DENIED' ||
+          err.code === 'PROVIDER_ACCOUNT_UNVERIFIED'
+        ) {
           userCooldownMap.delete(cooldownKey);
         }
         throw err;
