@@ -3,6 +3,13 @@ import passport from 'passport';
 import User from '../models/User.js';
 import { createAuthToken } from '../utils/tokenHelper.js';
 import { issueCsrfToken, CSRF_COOKIE_NAME } from '../middleware/csrfMiddleware.js';
+import {
+  ensureSessionOAuthBinding,
+  issueOAuthState,
+  verifyAndConsumeOAuthState,
+  issueGoogleExchangeCode,
+  consumeGoogleExchangeCode
+} from '../services/oauthStateService.js';
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:5173').trim().replace(/\/+$/, '');
@@ -192,18 +199,41 @@ export const logout = (req, res, next) => {
  * Initiate Google OAuth flow
  * GET /api/auth/google
  */
-export const initiateGoogleAuth = (req, res, next) => {
-  if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
-    return res.status(500).json({
-      success: false,
-      message: 'Google OAuth is not configured on the server. Please provide GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.'
-    });
-  }
+export const initiateGoogleAuth = async (req, res, next) => {
+  try {
+    if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
+      return res.status(500).json({
+        success: false,
+        message: 'Google OAuth is not configured on the server. Please provide GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.'
+      });
+    }
 
-  passport.authenticate('google', {
-    scope: ['profile', 'email'],
-    prompt: 'select_account'
-  })(req, res, next);
+    const sessionBindingHash = ensureSessionOAuthBinding(req, 'google_login');
+    const state = await issueOAuthState({
+      kind: 'google_login_state',
+      sessionBindingHash,
+      returnTo: '/'
+    });
+
+    const invokePassport = () =>
+      passport.authenticate('google', {
+        scope: ['profile', 'email'],
+        prompt: 'select_account',
+        state
+      })(req, res, next);
+
+    if (req.session && typeof req.session.save === 'function') {
+      req.session.save((saveErr) => {
+        if (saveErr) return next(saveErr);
+        return invokePassport();
+      });
+      return;
+    }
+
+    return invokePassport();
+  } catch (err) {
+    return next(err);
+  }
 };
 
 /**
@@ -294,10 +324,29 @@ const sendClientRedirect = (res, targetUrl) => {
  * Handle Google OAuth callback
  * GET /api/auth/google/callback or GET /auth/google/callback
  */
-export const handleGoogleCallback = (req, res, next) => {
+export const handleGoogleCallback = async (req, res, next) => {
+  if (req.query.error) {
+    const errorMsg = encodeURIComponent(String(req.query.error));
+    return sendClientRedirect(res, `${CLIENT_URL}/login?error=oauth_error&message=${errorMsg}`);
+  }
+
+  try {
+    await verifyAndConsumeOAuthState({
+      stateToken: String(req.query.state || ''),
+      expectedKind: 'google_login_state',
+      req,
+      bindingPurpose: 'google_login',
+      requireSessionBinding: Boolean(req?.session)
+    });
+  } catch (stateErr) {
+    console.warn('[GoogleOAuth] Rejected invalid OAuth state:', stateErr.message);
+    const errorMsg = encodeURIComponent(stateErr.message || 'Invalid or expired OAuth state');
+    return sendClientRedirect(res, `${CLIENT_URL}/login?error=invalid_oauth_state&message=${errorMsg}`);
+  }
+
   passport.authenticate('google', (err, user, info) => {
     if (err) {
-      console.error('Google OAuth callback error:', err);
+      console.error('Google OAuth callback error:', err.message);
       const errorMsg = encodeURIComponent(err.message || 'Google authentication failed');
       return sendClientRedirect(res, `${CLIENT_URL}/login?error=oauth_error&message=${errorMsg}`);
     }
@@ -307,22 +356,86 @@ export const handleGoogleCallback = (req, res, next) => {
       return sendClientRedirect(res, `${CLIENT_URL}/login?error=oauth_failed&message=${infoMsg}`);
     }
 
-    req.login(user, (loginErr) => {
+    req.login(user, async (loginErr) => {
       if (loginErr) {
         console.error('req.login error after Google OAuth:', loginErr);
         return sendClientRedirect(res, `${CLIENT_URL}/login?error=session_error&message=Failed+to+establish+session`);
       }
 
-      // Establish synchronized CSRF token for browser session
-      issueCsrfToken(req, res);
+      try {
+        // Establish synchronized CSRF token for browser session
+        issueCsrfToken(req, res);
 
-      // Generate a signed bearer token for cross-origin reliability (Safari / Chrome third-party cookie restrictions)
-      const token = createAuthToken(user);
+        // Issue a short-lived, single-use OAuth exchange code instead of placing any JWT in URL query params
+        const exchangeCode = await issueGoogleExchangeCode(user._id);
 
-      // Successful Google Sign-In: Clean client redirect to frontend dashboard with token
-      return sendClientRedirect(res, `${CLIENT_URL}/?oauth=success&token=${encodeURIComponent(token)}`);
+        const finishRedirect = () =>
+          sendClientRedirect(res, `${CLIENT_URL}/?oauth=success&code=${encodeURIComponent(exchangeCode)}`);
+
+        if (req.session && typeof req.session.save === 'function') {
+          return req.session.save((saveErr) => {
+            if (saveErr) {
+              console.error('Session save error after Google OAuth:', saveErr);
+            }
+            return finishRedirect();
+          });
+        }
+
+        return finishRedirect();
+      } catch (codeErr) {
+        console.error('Failed to issue Google OAuth exchange code:', codeErr.message);
+        return sendClientRedirect(res, `${CLIENT_URL}/login?error=oauth_error&message=Failed+to+complete+sign+in`);
+      }
     });
   })(req, res, next);
+};
+
+/**
+ * Exchange a short-lived, single-use Google OAuth exchange code for an authenticated Bearer token
+ * POST /api/auth/google/exchange
+ */
+export const exchangeGoogleCode = async (req, res, next) => {
+  try {
+    if (!req.user || !req.user._id) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authenticated Google session is required to exchange OAuth code.'
+      });
+    }
+
+    const { code } = req.body || {};
+    const verifiedUserId = await consumeGoogleExchangeCode(code, req.user._id.toString());
+
+    const user = await User.findById(verifiedUserId);
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authenticated account not found.'
+      });
+    }
+
+    const csrfToken = issueCsrfToken(req, res);
+    const token = createAuthToken(user);
+    const safeUser = user.toSafeObject ? user.toSafeObject() : user;
+
+    return res.status(200).json({
+      success: true,
+      csrfToken,
+      data: {
+        ...safeUser,
+        token
+      }
+    });
+  } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({
+        success: false,
+        code: error.code || 'OAUTH_EXCHANGE_FAILED',
+        message: error.message
+      });
+    }
+    return next(error);
+  }
 };
 
 /**

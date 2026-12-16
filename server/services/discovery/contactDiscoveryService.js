@@ -3,6 +3,7 @@ import Prospect, { normalizeDomain } from '../../models/Prospect.js';
 import Campaign from '../../models/Campaign.js';
 import CampaignProspectAssignment from '../../models/CampaignProspectAssignment.js';
 import { searchDiscoveryProvider } from './providers/searchDiscoveryProvider.js';
+import { safeFetchPublicUrl, assertSafePublicUrl } from '../../utils/ssrfProtection.js';
 
 // Common dummy / system email patterns and placeholder domains to exclude
 const DUMMY_DOMAINS = new Set([
@@ -229,37 +230,37 @@ export class ContactDiscoveryService {
   }
 
   /**
-   * Fetch a single URL safely with timeout and size cap
+   * Fetch a single URL safely with SSRF/DNS validation, manual redirect checks, timeout, and size cap
    */
-  async fetchPage(url, timeoutMs = 5000) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
+  async fetchPage(url, timeoutMs = 5000, { dnsResolver = null, httpFetcher = null } = {}) {
     try {
-      const res = await fetch(url, {
-        signal: controller.signal,
+      const res = await safeFetchPublicUrl(url, {
+        timeoutMs,
+        maxRedirects: 3,
+        maxBytes: 2 * 1024 * 1024,
+        allowedProtocols: ['https:', 'http:'],
+        dnsResolver,
+        httpFetcher,
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 (Linkora/2.0 Outreach Crawler; contact@linkora.app)',
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-        },
-        redirect: 'follow'
+        }
       });
 
-      clearTimeout(timer);
+      if (!res || res.status < 200 || res.status >= 300) return null;
 
-      if (!res.ok) return null;
-
-      const contentType = res.headers.get('content-type') || '';
+      const contentTypeHeader = res.headers?.get
+        ? res.headers.get('content-type') || ''
+        : res.headers?.['content-type'] || '';
+      const contentType = String(contentTypeHeader).toLowerCase();
       if (!contentType.includes('text/html') && !contentType.includes('text/plain')) {
         return null;
       }
 
-      // Read max 2MB
-      const text = await res.text();
+      const text = Buffer.isBuffer(res.body) ? res.body.toString('utf8') : String(res.body || '');
       return text.slice(0, 2 * 1024 * 1024);
     } catch {
-      clearTimeout(timer);
       return null;
     }
   }
@@ -267,15 +268,24 @@ export class ContactDiscoveryService {
   /**
    * Crawl a prospect's website pages for contact information
    */
-  async crawlWebsite(domain) {
+  async crawlWebsite(domain, options = {}) {
     const cleanDomain = normalizeDomain(domain);
     if (!cleanDomain) return [];
+
+    // Fail early if target domain fails SSRF/DNS validation
+    try {
+      await assertSafePublicUrl(`https://${cleanDomain}`, {
+        dnsResolver: options.dnsResolver || null
+      });
+    } catch {
+      return [];
+    }
 
     const discoveredEmails = new Map();
 
     for (const subpath of CONTACT_SUBPATHS) {
       const targetUrl = `https://${cleanDomain}${subpath}`;
-      const html = await this.fetchPage(targetUrl, 5000);
+      const html = await this.fetchPage(targetUrl, 5000, options);
 
       if (html) {
         const extracted = this.extractEmails(html, targetUrl, 'website_crawl', 80);

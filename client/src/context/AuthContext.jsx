@@ -29,21 +29,41 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   useEffect(() => {
-    // Check if Google OAuth redirect provided a token or oauth=success flag
+    let oauthCode = null;
     if (typeof window !== 'undefined' && window.location.search) {
       const searchParams = new URLSearchParams(window.location.search);
-      const token = searchParams.get('token');
-      if (token) {
-        setAuthToken(token);
-      }
+      oauthCode = searchParams.get('code');
 
-      if (searchParams.has('oauth') || token) {
+      if (searchParams.has('oauth') || oauthCode) {
         const cleanUrl = window.location.pathname;
         window.history.replaceState({}, document.title, cleanUrl);
       }
     }
 
-    checkAuth();
+    if (oauthCode) {
+      (async () => {
+        try {
+          setLoading(true);
+          // Fetch/sync session CSRF token before executing authenticated POST exchange
+          await authService.getCsrfToken().catch(() => null);
+          const res = await authService.exchangeGoogleCode(oauthCode);
+          if (res && res.data) {
+            if (res.data.token) {
+              setAuthToken(res.data.token);
+            }
+            setUser(res.data);
+          } else {
+            await checkAuth();
+          }
+        } catch {
+          await checkAuth();
+        } finally {
+          setLoading(false);
+        }
+      })();
+    } else {
+      checkAuth();
+    }
   }, [checkAuth]);
 
   // Login handler

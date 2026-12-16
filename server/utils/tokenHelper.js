@@ -1,9 +1,8 @@
 import crypto from 'crypto';
-
-const DEFAULT_SECRET = 'linkora_development_session_secret_2026_growth_seo';
+import { resolveJwtSecret } from '../config/secrets.js';
 
 function getSecret() {
-  return process.env.SESSION_SECRET || DEFAULT_SECRET;
+  return resolveJwtSecret();
 }
 
 /**

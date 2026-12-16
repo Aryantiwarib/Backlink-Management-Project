@@ -33,6 +33,11 @@ import { handleImageCreditWebhook } from './controllers/imageCreditController.js
 import { ensureAuthenticated, ensureAdmin } from './middleware/authMiddleware.js';
 import { createCorsOptions } from './middleware/corsConfig.js';
 import { csrfProtection } from './middleware/csrfMiddleware.js';
+import { resolveSessionSecret, validateProductionSecrets } from './config/secrets.js';
+
+if (process.env.NODE_ENV === 'production') {
+  validateProductionSecrets();
+}
 
 const app = express();
 
@@ -63,7 +68,7 @@ const mongoSessionStore = MongoStore.create({
 
 app.use(
   session({
-    secret: process.env.SESSION_SECRET || 'linkora_development_session_secret_2026',
+    secret: resolveSessionSecret(),
     resave: false,
     saveUninitialized: false,
     proxy: true, // Enables proxy cookie forwarding on Render/Cloudflare

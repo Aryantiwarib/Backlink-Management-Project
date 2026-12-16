@@ -64,7 +64,17 @@ export const configurePassport = () => {
         async (req, accessToken, refreshToken, profile, done) => {
           try {
             const googleId = profile.id;
-            const email = profile.emails?.[0]?.value?.trim().toLowerCase();
+            const emailEntries = Array.isArray(profile.emails) ? profile.emails : [];
+            const verifiedEntry = emailEntries.find(
+              (entry) => entry && entry.value && entry.verified === true
+            );
+            const primaryEntry = emailEntries[0];
+            const isEmailVerified = Boolean(
+              verifiedEntry ||
+                profile._json?.email_verified === true ||
+                profile._json?.email_verified === 'true'
+            );
+            const email = (verifiedEntry?.value || primaryEntry?.value || '').trim().toLowerCase();
             const displayName =
               profile.displayName ||
               `${profile.name?.givenName || ''} ${profile.name?.familyName || ''}`.trim() ||
@@ -73,6 +83,9 @@ export const configurePassport = () => {
 
             if (!email) {
               return done(new Error('Google profile did not contain an email address'), null);
+            }
+            if (!isEmailVerified) {
+              return done(new Error('Google account email address is not verified.'), null);
             }
 
             // Step 1: Look for user with this Google ID

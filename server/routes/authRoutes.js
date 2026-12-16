@@ -8,7 +8,8 @@ import {
   getCsrfToken,
   setPassword,
   initiateGoogleAuth,
-  handleGoogleCallback
+  handleGoogleCallback,
+  exchangeGoogleCode
 } from '../controllers/authController.js';
 import { ensureAuthenticated } from '../middleware/authMiddleware.js';
 import { authLimiter } from '../middleware/rateLimiter.js';
@@ -29,5 +30,6 @@ router.get('/status', getStatus);
 // Google OAuth 2.0 Routes
 router.get('/google', initiateGoogleAuth);
 router.get('/google/callback', handleGoogleCallback);
+router.post('/google/exchange', authLimiter, ensureAuthenticated, exchangeGoogleCode);
 
 export default router;

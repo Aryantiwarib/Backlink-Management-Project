@@ -1,6 +1,8 @@
 import { google } from 'googleapis';
 import ConnectedEmailAccount from '../../models/ConnectedEmailAccount.js';
-import { encryptToken, decryptToken } from '../../utils/crypto.js';
+import { encryptToken, decryptToken, migrateGmailAccountTokens } from '../../utils/crypto.js';
+import { issueOAuthState } from '../oauthStateService.js';
+import { signClickTrackingParams } from './clickTrackingSigner.js';
 
 export const GMAIL_SCOPES = [
   'https://www.googleapis.com/auth/gmail.send',
@@ -99,12 +101,15 @@ export class GmailService {
    * Generate authorization URL for a user to grant Gmail permissions
    * @param {string} userId - User identifier
    * @param {string} returnTo - Optional frontend relative path to return to after authorization
+   * @param {Object} options - Optional session binding metadata
    */
-  generateAuthUrl(userId, returnTo = '/outreach') {
+  async generateAuthUrl(userId, returnTo = '/outreach', { sessionBindingHash = null } = {}) {
     const oauth2Client = this.getOAuth2Client();
 
-    const statePayload = JSON.stringify({
+    const signedState = await issueOAuthState({
+      kind: 'gmail_state',
       userId: String(userId),
+      sessionBindingHash,
       returnTo: String(returnTo || '/outreach')
     });
 
@@ -112,7 +117,7 @@ export class GmailService {
       access_type: 'offline', // Critical for receiving refresh_token
       prompt: 'consent', // Forces refresh token issuance
       scope: GMAIL_SCOPES,
-      state: statePayload
+      state: signedState
     });
   }
 
@@ -219,6 +224,9 @@ export class GmailService {
       throw err;
     }
 
+    // Safely migrate legacy 3-part tokens to versioned gm_v1 format at rest
+    await migrateGmailAccountTokens(account);
+
     const oauth2Client = this.getOAuth2Client();
     oauth2Client.setCredentials({
       access_token: accessToken,
@@ -281,12 +289,13 @@ export class GmailService {
         finalHtml += trackingPixel;
       }
 
-      // Rewrite links for click tracking
+      // Rewrite links for click tracking with cryptographic HMAC signature
       finalHtml = finalHtml.replace(/href="(https?:\/\/[^"]+)"/gi, (match, url) => {
         // Skip tracking URLs themselves
         if (url.includes('/api/outreach/track/')) return match;
         const encoded = encodeURIComponent(url);
-        const clickUrl = `${trackingBaseUrl}/api/outreach/track/click/${trackingId}?url=${encoded}`;
+        const { exp, sig } = signClickTrackingParams(trackingId, url);
+        const clickUrl = `${trackingBaseUrl}/api/outreach/track/click/${trackingId}?url=${encoded}&exp=${encodeURIComponent(exp)}&sig=${encodeURIComponent(sig)}`;
         return `href="${clickUrl}"`;
       });
     }

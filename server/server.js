@@ -1,6 +1,7 @@
 import './config/loadEnv.js';
 import app from './app.js';
 import { connectDB, disconnectDB } from './config/db.js';
+import { validateProductionSecrets } from './config/secrets.js';
 import { startMonitoringScheduler, stopMonitoringScheduler } from './services/monitoring/monitoringScheduler.js';
 import { emailQueueService } from './services/email/emailQueueService.js';
 import {
@@ -18,6 +19,9 @@ const PORT = parseInt(process.env.PORT, 10) || 5002;
 // Connect to MongoDB and then start listening
 const startServer = async () => {
   try {
+    if (process.env.NODE_ENV === 'production') {
+      validateProductionSecrets();
+    }
     await connectDB();
 
     // Start background backlink monitoring scheduler, email queue, and maintenance schedulers

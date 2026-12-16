@@ -1,56 +1,164 @@
 import crypto from 'crypto';
+import { resolveEncryptionSecret, isWeakOrPlaceholderSecret } from '../config/secrets.js';
 
-// Use ENCRYPTION_KEY if set, otherwise derive key from SESSION_SECRET or fallback
-const RAW_KEY = process.env.ENCRYPTION_KEY || process.env.SESSION_SECRET || 'linkora-encryption-secret-key-32chars!';
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16;
 const TAG_LENGTH = 16;
+const GMAIL_SECRET_PREFIX = 'gm_v1';
+const LEGACY_HEX_RE = /^[0-9a-f]{32}$/i;
+const HEX_DATA_RE = /^[0-9a-f]+$/i;
 
-// Ensure 32-byte key using SHA-256
-const KEY = crypto.createHash('sha256').update(String(RAW_KEY)).digest();
+function resolveGmailEncryptionKey() {
+  const secret = resolveEncryptionSecret(['GMAIL_ENCRYPTION_KEY', 'ENCRYPTION_KEY']);
+  return crypto
+    .createHash('sha256')
+    .update(`linkora-gmail-cred-v1:${secret}`)
+    .digest();
+}
+
+function getLegacyKeyCandidates() {
+  const candidates = [];
+  const rawVars = [
+    process.env.LEGACY_ENCRYPTION_KEY?.trim(),
+    process.env.GMAIL_ENCRYPTION_KEY?.trim(),
+    process.env.ENCRYPTION_KEY?.trim(),
+    process.env.SESSION_SECRET?.trim()
+  ];
+  for (const raw of rawVars) {
+    if (!raw || isWeakOrPlaceholderSecret(raw, 12)) continue;
+    candidates.push(crypto.createHash('sha256').update(String(raw)).digest());
+  }
+  return candidates;
+}
+
+/**
+ * Validate whether a stored value matches either versioned gm_v1 or legacy 3-part AES-GCM ciphertext.
+ */
+export function isEncryptedTokenFormat(value) {
+  if (!value || typeof value !== 'string') return false;
+  const parts = value.split(':');
+  if (parts.length === 4 && parts[0] === GMAIL_SECRET_PREFIX) {
+    return (
+      LEGACY_HEX_RE.test(parts[1]) &&
+      LEGACY_HEX_RE.test(parts[2]) &&
+      parts[3].length > 0 &&
+      parts[3].length % 2 === 0 &&
+      HEX_DATA_RE.test(parts[3])
+    );
+  }
+  if (parts.length === 3) {
+    return (
+      LEGACY_HEX_RE.test(parts[0]) &&
+      LEGACY_HEX_RE.test(parts[1]) &&
+      parts[2].length > 0 &&
+      parts[2].length % 2 === 0 &&
+      HEX_DATA_RE.test(parts[2])
+    );
+  }
+  return false;
+}
+
+export function needsGmailTokenReencryption(value) {
+  if (!isEncryptedTokenFormat(value)) return false;
+  return !value.startsWith(`${GMAIL_SECRET_PREFIX}:`);
+}
 
 /**
  * Encrypt a plaintext string token at rest using AES-256-GCM.
- * Format: iv:authTag:encryptedHex
+ * Format: gm_v1:<ivHex>:<authTagHex>:<encryptedHex>
  */
 export function encryptToken(text) {
   if (!text || typeof text !== 'string') return null;
+  const key = resolveGmailEncryptionKey();
   const iv = crypto.randomBytes(IV_LENGTH);
-  const cipher = crypto.createCipheriv(ALGORITHM, KEY, iv);
-  
+  const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
+
   let encrypted = cipher.update(text, 'utf8', 'hex');
   encrypted += cipher.final('hex');
   const authTag = cipher.getAuthTag().toString('hex');
-  
-  return `${iv.toString('hex')}:${authTag}:${encrypted}`;
+
+  return `${GMAIL_SECRET_PREFIX}:${iv.toString('hex')}:${authTag}:${encrypted}`;
+}
+
+function decryptWithKey(key, ivHex, tagHex, encryptedHex) {
+  const iv = Buffer.from(ivHex, 'hex');
+  const authTag = Buffer.from(tagHex, 'hex');
+  if (iv.length !== IV_LENGTH || authTag.length !== TAG_LENGTH) {
+    return null;
+  }
+  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+  decipher.setAuthTag(authTag);
+
+  let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
+  decrypted += decipher.final('utf8');
+  return decrypted;
 }
 
 /**
  * Decrypt an AES-256-GCM encrypted token.
+ * Rejects invalid/malformed ciphertext rather than returning it as plaintext.
+ * Supports safe backward-compatible decryption of legacy 3-part AES-GCM ciphertext for migration.
  */
 export function decryptToken(encryptedData) {
   if (!encryptedData || typeof encryptedData !== 'string') return null;
-  
-  const parts = encryptedData.split(':');
-  if (parts.length !== 3) {
-    // If not encrypted in standard format, return as-is for backward safety
-    return encryptedData;
-  }
-  
-  const [ivHex, tagHex, encryptedHex] = parts;
-  try {
-    const iv = Buffer.from(ivHex, 'hex');
-    const authTag = Buffer.from(tagHex, 'hex');
-    const decipher = crypto.createDecipheriv(ALGORITHM, KEY, iv);
-    decipher.setAuthTag(authTag);
-    
-    let decrypted = decipher.update(encryptedHex, 'hex', 'utf8');
-    decrypted += decipher.final('utf8');
-    return decrypted;
-  } catch (err) {
-    console.error('[Crypto] Failed to decrypt token:', err.message);
+  if (!isEncryptedTokenFormat(encryptedData)) {
     return null;
   }
+
+  const parts = encryptedData.split(':');
+  if (parts.length === 4 && parts[0] === GMAIL_SECRET_PREFIX) {
+    const [, ivHex, tagHex, encryptedHex] = parts;
+    try {
+      return decryptWithKey(resolveGmailEncryptionKey(), ivHex, tagHex, encryptedHex);
+    } catch {
+      return null;
+    }
+  }
+
+  // Legacy 3-part format: ivHex:tagHex:encryptedHex (try current domain key then legacy SHA-256 key)
+  if (parts.length === 3) {
+    const [ivHex, tagHex, encryptedHex] = parts;
+    const keysToTry = [resolveGmailEncryptionKey(), ...getLegacyKeyCandidates()];
+    for (const candidateKey of keysToTry) {
+      try {
+        const plain = decryptWithKey(candidateKey, ivHex, tagHex, encryptedHex);
+        if (plain !== null) return plain;
+      } catch {
+        // Continue to next legacy candidate key
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Safely migrate legacy 3-part Gmail credentials on a ConnectedEmailAccount document to gm_v1 format.
+ */
+export async function migrateGmailAccountTokens(account) {
+  if (!account) return false;
+  let updated = false;
+
+  if (account.accessToken && needsGmailTokenReencryption(account.accessToken)) {
+    const plainAccess = decryptToken(account.accessToken);
+    if (plainAccess) {
+      account.accessToken = encryptToken(plainAccess);
+      updated = true;
+    }
+  }
+
+  if (account.refreshToken && needsGmailTokenReencryption(account.refreshToken)) {
+    const plainRefresh = decryptToken(account.refreshToken);
+    if (plainRefresh) {
+      account.refreshToken = encryptToken(plainRefresh);
+      updated = true;
+    }
+  }
+
+  if (updated && typeof account.save === 'function') {
+    await account.save();
+  }
+  return updated;
 }
 
 const WP_SECRET_PREFIX = 'wp_v1';

@@ -1,17 +1,21 @@
 services:
-  # MongoDB Database Service
+  # MongoDB Database Service (internal network only, authentication enforced)
   mongodb:
     image: mongo:7.0
     container_name: linkora-mongodb
     restart: unless-stopped
-    ports:
-      - "27017:27017"
     environment:
+      - MONGO_INITDB_ROOT_USERNAME=${MONGO_ROOT_USER:?MONGO_ROOT_USER must be set}
+      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_ROOT_PASSWORD:?MONGO_ROOT_PASSWORD must be set}
       - MONGO_INITDB_DATABASE=linkora
     volumes:
       - mongo_data:/data/db
     healthcheck:
-      test: ["CMD-SHELL", "mongosh --eval 'db.adminCommand(\"ping\")' || exit 1"]
+      test:
+        [
+          "CMD-SHELL",
+          "mongosh --quiet --username \"$$MONGO_INITDB_ROOT_USERNAME\" --password \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval 'db.adminCommand(\"ping\")' || exit 1"
+        ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -31,10 +35,11 @@ services:
     environment:
       - PORT=5002
       - NODE_ENV=production
-      - MONGODB_URI=mongodb://mongodb:27017/linkora
-      - CLIENT_URL=http://localhost:5173
-      - BACKEND_URL=http://localhost:5002
-      - SESSION_SECRET=${SESSION_SECRET:-linkora_docker_session_secret_2026}
+      - MONGODB_URI=mongodb://${MONGO_ROOT_USER:?MONGO_ROOT_USER must be set}:${MONGO_ROOT_PASSWORD:?MONGO_ROOT_PASSWORD must be set}@mongodb:27017/linkora?authSource=admin
+      - CLIENT_URL=${CLIENT_URL:-http://localhost:5173}
+      - BACKEND_URL=${BACKEND_URL:-http://localhost:5002}
+      - SESSION_SECRET=${SESSION_SECRET:?SESSION_SECRET must be set}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:?ENCRYPTION_KEY must be set}
       - SEO_PROVIDER=${SEO_PROVIDER:-moz}
       - MOZ_API_TOKEN=${MOZ_API_TOKEN:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}

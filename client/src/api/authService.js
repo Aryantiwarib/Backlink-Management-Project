@@ -69,5 +69,13 @@ export const authService = {
       method: 'POST',
       body: JSON.stringify(payload)
     });
+  },
+
+  // Exchange one-time Google OAuth callback code for authenticated Bearer token
+  async exchangeGoogleCode(code) {
+    return authFetch('/auth/google/exchange', {
+      method: 'POST',
+      body: JSON.stringify({ code })
+    });
   }
 };

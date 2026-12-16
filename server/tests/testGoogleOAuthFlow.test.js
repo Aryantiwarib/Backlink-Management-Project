@@ -4,6 +4,8 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import User from '../models/User.js';
 import ConnectedEmailAccount from '../models/ConnectedEmailAccount.js';
 import { gmailService, GMAIL_SCOPES } from '../services/email/gmailService.js';
+import { encryptToken } from '../utils/crypto.js';
+import { extractVerifiedReturnTo } from '../services/oauthStateService.js';
 import {
   getGoogleAuthUrl,
   handleGoogleCallback,
@@ -95,7 +97,7 @@ async function runTests() {
     console.log('\n--- 2. Authorization URL & Scopes Verification ---');
 
     const testUserId = new mongoose.Types.ObjectId().toString();
-    const authUrl = gmailService.generateAuthUrl(testUserId, '/outreach');
+    const authUrl = await gmailService.generateAuthUrl(testUserId, '/outreach');
     assert(authUrl && typeof authUrl === 'string', 'generateAuthUrl returns a valid URL string');
 
     const parsedAuth = new URL(authUrl);
@@ -114,12 +116,11 @@ async function runTests() {
     assert(requestedScope.includes('userinfo.email'), 'Scope contains userinfo.email');
     assert(requestedScope.includes('userinfo.profile'), 'Scope contains userinfo.profile');
 
-    // Verify state encoding
+    // Verify cryptographic signed state encoding
     const stateStr = parsedAuth.searchParams.get('state');
-    assert(stateStr !== null, 'State parameter is included');
-    const parsedState = JSON.parse(stateStr);
-    assert(parsedState.userId === testUserId, 'State encodes target userId');
-    assert(parsedState.returnTo === '/outreach', 'State encodes returnTo path');
+    assert(stateStr !== null && stateStr.includes('.'), 'State parameter is signed payload.signature');
+    const verifiedReturnTo = extractVerifiedReturnTo(stateStr, 'gmail_state');
+    assert(verifiedReturnTo === '/outreach', 'Verified signed state encodes returnTo path');
 
     // -------------------------------------------------------------------------
     // TEST 3: Initiation Controller (getGoogleAuthUrl)
@@ -132,9 +133,11 @@ async function runTests() {
       password: 'password123'
     });
 
+    const sharedSession = {};
     let authUrlResult = null;
     const mockReqInitiate = {
       user: testUser,
+      session: sharedSession,
       query: { returnTo: '/campaigns/special-campaign-123' }
     };
     const mockResInitiate = {
@@ -148,9 +151,12 @@ async function runTests() {
     assert(authUrlResult?.success === true, 'getGoogleAuthUrl controller returns success: true');
     assert(authUrlResult?.authUrl?.includes('accounts.google.com'), 'Controller returns valid Google authUrl');
     const ctrlUrl = new URL(authUrlResult.authUrl);
-    const ctrlState = JSON.parse(ctrlUrl.searchParams.get('state'));
-    assert(ctrlState.returnTo === '/campaigns/special-campaign-123', 'Controller preserves custom returnTo in state');
-    assert(ctrlState.userId === testUser._id.toString(), 'Controller preserves authenticated userId in state');
+    const ctrlStateToken = ctrlUrl.searchParams.get('state');
+    assert(ctrlStateToken && ctrlStateToken.includes('.'), 'Controller returns signed state token');
+    assert(
+      extractVerifiedReturnTo(ctrlStateToken, 'gmail_state') === '/campaigns/special-campaign-123',
+      'Controller preserves custom returnTo in signed state'
+    );
 
     // -------------------------------------------------------------------------
     // TEST 4: Callback Controller (handleGoogleCallback)
@@ -167,12 +173,15 @@ async function runTests() {
     };
 
     // 4A: Google returns an error (e.g. user cancelled)
+    const errStateToken = await gmailService.generateAuthUrl(testUser._id.toString(), '/outreach');
+    const parsedErrState = new URL(errStateToken).searchParams.get('state');
     const resErr = createMockRes();
     await handleGoogleCallback(
       {
+        session: sharedSession,
         query: {
           error: 'access_denied',
-          state: JSON.stringify({ userId: testUser._id.toString(), returnTo: '/outreach' })
+          state: parsedErrState
         }
       },
       resErr,
@@ -190,8 +199,9 @@ async function runTests() {
     const resMissingCode = createMockRes();
     await handleGoogleCallback(
       {
+        session: sharedSession,
         query: {
-          state: JSON.stringify({ userId: testUser._id.toString(), returnTo: '/outreach' })
+          state: parsedErrState
         }
       },
       resMissingCode,
@@ -200,7 +210,7 @@ async function runTests() {
     const missingCodeUrl = resMissingCode.getRedirectedTo();
     assert(missingCodeUrl.includes('google_error'), 'Missing code redirects with error query param');
 
-    // 4C: Callback missing userId and session
+    // 4C: Callback missing signed state / untrusted session
     const resNoUser = createMockRes();
     await handleGoogleCallback(
       {
@@ -218,6 +228,15 @@ async function runTests() {
     // -------------------------------------------------------------------------
     console.log('\n--- 5. Code Exchange & Secure Token Storage ---');
 
+    // Issue fresh signed state bound to user's session via controller
+    let summerAuthResult = null;
+    await getGoogleAuthUrl(
+      { user: testUser, session: sharedSession, query: { returnTo: '/campaigns/summer-2026' } },
+      { json: (data) => { summerAuthResult = data; } },
+      (err) => { throw err; }
+    );
+    const summerStateToken = new URL(summerAuthResult.authUrl).searchParams.get('state');
+
     // Mock handleOAuthCallback to simulate Google OAuth token exchange
     let callbackCalledWith = null;
     const originalHandleCallback = gmailService.handleOAuthCallback;
@@ -232,8 +251,8 @@ async function runTests() {
             userId,
             email: 'outreach.verified@gmail.com',
             provider: 'gmail',
-            accessToken: 'mock_encrypted_access_tok_12345',
-            refreshToken: 'mock_encrypted_refresh_tok_67890',
+            accessToken: encryptToken('mock_encrypted_access_tok_12345'),
+            refreshToken: encryptToken('mock_encrypted_refresh_tok_67890'),
             tokenExpiry: new Date(Date.now() + 3600 * 1000),
             scope: GMAIL_SCOPES,
             status: 'connected',
@@ -251,9 +270,10 @@ async function runTests() {
     const resSuccess = createMockRes();
     await handleGoogleCallback(
       {
+        session: sharedSession,
         query: {
           code: 'google-auth-code-valid-xyz',
-          state: JSON.stringify({ userId: testUser._id.toString(), returnTo: '/campaigns/summer-2026' })
+          state: summerStateToken
         }
       },
       resSuccess,

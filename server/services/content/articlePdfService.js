@@ -3,31 +3,13 @@ import { GetObjectCommand } from '@aws-sdk/client-s3';
 import MediaAsset from '../../models/MediaAsset.js';
 import { getS3Client } from '../mediaStorageService.js';
 import { computeArticleWordCount } from './articleQualityService.js';
+import { safeFetchPublicUrl } from '../../utils/ssrfProtection.js';
 
 const PAGE_MARGIN = 54;
 const CONTENT_WIDTH = 595.28 - PAGE_MARGIN * 2; // A4 width (595.28pt) - 108pt = 487.28pt
 const FOOTER_RESERVE = 46;
 const PAGE_BOTTOM_Y = 841.89 - PAGE_MARGIN - FOOTER_RESERVE; // A4 height 841.89pt
 const MAX_IMAGE_HEIGHT = 300;
-
-function isPrivateHost(hostname) {
-  const h = String(hostname || '').toLowerCase();
-  if (!h || h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) {
-    return true;
-  }
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
-    const parts = h.split('.').map(Number);
-    return (
-      parts[0] === 127 ||
-      parts[0] === 10 ||
-      parts[0] === 0 ||
-      (parts[0] === 169 && parts[1] === 254) ||
-      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
-      (parts[0] === 192 && parts[1] === 168)
-    );
-  }
-  return h.includes(':');
-}
 
 async function bodyToBuffer(body) {
   if (!body) return null;
@@ -74,24 +56,18 @@ export async function loadArticleImageBuffer({ userId, mediaAssetId = null, imag
   }
 
   if (typeof imageUrl === 'string' && /^https?:\/\/.+/i.test(imageUrl.trim())) {
-    const parsed = new URL(imageUrl.trim());
-    if (isPrivateHost(parsed.hostname)) {
-      throw new Error('Blocked image fetch from private or loopback host.');
+    const res = await safeFetchPublicUrl(imageUrl.trim(), {
+      timeoutMs: 15000,
+      maxRedirects: 3,
+      maxBytes: 15 * 1024 * 1024,
+      allowedProtocols: ['https:', 'http:']
+    });
+    if (!res || res.status < 200 || res.status >= 300) {
+      throw new Error(`HTTP ${res?.status || 'error'} fetching article image`);
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    try {
-      const res = await fetch(parsed.toString(), { signal: controller.signal });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} fetching article image`);
-      }
-      const arr = await res.arrayBuffer();
-      const buf = Buffer.from(arr);
-      if (buf.length === 0) throw new Error('Fetched empty image buffer');
-      return buf;
-    } finally {
-      clearTimeout(timer);
-    }
+    const buf = res.body;
+    if (!buf || buf.length === 0) throw new Error('Fetched empty image buffer');
+    return buf;
   }
 
   return null;

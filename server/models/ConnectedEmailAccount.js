@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { encryptToken, decryptToken } from '../utils/crypto.js';
+import { encryptToken, decryptToken, isEncryptedTokenFormat } from '../utils/crypto.js';
 
 const connectedEmailAccountSchema = new mongoose.Schema(
   {
@@ -67,12 +67,12 @@ connectedEmailAccountSchema.index({ userId: 1, provider: 1 }, { unique: true });
 // Pre-save hook: encrypt tokens before writing to MongoDB
 connectedEmailAccountSchema.pre('save', function () {
   if (this.isModified('accessToken') && this.accessToken) {
-    if (!this.accessToken.includes(':')) {
+    if (!isEncryptedTokenFormat(this.accessToken)) {
       this.accessToken = encryptToken(this.accessToken);
     }
   }
   if (this.isModified('refreshToken') && this.refreshToken) {
-    if (!this.refreshToken.includes(':')) {
+    if (!isEncryptedTokenFormat(this.refreshToken)) {
       this.refreshToken = encryptToken(this.refreshToken);
     }
   }

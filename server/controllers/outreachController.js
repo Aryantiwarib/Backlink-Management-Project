@@ -14,6 +14,13 @@ import { gmailService } from '../services/email/gmailService.js';
 import { emailQueueService } from '../services/email/emailQueueService.js';
 import { renderOutreachContent } from '../services/email/templateEngine.js';
 import { usageService } from '../services/usageService.js';
+import {
+  ensureSessionOAuthBinding,
+  verifyAndConsumeOAuthState,
+  extractVerifiedReturnTo,
+  sanitizeReturnTo
+} from '../services/oauthStateService.js';
+import { verifyClickTrackingParams } from '../services/email/clickTrackingSigner.js';
 
 // 1x1 transparent GIF buffer for open tracking pixel
 const TRANSPARENT_1PX_GIF = Buffer.from(
@@ -57,7 +64,12 @@ export async function getGoogleAuthUrl(req, res, next) {
   try {
     const userId = req.user._id;
     const { returnTo } = req.query;
-    const authUrl = gmailService.generateAuthUrl(userId, returnTo);
+    const sessionBindingHash = ensureSessionOAuthBinding(req, 'gmail_connect');
+    const authUrl = await gmailService.generateAuthUrl(
+      userId,
+      sanitizeReturnTo(returnTo, '/outreach'),
+      { sessionBindingHash }
+    );
     return res.json({ success: true, authUrl });
   } catch (err) {
     next(err);
@@ -65,42 +77,22 @@ export async function getGoogleAuthUrl(req, res, next) {
 }
 
 export async function handleGoogleCallback(req, res, next) {
+  const frontendUrl = (
+    process.env.CLIENT_URL?.trim() ||
+    process.env.FRONTEND_URL?.trim() ||
+    process.env.VITE_CLIENT_URL?.trim() ||
+    'http://localhost:5173'
+  ).replace(/\/+$/, '');
+
+  const { code, state, error } = req.query;
+  let returnTo = extractVerifiedReturnTo(state, 'gmail_state', '/outreach');
+
   try {
-    const { code, state, error } = req.query;
-    const frontendUrl = (
-      process.env.CLIENT_URL?.trim() ||
-      process.env.FRONTEND_URL?.trim() ||
-      process.env.VITE_CLIENT_URL?.trim() ||
-      'http://localhost:5173'
-    ).replace(/\/+$/, '');
-
-    // Parse state to extract userId and returnTo target
-    let userId = req.user?._id?.toString();
-    let returnTo = '/outreach';
-
-    if (state) {
-      try {
-        if (typeof state === 'string' && state.startsWith('{')) {
-          const parsed = JSON.parse(state);
-          if (parsed.userId) userId = parsed.userId;
-          if (parsed.returnTo) returnTo = parsed.returnTo;
-        } else {
-          userId = String(state);
-        }
-      } catch (_) {
-        userId = String(state);
-      }
-    }
-
-    if (!returnTo.startsWith('/')) {
-      returnTo = `/${returnTo}`;
-    }
-
     if (error) {
-      console.error('[OutreachController] Google auth error:', error);
+      console.error('[OutreachController] Google auth error:', String(error));
       const targetUrl = new URL(`${frontendUrl}${returnTo}`);
-      targetUrl.searchParams.set('google_error', error);
-      targetUrl.searchParams.set('gmail_error', error);
+      targetUrl.searchParams.set('google_error', String(error));
+      targetUrl.searchParams.set('gmail_error', String(error));
       return res.redirect(targetUrl.toString());
     }
 
@@ -111,12 +103,25 @@ export async function handleGoogleCallback(req, res, next) {
       return res.redirect(targetUrl.toString());
     }
 
-    // Identify user from state param or authenticated session
-    if (!userId) {
+    if (!state) {
+      return res.redirect(`${frontendUrl}/login?error=invalid_oauth_state`);
+    }
+
+    const verifiedState = await verifyAndConsumeOAuthState({
+      stateToken: String(state),
+      expectedKind: 'gmail_state',
+      req,
+      bindingPurpose: 'gmail_connect',
+      authenticatedUserId: req.user?._id?.toString() || null,
+      requireSessionBinding: Boolean(req?.session)
+    });
+
+    returnTo = sanitizeReturnTo(verifiedState.returnTo, '/outreach');
+    if (!verifiedState.userId) {
       return res.redirect(`${frontendUrl}/login?error=Session+expired`);
     }
 
-    await gmailService.handleOAuthCallback(code, userId);
+    await gmailService.handleOAuthCallback(code, verifiedState.userId);
 
     const targetUrl = new URL(`${frontendUrl}${returnTo}`);
     targetUrl.searchParams.set('google_connected', 'true');
@@ -124,25 +129,6 @@ export async function handleGoogleCallback(req, res, next) {
     return res.redirect(targetUrl.toString());
   } catch (err) {
     console.error('[OutreachController] OAuth callback error:', err.message);
-    const frontendUrl = (
-      process.env.CLIENT_URL?.trim() ||
-      process.env.FRONTEND_URL?.trim() ||
-      process.env.VITE_CLIENT_URL?.trim() ||
-      'http://localhost:5173'
-    ).replace(/\/+$/, '');
-
-    let returnTo = '/outreach';
-    if (req.query.state && typeof req.query.state === 'string' && req.query.state.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(req.query.state);
-        if (parsed.returnTo) returnTo = parsed.returnTo;
-      } catch (_) {}
-    }
-
-    if (!returnTo.startsWith('/')) {
-      returnTo = `/${returnTo}`;
-    }
-
     const targetUrl = new URL(`${frontendUrl}${returnTo}`);
     targetUrl.searchParams.set('google_error', err.message || 'OAuth callback failed');
     targetUrl.searchParams.set('gmail_error', err.message || 'OAuth callback failed');
@@ -746,44 +732,92 @@ export async function trackOpen(req, res) {
 
 export async function trackClick(req, res) {
   const { trackingId } = req.params;
-  const { url } = req.query;
+  const { url, exp, sig } = req.query;
 
-  const targetUrl = url ? decodeURIComponent(url) : null;
+  if (!trackingId || typeof trackingId !== 'string' || !/^[a-zA-Z0-9_-]{8,128}$/.test(trackingId)) {
+    return res.status(400).send('Invalid tracking identifier.');
+  }
 
-  // Basic security: only redirect to valid HTTP(S) destinations
-  if (!targetUrl || (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://'))) {
+  let rawTargetUrl = '';
+  try {
+    rawTargetUrl = url ? decodeURIComponent(String(url)).trim() : '';
+  } catch {
+    return res.status(400).send('Malformed redirect URL.');
+  }
+
+  if (!rawTargetUrl || /[\r\n\0]/.test(rawTargetUrl)) {
     return res.status(400).send('Invalid redirect URL.');
   }
 
-  // Redirect recipient immediately
-  res.redirect(302, targetUrl);
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawTargetUrl);
+  } catch {
+    return res.status(400).send('Invalid redirect URL.');
+  }
+
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    return res.status(400).send('Invalid redirect protocol.');
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    return res.status(400).send('Invalid redirect URL credentials.');
+  }
+
+  // Verify real outreach tracking record exists BEFORE redirecting
+  const email = await OutreachEmail.findOne({ trackingId });
+  if (!email) {
+    return res.status(404).send('Tracking record not found.');
+  }
+
+  // Require valid cryptographic signature when signed, or verify exact URL exists in stored email body for legacy records
+  const hasSigParams = sig !== undefined || exp !== undefined;
+  if (hasSigParams) {
+    const verification = verifyClickTrackingParams({
+      trackingId,
+      destinationUrl: rawTargetUrl,
+      exp,
+      sig
+    });
+    if (!verification.valid) {
+      return res.status(403).send('Invalid or expired click tracking destination.');
+    }
+  } else {
+    const bodyHtml = String(email.bodyHtml || '');
+    const normalizedParsed = parsedUrl.toString();
+    const isKnownDestination =
+      bodyHtml.includes(`"${rawTargetUrl}"`) ||
+      bodyHtml.includes(`'${rawTargetUrl}'`) ||
+      bodyHtml.includes(`"${normalizedParsed}"`) ||
+      bodyHtml.includes(`'${normalizedParsed}'`);
+    if (!isKnownDestination) {
+      return res.status(403).send('Unauthorized tracking redirect destination.');
+    }
+  }
+
+  // Redirect recipient only after full validation
+  res.redirect(302, parsedUrl.toString());
 
   // Record click event asynchronously
-  if (trackingId) {
-    try {
-      const email = await OutreachEmail.findOne({ trackingId });
-      if (email) {
-        email.clickCount += 1;
-        if (!email.clickedAt) {
-          email.clickedAt = new Date();
-        }
-        await email.save();
-
-        await EmailActivity.create({
-          userId: email.userId,
-          websiteId: email.websiteId,
-          campaignId: email.campaignId,
-          prospectId: email.prospectId,
-          outreachEmailId: email._id,
-          eventType: 'clicked',
-          description: `Link clicked: ${targetUrl}`,
-          metadata: { targetUrl },
-          ipAddress: req.ip,
-          userAgent: req.get('user-agent')
-        });
-      }
-    } catch (err) {
-      console.warn('[Tracking] Failed to log click:', err.message);
+  try {
+    email.clickCount += 1;
+    if (!email.clickedAt) {
+      email.clickedAt = new Date();
     }
+    await email.save();
+
+    await EmailActivity.create({
+      userId: email.userId,
+      websiteId: email.websiteId,
+      campaignId: email.campaignId,
+      prospectId: email.prospectId,
+      outreachEmailId: email._id,
+      eventType: 'clicked',
+      description: `Link clicked: ${parsedUrl.toString()}`,
+      metadata: { targetUrl: parsedUrl.toString() },
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent')
+    });
+  } catch (err) {
+    console.warn('[Tracking] Failed to log click:', err.message);
   }
 }
