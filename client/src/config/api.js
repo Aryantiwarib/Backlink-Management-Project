@@ -46,11 +46,65 @@ export function setAuthToken(token) {
  * Returns common request headers including Authorization: Bearer <token>
  * if a token is present, along with Content-Type: application/json.
  */
+const CSRF_STORAGE_KEY = 'linkora_csrf_token';
+const CSRF_COOKIE_NAME = 'linkora_csrf';
+let csrfTokenMemory = null;
+
+function readCookie(name) {
+  if (typeof document === 'undefined' || !document.cookie) return null;
+  const prefix = `${name}=`;
+  const parts = document.cookie.split(';');
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      try {
+        return decodeURIComponent(trimmed.slice(prefix.length));
+      } catch {
+        return trimmed.slice(prefix.length);
+      }
+    }
+  }
+  return null;
+}
+
+export function setCsrfToken(token) {
+  csrfTokenMemory = token || null;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      if (token) {
+        sessionStorage.setItem(CSRF_STORAGE_KEY, token);
+      } else {
+        sessionStorage.removeItem(CSRF_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage access failures in restricted environments
+    }
+  }
+}
+
+export function getCsrfToken() {
+  if (csrfTokenMemory) return csrfTokenMemory;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const stored = sessionStorage.getItem(CSRF_STORAGE_KEY);
+      if (stored) {
+        csrfTokenMemory = stored;
+        return stored;
+      }
+    } catch {
+      // Ignore storage access failures
+    }
+  }
+  return readCookie(CSRF_COOKIE_NAME);
+}
+
 export function getAuthHeaders(customHeaders = {}) {
   const token = getAuthToken();
+  const csrfToken = getCsrfToken();
   return {
     'Content-Type': 'application/json',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
     ...customHeaders
   };
 }

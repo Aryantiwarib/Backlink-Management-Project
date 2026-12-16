@@ -31,42 +31,16 @@ import wordpressRoutes from './routes/wordpressRoutes.js';
 import customApiRoutes from './routes/customApiRoutes.js';
 import { handleImageCreditWebhook } from './controllers/imageCreditController.js';
 import { ensureAuthenticated, ensureAdmin } from './middleware/authMiddleware.js';
+import { createCorsOptions } from './middleware/corsConfig.js';
+import { csrfProtection } from './middleware/csrfMiddleware.js';
 
 const app = express();
 
 // Trust reverse proxy (essential for Render, Heroku, Cloudflare, etc. to recognize HTTPS & set secure cookies)
 app.set('trust proxy', 1);
 
-// Configure allowed CORS origins
-const clientUrl = process.env.CLIENT_URL ? process.env.CLIENT_URL.trim().replace(/\/+$/, '') : null;
-const allowedOrigins = [
-  ...(clientUrl ? [clientUrl] : []),
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
-  'http://localhost:3000',
-  'http://127.0.0.1:3000'
-];
-
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
-      const cleanOrigin = origin.replace(/\/+$/, '');
-      if (allowedOrigins.includes(cleanOrigin)) {
-        return callback(null, true);
-      }
-      // Allow localhost on any port for flexible developer setups
-      if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(cleanOrigin)) {
-        return callback(null, true);
-      }
-      return callback(null, true);
-    },
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
-    exposedHeaders: ['Set-Cookie']
-  })
-);
+// Enforce explicit CORS origin allowlist (never reflect untrusted origins)
+app.use(cors(createCorsOptions()));
 
 // Webhook routes MUST be mounted before express.json() to preserve raw body bytes for HMAC signature verification
 app.use('/api/webhooks', webhookRoutes);
@@ -107,6 +81,9 @@ app.use(
 configurePassport();
 app.use(passport.initialize());
 app.use(passport.session());
+
+// Enforce CSRF protection across all API routes mounted after webhooks
+app.use('/api', csrfProtection);
 
 // Public Health Check
 app.get('/api/health', (req, res) => {
@@ -166,6 +143,13 @@ app.use('/api/*', (req, res) => {
 
 // Global Error Handler
 app.use((err, req, res, next) => {
+  if (err?.code === 'CORS_ORIGIN_FORBIDDEN') {
+    return res.status(403).json({
+      success: false,
+      code: 'CORS_ORIGIN_FORBIDDEN',
+      message: 'Origin not allowed by CORS policy'
+    });
+  }
   console.error('[Linkora Server Error]:', err);
   res.status(err.status || 500).json({
     success: false,

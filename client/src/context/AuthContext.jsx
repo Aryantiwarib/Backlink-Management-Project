@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { authService } from '../api/authService';
-import { setAuthToken } from '../config/api';
+import { setAuthToken, setCsrfToken } from '../config/api';
 import { queryClient } from '../config/queryClient';
 
 const AuthContext = createContext(null);
@@ -94,8 +94,26 @@ export const AuthProvider = ({ children }) => {
       console.warn('Logout API error:', err);
     } finally {
       setAuthToken(null);
+      setCsrfToken(null);
       setUser(null);
       queryClient.clear(); // Purge all cached user queries and data immediately
+    }
+  };
+
+  // Set local password handler for authenticated Google-only accounts
+  const setPassword = async (payload) => {
+    setError(null);
+    try {
+      const res = await authService.setPassword(payload);
+      if (res && res.data) {
+        setUser(res.data);
+        return { success: true, user: res.data, message: res.message };
+      }
+      return { success: false, message: 'Failed to update password' };
+    } catch (err) {
+      const message = err.data?.message || err.message || 'Failed to set password.';
+      setError(message);
+      return { success: false, message };
     }
   };
 
@@ -110,6 +128,7 @@ export const AuthProvider = ({ children }) => {
         login,
         signup,
         logout,
+        setPassword,
         checkAuth
       }}
     >

@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import passport from 'passport';
 import User from '../models/User.js';
 import { createAuthToken } from '../utils/tokenHelper.js';
+import { issueCsrfToken, CSRF_COOKIE_NAME } from '../middleware/csrfMiddleware.js';
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:5173').trim().replace(/\/+$/, '');
@@ -53,33 +54,9 @@ export const signup = async (req, res, next) => {
       });
     }
 
-    // Check for existing user
-    let existingUser = await User.findOne({ email: normalizedEmail });
+    // Check for existing user — never allow public signup to overwrite or attach credentials to an existing account
+    const existingUser = await User.findOne({ email: normalizedEmail });
     if (existingUser) {
-      // If user signed up via Google but never created a password, allow setting a password
-      if (!existingUser.password && existingUser.googleId) {
-        const salt = await bcrypt.genSalt(10);
-        existingUser.password = await bcrypt.hash(password, salt);
-        if (!existingUser.providers.includes('local')) {
-          existingUser.providers.push('local');
-        }
-        await existingUser.save();
-
-        req.login(existingUser, (loginErr) => {
-          if (loginErr) return next(loginErr);
-          const token = createAuthToken(existingUser);
-          return res.status(200).json({
-            success: true,
-            message: 'Password added to your existing Google account. Logged in successfully.',
-            data: {
-              ...existingUser.toSafeObject(),
-              token
-            }
-          });
-        });
-        return;
-      }
-
       return res.status(409).json({
         success: false,
         message: 'An account with this email address already exists. Please log in.'
@@ -116,9 +93,11 @@ export const signup = async (req, res, next) => {
         });
       }
 
+      const csrfToken = issueCsrfToken(req, res);
       return res.status(201).json({
         success: true,
         message: 'Account created and logged in successfully.',
+        csrfToken,
         data: {
           ...newUser.toSafeObject(),
           token
@@ -161,9 +140,11 @@ export const login = (req, res, next) => {
 
       const safeUser = user.toSafeObject ? user.toSafeObject() : user;
       const token = createAuthToken(user);
+      const csrfToken = issueCsrfToken(req, res);
       return res.status(200).json({
         success: true,
         message: 'Logged in successfully.',
+        csrfToken,
         data: {
           ...safeUser,
           token
@@ -190,6 +171,7 @@ export const logout = (req, res, next) => {
           console.error('Session destroy error:', sessionErr);
         }
         res.clearCookie('connect.sid', { path: '/' });
+        res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
         return res.status(200).json({
           success: true,
           message: 'Logged out successfully.'
@@ -197,6 +179,7 @@ export const logout = (req, res, next) => {
       });
     } else {
       res.clearCookie('connect.sid', { path: '/' });
+      res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
       return res.status(200).json({
         success: true,
         message: 'Logged out successfully.'
@@ -330,6 +313,9 @@ export const handleGoogleCallback = (req, res, next) => {
         return sendClientRedirect(res, `${CLIENT_URL}/login?error=session_error&message=Failed+to+establish+session`);
       }
 
+      // Establish synchronized CSRF token for browser session
+      issueCsrfToken(req, res);
+
       // Generate a signed bearer token for cross-origin reliability (Safari / Chrome third-party cookie restrictions)
       const token = createAuthToken(user);
 
@@ -351,9 +337,11 @@ export const getMe = (req, res) => {
     });
   }
 
+  const csrfToken = issueCsrfToken(req, res);
   const safeUser = req.user.toSafeObject ? req.user.toSafeObject() : req.user;
   return res.status(200).json({
     success: true,
+    csrfToken,
     data: safeUser
   });
 };
@@ -365,10 +353,127 @@ export const getMe = (req, res) => {
 export const getStatus = (req, res) => {
   const isAuth = !!req.user || (req.isAuthenticated ? req.isAuthenticated() : false);
   const safeUser = isAuth && req.user ? (req.user.toSafeObject ? req.user.toSafeObject() : req.user) : null;
+  const csrfToken = isAuth || req.session?.csrfToken ? issueCsrfToken(req, res) : null;
 
   return res.status(200).json({
     success: true,
     isAuthenticated: isAuth,
+    csrfToken,
     user: safeUser
   });
+};
+
+/**
+ * Issue or retrieve the current session CSRF token
+ * GET /api/auth/csrf-token
+ */
+export const getCsrfToken = (req, res) => {
+  const csrfToken = issueCsrfToken(req, res);
+  return res.status(200).json({
+    success: true,
+    csrfToken
+  });
+};
+
+/**
+ * Set or update local password for an authenticated account
+ * POST /api/auth/set-password
+ * - Google-only accounts without a local password must be currently authenticated.
+ * - Accounts that already have a local password must verify currentPassword.
+ * - Preserves existing roles (e.g. admin), Google link, and account ownership.
+ */
+export const setPassword = async (req, res, next) => {
+  try {
+    if (!req.user || !req.user._id) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required to set or update a password.'
+      });
+    }
+
+    const { password, confirmPassword, currentPassword, confirmEmail, email } = req.body || {};
+
+    if (!password || typeof password !== 'string' || !confirmPassword || typeof confirmPassword !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'Password and confirmPassword are required.'
+      });
+    }
+
+    if (password.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: 'Password must be at least 6 characters long.'
+      });
+    }
+
+    if (password !== confirmPassword) {
+      return res.status(400).json({
+        success: false,
+        message: 'Passwords do not match.'
+      });
+    }
+
+    const user = await User.findById(req.user._id);
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authenticated account not found.'
+      });
+    }
+
+    const suppliedEmail = confirmEmail ?? email;
+    if (suppliedEmail !== undefined) {
+      if (typeof suppliedEmail !== 'string' || suppliedEmail.trim().toLowerCase() !== user.email.toLowerCase()) {
+        return res.status(403).json({
+          success: false,
+          message: 'Confirmed email does not match the authenticated account.'
+        });
+      }
+    }
+
+    if (user.password) {
+      if (!currentPassword || typeof currentPassword !== 'string') {
+        return res.status(400).json({
+          success: false,
+          message: 'Current password is required to change an existing password.'
+        });
+      }
+      const isMatch = await user.comparePassword(currentPassword);
+      if (!isMatch) {
+        return res.status(401).json({
+          success: false,
+          message: 'Current password is incorrect.'
+        });
+      }
+    } else {
+      const isGoogleLinked = Boolean(
+        user.googleId || (Array.isArray(user.providers) && user.providers.includes('google'))
+      );
+      if (!isGoogleLinked) {
+        return res.status(403).json({
+          success: false,
+          message: 'Account state cannot set a local password without existing authentication provider verification.'
+        });
+      }
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    user.password = await bcrypt.hash(password, salt);
+    if (!Array.isArray(user.providers)) {
+      user.providers = ['local'];
+    } else if (!user.providers.includes('local')) {
+      user.providers.push('local');
+    }
+
+    await user.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Local password configured successfully.',
+      data: user.toSafeObject()
+    });
+  } catch (error) {
+    return next(error);
+  }
 };

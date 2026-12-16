@@ -5,6 +5,8 @@ import {
   logout,
   getMe,
   getStatus,
+  getCsrfToken,
+  setPassword,
   initiateGoogleAuth,
   handleGoogleCallback
 } from '../controllers/authController.js';
@@ -17,8 +19,10 @@ const router = express.Router();
 router.post('/signup', authLimiter, signup);
 router.post('/login', authLimiter, login);
 router.post('/logout', logout);
+router.post('/set-password', authLimiter, ensureAuthenticated, setPassword);
 
-// Session & Profile Inspection
+// Session, CSRF & Profile Inspection
+router.get('/csrf-token', getCsrfToken);
 router.get('/me', ensureAuthenticated, getMe);
 router.get('/status', getStatus);
 

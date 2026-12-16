@@ -1,5 +1,5 @@
 // Authentication API Service
-import { API_BASE, getAuthHeaders } from '../config/api';
+import { API_BASE, getAuthHeaders, setCsrfToken } from '../config/api';
 
 async function authFetch(endpoint, options = {}) {
   const response = await fetch(`${API_BASE}${endpoint}`, {
@@ -9,6 +9,10 @@ async function authFetch(endpoint, options = {}) {
   });
 
   const data = await response.json().catch(() => ({}));
+
+  if (data && data.csrfToken) {
+    setCsrfToken(data.csrfToken);
+  }
 
   if (!response.ok) {
     const error = new Error(data.message || `Request failed with status ${response.status}`);
@@ -52,5 +56,18 @@ export const authService = {
   // Check authentication status
   async checkStatus() {
     return authFetch('/auth/status');
+  },
+
+  // Fetch session-bound CSRF token
+  async getCsrfToken() {
+    return authFetch('/auth/csrf-token');
+  },
+
+  // Set or update local password for currently authenticated account
+  async setPassword(payload) {
+    return authFetch('/auth/set-password', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
   }
 };
