@@ -155,8 +155,25 @@ describe('LINKORA — Phase 4 Batch 1: WordPress Integration & Connection Setup 
     assert.equal(norm.normalizedUrl, 'https://mysite.example/blog');
 
     assert.throws(() => normalizeWordPressUrlSync('http://mysite.example'), {
-      code: 'WP_HTTPS_REQUIRED'
+      code: 'WP_HTTPS_REQUIRED',
+      message:
+        'WordPress connections require HTTPS (https://) so Application Passwords are never transmitted over unencrypted HTTP.'
     });
+
+    const wpHttpTestRes = await request(app)
+      .post('/api/integrations/wordpress/test')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        websiteUrl: 'http://mysite.example',
+        wordpressUsername: 'alice',
+        applicationPassword: 'secret-wp-password'
+      });
+    assert.equal(wpHttpTestRes.status, 400);
+    assert.equal(wpHttpTestRes.body.code, 'WP_HTTPS_REQUIRED');
+    assert.equal(
+      wpHttpTestRes.body.message,
+      'WordPress connections require HTTPS (https://) so Application Passwords are never transmitted over unencrypted HTTP.'
+    );
     assert.throws(() => normalizeWordPressUrlSync('https://localhost/wp'), {
       code: 'DISALLOWED_NETWORK_DESTINATION'
     });

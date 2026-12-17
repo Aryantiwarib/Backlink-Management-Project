@@ -226,9 +226,37 @@ describe('LINKORA — Phase 4 Batch 3: Custom API Publishing (Mocked REST API + 
     assert.equal(crossSiteRes.status, 404);
   });
 
-  it('3. Blocks HTTP, localhost, private IPs, and cross-domain redirects for SSRF safety', async () => {
+  it('3. Blocks HTTP, localhost, private IPs, and cross-domain redirects with Custom API–specific errors (never WordPress text)', async () => {
+    const httpCreateRes = await request(app)
+      .post('/api/integrations/custom-api')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        connectionName: 'Unencrypted HTTP Endpoint',
+        endpointUrl: 'http://api.alpha-brand.example.com/v1/articles',
+        authType: CUSTOM_API_AUTH_TYPES.BEARER,
+        authSecret: RAW_BEARER_TOKEN
+      });
+    assert.equal(httpCreateRes.status, 400);
+    assert.equal(httpCreateRes.body.code, 'CUSTOM_API_HTTPS_REQUIRED');
+    assert.equal(
+      httpCreateRes.body.message,
+      'Custom API connections require HTTPS (https://) so API keys and Bearer tokens are never transmitted over unencrypted HTTP.'
+    );
+    assert.doesNotMatch(httpCreateRes.body.message, /WordPress|Application Password/i);
+
+    const httpTestRes = await request(app)
+      .post('/api/integrations/custom-api/test')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        endpointUrl: 'http://api.alpha-brand.example.com/v1/articles',
+        authType: CUSTOM_API_AUTH_TYPES.API_KEY,
+        authSecret: RAW_API_KEY
+      });
+    assert.equal(httpTestRes.status, 400);
+    assert.equal(httpTestRes.body.code, 'CUSTOM_API_HTTPS_REQUIRED');
+    assert.doesNotMatch(httpTestRes.body.message, /WordPress|Application Password/i);
+
     for (const unsafeUrl of [
-      'http://api.alpha-brand.example.com/v1/articles',
       'https://localhost:3000/api/articles',
       'https://127.0.0.1/api/articles',
       'https://169.254.169.254/latest/meta-data'
@@ -243,6 +271,7 @@ describe('LINKORA — Phase 4 Batch 3: Custom API Publishing (Mocked REST API + 
           authSecret: RAW_BEARER_TOKEN
         });
       assert.equal(res.status >= 400 && res.status < 500, true, `Expected rejection for ${unsafeUrl}`);
+      assert.doesNotMatch(res.body.message || '', /WordPress|Application Password/i);
     }
 
     // DNS resolving to private 10.0.0.5 must be blocked
@@ -259,6 +288,7 @@ describe('LINKORA — Phase 4 Batch 3: Custom API Publishing (Mocked REST API + 
         authSecret: RAW_BEARER_TOKEN
       });
     assert.equal(privateDnsRes.status, 400);
+    assert.doesNotMatch(privateDnsRes.body.message || '', /WordPress|Application Password/i);
 
     // Cross-domain 302 redirect during test request must be blocked
     setCustomApiTestOverrides({
@@ -274,7 +304,9 @@ describe('LINKORA — Phase 4 Batch 3: Custom API Publishing (Mocked REST API + 
         authType: CUSTOM_API_AUTH_TYPES.BEARER,
         authSecret: RAW_BEARER_TOKEN
       });
-    assert.equal(redirectRes.status >= 400, true);
+    assert.equal(redirectRes.status, 422);
+    assert.equal(redirectRes.body.code, 'CUSTOM_API_REDIRECT_BLOCKED');
+    assert.doesNotMatch(redirectRes.body.message || '', /WordPress|Application Password/i);
     assert.equal(JSON.stringify(redirectRes.body).includes(RAW_BEARER_TOKEN), false);
   });
 

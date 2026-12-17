@@ -54,6 +54,130 @@ function createCustomApiError(message, code, status = 400, extra = {}) {
   return err;
 }
 
+const WP_TO_CUSTOM_API_ERROR_CODES = Object.freeze({
+  WP_HTTPS_REQUIRED: 'CUSTOM_API_HTTPS_REQUIRED',
+  WP_INVALID_URL: 'CUSTOM_API_INVALID_URL',
+  WP_SITE_UNREACHABLE: 'CUSTOM_API_UNREACHABLE',
+  WP_TIMEOUT: 'CUSTOM_API_TIMEOUT',
+  WP_SSL_ERROR: 'CUSTOM_API_SSL_ERROR',
+  WP_REDIRECT_BLOCKED: 'CUSTOM_API_REDIRECT_BLOCKED',
+  WP_HTTP_UNAVAILABLE: 'CUSTOM_API_HTTP_UNAVAILABLE'
+});
+
+const WP_TO_CUSTOM_API_ERROR_MESSAGES = new Map([
+  [
+    'WordPress connections require HTTPS (https://) so Application Passwords are never transmitted over unencrypted HTTP.',
+    'Custom API connections require HTTPS (https://) so API keys and Bearer tokens are never transmitted over unencrypted HTTP.'
+  ],
+  ['WordPress website URL is required.', 'Custom API endpoint URL is required.'],
+  [
+    'Invalid website URL format. Enter a valid HTTPS domain such as https://example.com.',
+    'Invalid Custom API URL format. Enter a valid HTTPS endpoint such as https://api.example.com/articles.'
+  ],
+  [
+    'Website URL must not include embedded credentials.',
+    'Custom API endpoint URL must not include embedded credentials.'
+  ],
+  [
+    'Custom non-443 ports are not permitted for WordPress connections.',
+    'Custom non-443 ports are not permitted for Custom API endpoints.'
+  ],
+  ['Invalid path in website URL.', 'Invalid path in Custom API endpoint URL.'],
+  [
+    'Could not resolve this WordPress website hostname. Check the domain URL and DNS records.',
+    'Could not resolve this Custom API hostname. Check the endpoint URL and DNS records.'
+  ],
+  [
+    'No DNS address records found for this WordPress domain.',
+    'No DNS address records found for this Custom API hostname.'
+  ],
+  [
+    'Website domain resolves to a restricted private or internal network address.',
+    'Custom API endpoint hostname resolves to a restricted private or internal network address.'
+  ],
+  [
+    'Connection timed out while waiting for the WordPress site to respond.',
+    'Connection timed out while waiting for the Custom API endpoint to respond.'
+  ],
+  [
+    'HTTPS/SSL certificate verification failed for this WordPress site.',
+    'HTTPS/SSL certificate verification failed for this Custom API endpoint.'
+  ],
+  [
+    'Unable to connect to the WordPress website. Verify the URL and ensure the site is online.',
+    'Unable to connect to the Custom API endpoint. Verify the URL and ensure the server is online.'
+  ],
+  [
+    'WordPress endpoint returned an incomplete redirect response.',
+    'Custom API endpoint returned an incomplete redirect response.'
+  ],
+  [
+    'Unexpected redirect on WordPress write request was blocked for safety.',
+    'Unexpected redirect on Custom API write request was blocked for safety.'
+  ],
+  [
+    'Too many redirects when contacting the WordPress site.',
+    'Too many redirects when contacting the Custom API endpoint.'
+  ],
+  [
+    'WordPress endpoint returned an invalid redirect URL.',
+    'Custom API endpoint returned an invalid redirect URL.'
+  ],
+  [
+    'Redirect to a different external domain was blocked to protect WordPress credentials.',
+    'Redirect to a different external domain was blocked to protect Custom API credentials.'
+  ]
+]);
+
+/**
+ * Translates shared SSRF / HTTPS / network errors into Custom API–specific
+ * codes and messages while keeping all validation rules identical.
+ */
+function sanitizeCustomApiNetworkError(err) {
+  const rawMessage = String(err?.message || 'Custom API network validation failed.');
+  let mappedMessage = WP_TO_CUSTOM_API_ERROR_MESSAGES.get(rawMessage) || rawMessage;
+  mappedMessage = mappedMessage
+    .replace(/WordPress Application Passwords?/gi, 'API credentials')
+    .replace(/Application Passwords?/gi, 'API credentials')
+    .replace(/WordPress\s+website/gi, 'Custom API endpoint')
+    .replace(/WordPress\s+connections?/gi, 'Custom API connections')
+    .replace(/WordPress\s+endpoint/gi, 'Custom API endpoint')
+    .replace(/WordPress/gi, 'Custom API');
+
+  const rawCode = err?.code || 'CUSTOM_API_ERROR';
+  const mappedCode = WP_TO_CUSTOM_API_ERROR_CODES[rawCode] || rawCode;
+
+  return createCustomApiError(mappedMessage, mappedCode, err?.status || 400, {
+    ...(err?.httpStatus !== undefined ? { httpStatus: err.httpStatus } : {})
+  });
+}
+
+async function assertSafeCustomApiDestination(rawUrl, options = {}) {
+  try {
+    return await assertSafeWordPressDestination(rawUrl, options);
+  } catch (err) {
+    throw sanitizeCustomApiNetworkError(err);
+  }
+}
+
+async function safeCustomApiRequest(targetUrl, options = {}) {
+  try {
+    return await safeWordPressRequest(targetUrl, {
+      ...options,
+      headers: {
+        'User-Agent': 'LINKORA-Custom-API-Connector/1.0',
+        ...(options.headers || {})
+      }
+    });
+  } catch (err) {
+    throw sanitizeCustomApiNetworkError(err);
+  }
+}
+
+function classifyCustomApiNetworkOrSslError(err) {
+  return sanitizeCustomApiNetworkError(classifyNetworkOrSslError(err));
+}
+
 function redactSecretString(text, secrets = []) {
   let output = String(text || '');
   for (const s of secrets) {
@@ -350,7 +474,7 @@ async function validateUpdateEndpointTemplate(rawTemplate, dnsResolver) {
   const clean = String(rawTemplate || '').trim();
   if (!clean) return '';
   const sampleUrl = clean.replace(/\{id\}/g, 'sample-id-123');
-  const { normalizedUrl } = await assertSafeWordPressDestination(sampleUrl, { dnsResolver });
+  const { normalizedUrl } = await assertSafeCustomApiDestination(sampleUrl, { dnsResolver });
   if (clean.includes('{id}')) {
     return normalizedUrl.replace(/sample-id-123/g, '{id}');
   }
@@ -402,7 +526,7 @@ class CustomApiService {
     }
 
     const resolvedWebsiteId = await resolveOptionalOwnedWebsite(input.websiteId || null, userId);
-    const { normalizedUrl } = await assertSafeWordPressDestination(input.endpointUrl, {
+    const { normalizedUrl } = await assertSafeCustomApiDestination(input.endpointUrl, {
       dnsResolver: resolver
     });
     const updateEndpointUrl = await validateUpdateEndpointTemplate(input.updateEndpointUrl, resolver);
@@ -418,7 +542,7 @@ class CustomApiService {
 
     let testEndpointUrl = '';
     if (input.testConfig?.testEndpointUrl) {
-      const checkedTestUrl = await assertSafeWordPressDestination(input.testConfig.testEndpointUrl, {
+      const checkedTestUrl = await assertSafeCustomApiDestination(input.testConfig.testEndpointUrl, {
         dnsResolver: resolver
       });
       testEndpointUrl = checkedTestUrl.normalizedUrl;
@@ -488,7 +612,7 @@ class CustomApiService {
     }
 
     if (updates.endpointUrl !== undefined) {
-      const { normalizedUrl } = await assertSafeWordPressDestination(updates.endpointUrl, {
+      const { normalizedUrl } = await assertSafeCustomApiDestination(updates.endpointUrl, {
         dnsResolver: resolver
       });
       if (normalizedUrl !== doc.endpointUrl) {
@@ -543,7 +667,7 @@ class CustomApiService {
 
     if (updates.testConfig && typeof updates.testConfig === 'object') {
       const nextTestUrl = updates.testConfig.testEndpointUrl
-        ? (await assertSafeWordPressDestination(updates.testConfig.testEndpointUrl, { dnsResolver: resolver }))
+        ? (await assertSafeCustomApiDestination(updates.testConfig.testEndpointUrl, { dnsResolver: resolver }))
             .normalizedUrl
         : '';
       const nextMethod = ['GET', 'HEAD', 'OPTIONS', 'POST'].includes(updates.testConfig.testMethod)
@@ -647,14 +771,14 @@ class CustomApiService {
 
     const safeMethod = ['GET', 'HEAD', 'OPTIONS', 'POST'].includes(testMethod) ? testMethod : 'GET';
     const rawTarget = testEndpointUrl || endpointUrl;
-    const { normalizedUrl: targetUrl } = await assertSafeWordPressDestination(rawTarget, {
+    const { normalizedUrl: targetUrl } = await assertSafeCustomApiDestination(rawTarget, {
       dnsResolver: resolver
     });
     const normalizedCustomHeaders = normalizeCustomHeadersList(customHeaders);
     const headers = buildAuthHeaders(authType, authHeaderName, authSecret, normalizedCustomHeaders);
 
     try {
-      const res = await safeWordPressRequest(targetUrl, {
+      const res = await safeCustomApiRequest(targetUrl, {
         method: safeMethod,
         headers,
         timeoutMs: REQUEST_TIMEOUT_MS,
@@ -699,7 +823,7 @@ class CustomApiService {
         connection: doc ? doc.toSafeObject() : null
       };
     } catch (err) {
-      const mapped = err?.code ? err : classifyNetworkOrSslError(err);
+      const mapped = err?.code ? sanitizeCustomApiNetworkError(err) : classifyCustomApiNetworkOrSslError(err);
       const sanitizedMessage = redactSecretString(mapped.message, [authSecret]);
       if (doc && mapped.code !== 'CUSTOM_API_TEST_FAILED' && mapped.code !== 'CUSTOM_API_AUTH_FAILED') {
         doc.connectionStatus = CUSTOM_API_CONNECTION_STATUSES.FAILED;
@@ -805,7 +929,7 @@ class CustomApiService {
       );
     }
 
-    const { normalizedUrl: baseNormalizedUrl } = await assertSafeWordPressDestination(
+    const { normalizedUrl: baseNormalizedUrl } = await assertSafeCustomApiDestination(
       connection.endpointUrl,
       { dnsResolver: resolver }
     );
@@ -912,7 +1036,7 @@ class CustomApiService {
       targetDestId,
       baseNormalizedUrl
     );
-    await assertSafeWordPressDestination(targetUrl, { dnsResolver: resolver });
+    await assertSafeCustomApiDestination(targetUrl, { dnsResolver: resolver });
 
     const method = operationType === 'update' ? connection.updateMethod || 'PUT' : connection.createMethod || 'POST';
     const headers = {
@@ -939,7 +1063,7 @@ class CustomApiService {
     });
 
     try {
-      const apiRes = await safeWordPressRequest(targetUrl, {
+      const apiRes = await safeCustomApiRequest(targetUrl, {
         method,
         headers,
         body: JSON.stringify(payload),
@@ -1031,7 +1155,7 @@ class CustomApiService {
         }
       };
     } catch (err) {
-      const mapped = err?.code ? err : classifyNetworkOrSslError(err);
+      const mapped = err?.code ? sanitizeCustomApiNetworkError(err) : classifyCustomApiNetworkOrSslError(err);
       const sanitizedMsg = redactSecretString(mapped.message || 'Custom API publish failed.', [secret]).slice(0, 400);
       publishLog.resultStatus = 'failed';
       publishLog.httpStatusCode = mapped.httpStatus || null;

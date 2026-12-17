@@ -1,0 +1,20 @@
+{
+  "name": "mock-website-api",
+  "version": "1.0.0",
+  "description": "Standalone temporary Mock CMS / Website REST API for testing LINKORA Custom API Publishing",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test --test-reporter=spec tests/api.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.6.1",
+    "express": "^4.21.2"
+  }
+}
