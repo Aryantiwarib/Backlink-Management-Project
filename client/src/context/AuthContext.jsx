@@ -42,21 +42,30 @@ export const AuthProvider = ({ children }) => {
 
     if (oauthCode) {
       (async () => {
+        setError(null);
         try {
           setLoading(true);
           // Fetch/sync session CSRF token before executing authenticated POST exchange
           await authService.getCsrfToken().catch(() => null);
           const res = await authService.exchangeGoogleCode(oauthCode);
-          if (res && res.data) {
+          if (res && res.data && (res.data._id || res.data.id || res.data.email)) {
             if (res.data.token) {
               setAuthToken(res.data.token);
             }
             setUser(res.data);
           } else {
-            await checkAuth();
+            setAuthToken(null);
+            setUser(null);
+            setError('Google authentication could not be completed. Please try signing in again.');
           }
-        } catch {
-          await checkAuth();
+        } catch (err) {
+          setAuthToken(null);
+          setUser(null);
+          setError(
+            err?.data?.message ||
+              err?.message ||
+              'Google sign-in session could not be verified. Please try again.'
+          );
         } finally {
           setLoading(false);
         }

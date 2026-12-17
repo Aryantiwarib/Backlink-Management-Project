@@ -2,22 +2,79 @@
  * Centralized API & Backend Configuration
  *
  * Resolves endpoints from Vite environment variables (.env):
- * - VITE_BACKEND_URL (default: 'http://localhost:5002')
- * - VITE_API_URL     (default: 'http://localhost:5002/api' in dev, or '/api')
+ * - VITE_BACKEND_URL (dev default: 'http://localhost:5002', prod same-origin: '')
+ * - VITE_API_URL     (dev default: 'http://localhost:5002/api', prod same-origin: '/api')
  */
 
-export const BACKEND_URL =
-  import.meta.env.VITE_BACKEND_URL ||
-  (typeof window !== 'undefined' &&
-  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-    ? 'http://localhost:5002'
-    : '');
+function trimTrailingSlashes(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/\/+$/, '');
+}
 
-export const API_BASE =
-  import.meta.env.VITE_API_URL ||
-  (BACKEND_URL ? `${BACKEND_URL}/api` : '/api');
+function isLocalHost(hostname) {
+  const clean = String(hostname || '').trim().toLowerCase();
+  return clean === 'localhost' || clean === '127.0.0.1' || clean === '[::1]';
+}
 
-export const GOOGLE_AUTH_URL = `${API_BASE}/auth/google`;
+function normalizeOrigin(urlOrOrigin) {
+  try {
+    return new URL(urlOrOrigin).origin;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Resolve API endpoints cleanly for both local Vite dev and Vercel same-origin proxy production.
+ * In production, cross-origin or direct Render URLs are ignored so requests always stay same-origin (/api).
+ */
+export function resolveApiConfig({
+  env = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {},
+  hostname = typeof window !== 'undefined' ? window.location.hostname : '',
+  origin = typeof window !== 'undefined' ? window.location.origin : ''
+} = {}) {
+  const local = isLocalHost(hostname);
+  const isProd = Boolean(env?.PROD) || env?.MODE === 'production' || (Boolean(hostname) && !local);
+
+  const rawBackend = trimTrailingSlashes(env?.VITE_BACKEND_URL);
+  const rawApi = trimTrailingSlashes(env?.VITE_API_URL);
+
+  if (isProd) {
+    let apiBase = '/api';
+
+    if (rawApi.startsWith('/')) {
+      apiBase = rawApi || '/api';
+    } else if (rawApi && origin) {
+      const apiOrigin = normalizeOrigin(rawApi);
+      if (apiOrigin && apiOrigin === origin) {
+        const parsed = new URL(rawApi);
+        const path = trimTrailingSlashes(parsed.pathname);
+        apiBase = path || '/api';
+      }
+    }
+
+    return {
+      BACKEND_URL: '',
+      API_BASE: apiBase,
+      GOOGLE_AUTH_URL: `${apiBase}/auth/google`
+    };
+  }
+
+  const backendUrl = rawBackend || (local ? 'http://localhost:5002' : '');
+  const apiBase = rawApi || (backendUrl ? `${backendUrl}/api` : '/api');
+
+  return {
+    BACKEND_URL: backendUrl,
+    API_BASE: apiBase,
+    GOOGLE_AUTH_URL: `${apiBase}/auth/google`
+  };
+}
+
+const resolvedConfig = resolveApiConfig();
+
+export const BACKEND_URL = resolvedConfig.BACKEND_URL;
+export const API_BASE = resolvedConfig.API_BASE;
+export const GOOGLE_AUTH_URL = resolvedConfig.GOOGLE_AUTH_URL;
 
 /**
  * Retrieves the stored JWT/Bearer auth token from localStorage.
@@ -113,6 +170,7 @@ export default {
   BACKEND_URL,
   API_BASE,
   GOOGLE_AUTH_URL,
+  resolveApiConfig,
   getAuthToken,
   setAuthToken,
   getAuthHeaders

@@ -5,6 +5,11 @@ import User from '../models/User.js';
 import { createAuthToken, revokeAuthToken, revokeAllUserTokens } from '../utils/tokenHelper.js';
 import { issueCsrfToken, CSRF_COOKIE_NAME } from '../middleware/csrfMiddleware.js';
 import {
+  getSessionCookieOptions,
+  getCsrfCookieOptions,
+  getClearCookieOptions
+} from '../config/cookies.js';
+import {
   ensureSessionOAuthBinding,
   issueOAuthState,
   verifyAndConsumeOAuthState,
@@ -13,7 +18,10 @@ import {
 } from '../services/oauthStateService.js';
 
 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:5173').trim().replace(/\/+$/, '');
+
+function getClientUrl() {
+  return (process.env.CLIENT_URL || 'http://localhost:5173').trim().replace(/\/+$/, '');
+}
 
 /**
  * Register a new user with email & password
@@ -203,16 +211,16 @@ export const logout = async (req, res, next) => {
         if (sessionErr) {
           console.error('Session destroy error:', sessionErr);
         }
-        res.clearCookie('connect.sid', { path: '/' });
-        res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
+        res.clearCookie('connect.sid', getClearCookieOptions(getSessionCookieOptions()));
+        res.clearCookie(CSRF_COOKIE_NAME, getClearCookieOptions(getCsrfCookieOptions()));
         return res.status(200).json({
           success: true,
           message: 'Logged out successfully.'
         });
       });
     } else {
-      res.clearCookie('connect.sid', { path: '/' });
-      res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
+      res.clearCookie('connect.sid', getClearCookieOptions(getSessionCookieOptions()));
+      res.clearCookie(CSRF_COOKIE_NAME, getClearCookieOptions(getCsrfCookieOptions()));
       return res.status(200).json({
         success: true,
         message: 'Logged out successfully.'
@@ -238,16 +246,16 @@ export const logoutAll = async (req, res, next) => {
     req.logout(() => {
       if (req.session) {
         req.session.destroy(() => {
-          res.clearCookie('connect.sid', { path: '/' });
-          res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
+          res.clearCookie('connect.sid', getClearCookieOptions(getSessionCookieOptions()));
+          res.clearCookie(CSRF_COOKIE_NAME, getClearCookieOptions(getCsrfCookieOptions()));
           return res.status(200).json({
             success: true,
             message: 'All sessions and tokens revoked.'
           });
         });
       } else {
-        res.clearCookie('connect.sid', { path: '/' });
-        res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
+        res.clearCookie('connect.sid', getClearCookieOptions(getSessionCookieOptions()));
+        res.clearCookie(CSRF_COOKIE_NAME, getClearCookieOptions(getCsrfCookieOptions()));
         return res.status(200).json({
           success: true,
           message: 'All sessions and tokens revoked.'
@@ -403,9 +411,11 @@ const sendClientRedirect = (res, targetUrl) => {
  * GET /api/auth/google/callback or GET /auth/google/callback
  */
 export const handleGoogleCallback = async (req, res, next) => {
+  const clientUrl = getClientUrl();
+
   if (req.query.error) {
     const errorMsg = encodeURIComponent(String(req.query.error));
-    return sendClientRedirect(res, `${CLIENT_URL}/login?error=oauth_error&message=${errorMsg}`);
+    return sendClientRedirect(res, `${clientUrl}/login?error=oauth_error&message=${errorMsg}`);
   }
 
   try {
@@ -419,25 +429,25 @@ export const handleGoogleCallback = async (req, res, next) => {
   } catch (stateErr) {
     console.warn('[GoogleOAuth] Rejected invalid OAuth state:', stateErr.message);
     const errorMsg = encodeURIComponent(stateErr.message || 'Invalid or expired OAuth state');
-    return sendClientRedirect(res, `${CLIENT_URL}/login?error=invalid_oauth_state&message=${errorMsg}`);
+    return sendClientRedirect(res, `${clientUrl}/login?error=invalid_oauth_state&message=${errorMsg}`);
   }
 
   passport.authenticate('google', (err, user, info) => {
     if (err) {
       console.error('Google OAuth callback error:', err.message);
       const errorMsg = encodeURIComponent(err.message || 'Google authentication failed');
-      return sendClientRedirect(res, `${CLIENT_URL}/login?error=oauth_error&message=${errorMsg}`);
+      return sendClientRedirect(res, `${clientUrl}/login?error=oauth_error&message=${errorMsg}`);
     }
 
     if (!user) {
       const infoMsg = encodeURIComponent(info?.message || 'Google authentication was cancelled or failed.');
-      return sendClientRedirect(res, `${CLIENT_URL}/login?error=oauth_failed&message=${infoMsg}`);
+      return sendClientRedirect(res, `${clientUrl}/login?error=oauth_failed&message=${infoMsg}`);
     }
 
     req.login(user, async (loginErr) => {
       if (loginErr) {
         console.error('req.login error after Google OAuth:', loginErr);
-        return sendClientRedirect(res, `${CLIENT_URL}/login?error=session_error&message=Failed+to+establish+session`);
+        return sendClientRedirect(res, `${clientUrl}/login?error=session_error&message=Failed+to+establish+session`);
       }
 
       try {
@@ -451,7 +461,7 @@ export const handleGoogleCallback = async (req, res, next) => {
         const exchangeCode = await issueGoogleExchangeCode(user._id);
 
         const finishRedirect = () =>
-          sendClientRedirect(res, `${CLIENT_URL}/?oauth=success&code=${encodeURIComponent(exchangeCode)}`);
+          sendClientRedirect(res, `${clientUrl}/?oauth=success&code=${encodeURIComponent(exchangeCode)}`);
 
         if (req.session && typeof req.session.save === 'function') {
           return req.session.save((saveErr) => {
@@ -465,7 +475,7 @@ export const handleGoogleCallback = async (req, res, next) => {
         return finishRedirect();
       } catch (codeErr) {
         console.error('Failed to issue Google OAuth exchange code:', codeErr.message);
-        return sendClientRedirect(res, `${CLIENT_URL}/login?error=oauth_error&message=Failed+to+complete+sign+in`);
+        return sendClientRedirect(res, `${clientUrl}/login?error=oauth_error&message=Failed+to+complete+sign+in`);
       }
     });
   })(req, res, next);

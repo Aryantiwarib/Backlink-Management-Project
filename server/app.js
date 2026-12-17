@@ -35,6 +35,7 @@ import { ensureAuthenticated, ensureAdmin } from './middleware/authMiddleware.js
 import { createCorsOptions } from './middleware/corsConfig.js';
 import { csrfProtection } from './middleware/csrfMiddleware.js';
 import { resolveSessionSecret, validateProductionSecrets } from './config/secrets.js';
+import { getSessionCookieOptions } from './config/cookies.js';
 import { rejectNoSqlInjection } from './utils/querySanitizer.js';
 
 if (process.env.NODE_ENV === 'production') {
@@ -101,14 +102,9 @@ app.use(
     secret: resolveSessionSecret(),
     resave: false,
     saveUninitialized: false,
-    proxy: true, // Enables proxy cookie forwarding on Render/Cloudflare
+    proxy: true, // Enables proxy cookie forwarding on Render/Cloudflare/Vercel
     store: mongoSessionStore,
-    cookie: {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
-      maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
-    }
+    cookie: getSessionCookieOptions()
   })
 );
 

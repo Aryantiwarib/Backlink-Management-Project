@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { isOriginAllowed } from './corsConfig.js';
 import { resolveBearerRequest } from './authMiddleware.js';
+import { getCsrfCookieOptions } from '../config/cookies.js';
 
 export const CSRF_COOKIE_NAME = 'linkora_csrf';
 const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -66,14 +67,7 @@ export function issueCsrfToken(req, res) {
     req.session.csrfToken = crypto.randomBytes(32).toString('hex');
   }
 
-  const isProd = process.env.NODE_ENV === 'production';
-  res.cookie(CSRF_COOKIE_NAME, req.session.csrfToken, {
-    httpOnly: false,
-    secure: isProd,
-    sameSite: isProd ? 'none' : 'lax',
-    path: '/',
-    maxAge: 7 * 24 * 60 * 60 * 1000
-  });
+  res.cookie(CSRF_COOKIE_NAME, req.session.csrfToken, getCsrfCookieOptions());
 
   return req.session.csrfToken;
 }

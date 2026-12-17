@@ -29,7 +29,7 @@ const GoogleIcon = () => (
 export const LoginPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { login, isAuthenticated } = useAuth();
+  const { login, isAuthenticated, error: authError, setError: setAuthError } = useAuth();
   const { addToast } = useToast();
 
   const [email, setEmail] = useState('');
@@ -80,6 +80,7 @@ export const LoginPage = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setServerError('');
+    setAuthError?.(null);
 
     if (!validate()) return;
 
@@ -96,6 +97,8 @@ export const LoginPage = () => {
   };
 
   const handleGoogleLogin = () => {
+    setServerError('');
+    setAuthError?.(null);
     setGoogleLoading(true);
     window.location.href = GOOGLE_AUTH_URL;
   };
@@ -142,10 +145,10 @@ export const LoginPage = () => {
           </div>
 
           {/* Server Error Alert */}
-          {serverError && (
+          {(serverError || authError) && (
             <div className="mb-5 flex items-start gap-2.5 p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-400">
               <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
-              <span>{serverError}</span>
+              <span>{serverError || authError}</span>
             </div>
           )}
 
