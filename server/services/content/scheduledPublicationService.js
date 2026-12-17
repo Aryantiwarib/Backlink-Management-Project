@@ -531,8 +531,19 @@ export class ScheduledPublicationService {
 
   /**
    * List schedules for an article or website (strictly scoped to authenticated user).
+   * Supports calendar date-range, platform, status, and cancelled exclusion filters.
    */
-  async listSchedules({ userId, websiteId, articleId = null, status = null }) {
+  async listSchedules({
+    userId,
+    websiteId,
+    articleId = null,
+    status = null,
+    platform = null,
+    startDate = null,
+    endDate = null,
+    includeCancelled = null,
+    limit = 50
+  }) {
     if (!mongoose.Types.ObjectId.isValid(String(websiteId || ''))) {
       throw createScheduleError('Valid websiteId is required.', 'INVALID_WEBSITE_ID', 400);
     }
@@ -548,13 +559,51 @@ export class ScheduledPublicationService {
       }
       query.articleId = articleId;
     }
-    if (status && Object.values(SCHEDULED_PUBLICATION_STATUSES).includes(String(status))) {
-      query.status = String(status);
+
+    const cleanStatus = typeof status === 'string' ? status.trim().toLowerCase() : '';
+    const wantsCancelled =
+      includeCancelled === true ||
+      String(includeCancelled || '').toLowerCase() === 'true' ||
+      cleanStatus === SCHEDULED_PUBLICATION_STATUSES.CANCELLED;
+
+    if (cleanStatus && Object.values(SCHEDULED_PUBLICATION_STATUSES).includes(cleanStatus)) {
+      query.status = cleanStatus;
+    } else if (!articleId && !wantsCancelled) {
+      query.status = { $ne: SCHEDULED_PUBLICATION_STATUSES.CANCELLED };
     }
 
+    const cleanPlatform = typeof platform === 'string' ? platform.trim().toLowerCase() : '';
+    if (cleanPlatform && Object.values(SCHEDULED_PUBLICATION_PLATFORMS).includes(cleanPlatform)) {
+      query.platform = cleanPlatform;
+    }
+
+    if (startDate || endDate) {
+      const dateFilter = {};
+      if (startDate) {
+        const parsedStart = new Date(startDate);
+        if (Number.isNaN(parsedStart.getTime())) {
+          throw createScheduleError('Invalid startDate filter.', 'SCHEDULE_INVALID_DATE_RANGE', 400);
+        }
+        dateFilter.$gte = parsedStart;
+      }
+      if (endDate) {
+        const parsedEnd = new Date(endDate);
+        if (Number.isNaN(parsedEnd.getTime())) {
+          throw createScheduleError('Invalid endDate filter.', 'SCHEDULE_INVALID_DATE_RANGE', 400);
+        }
+        dateFilter.$lte = parsedEnd;
+      }
+      query.scheduledFor = dateFilter;
+    }
+
+    const parsedLimit = Number.parseInt(String(limit ?? ''), 10);
+    const safeLimit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 200) : 50;
+    const sortOrder = startDate || endDate ? { scheduledFor: 1 } : { createdAt: -1 };
+
     const docs = await ScheduledPublication.find(query)
-      .sort({ createdAt: -1 })
-      .limit(50);
+      .populate('articleId', 'title slug primaryKeyword articleType status')
+      .sort(sortOrder)
+      .limit(safeLimit);
 
     const activeSchedule =
       docs.find((d) =>

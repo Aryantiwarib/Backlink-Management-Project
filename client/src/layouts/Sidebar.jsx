@@ -27,7 +27,8 @@ import {
   Ticket,
   Search,
   Plug,
-  Code2
+  Code2,
+  Calendar
 } from 'lucide-react';
 import { useDashboard } from '../context/DashboardContext';
 import { useAuth } from '../context/AuthContext';
@@ -91,7 +92,8 @@ export const Sidebar = () => {
       items: [
         { label: 'Keyword Research', path: '/keyword-research', icon: Search },
         { label: 'Content Planner', path: '/content-planner', icon: FileText },
-        { label: 'Content Studio', path: '/content-studio', icon: Sparkles }
+        { label: 'Content Studio', path: '/content-studio', icon: Sparkles },
+        { label: 'Content Calendar', path: '/content-studio/calendar', icon: Calendar }
       ]
     },
     {

@@ -27,6 +27,7 @@ import { AdminImageCreditsPage } from './pages/AdminImageCreditsPage';
 import { KeywordResearchPage } from './pages/KeywordResearchPage';
 import { ContentPlannerPage } from './pages/ContentPlannerPage';
 import { ContentStudioDashboardPage } from './pages/ContentStudioDashboardPage';
+import { ContentCalendarPage } from './pages/ContentCalendarPage';
 import { CreateArticlePage } from './pages/CreateArticlePage';
 import { ArticleEditorPage } from './pages/ArticleEditorPage';
 import { ArticlePreviewPage } from './pages/ArticlePreviewPage';
@@ -68,6 +69,7 @@ function App() {
                       <Route path="content-planner" element={<ContentPlannerPage />} />
                       <Route path="topic-clusters" element={<ContentPlannerPage />} />
                       <Route path="content-studio" element={<ContentStudioDashboardPage />} />
+                      <Route path="content-studio/calendar" element={<ContentCalendarPage />} />
                       <Route path="content-studio/create" element={<CreateArticlePage />} />
                       <Route path="content-studio/:articleId/edit" element={<ArticleEditorPage />} />
                       <Route path="content-studio/:articleId/preview" element={<ArticlePreviewPage />} />

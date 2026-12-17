@@ -11,7 +11,8 @@ import {
   Image as ImageIcon,
   Coins,
   AlertTriangle,
-  Sparkles
+  Sparkles,
+  Calendar
 } from 'lucide-react';
 import { articleService } from '../api/articleService';
 import { useWebsite } from '../context/WebsiteContext';
@@ -128,6 +129,13 @@ export const ContentStudioDashboardPage = () => {
             <Coins className="w-4 h-4" />
             Buy More Image Credits
           </button>
+          <Link
+            to="/content-studio/calendar"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-semibold text-emerald-300 transition-colors"
+          >
+            <Calendar className="w-4 h-4" />
+            Content Calendar
+          </Link>
           <Link
             to="/content-studio/create"
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-xs font-semibold text-black transition-colors"

@@ -408,7 +408,12 @@ export async function listWebsiteSchedules(req, res, next) {
     const result = await scheduledPublicationService.listSchedules({
       userId: req.user._id,
       websiteId: req.params.websiteId,
-      status: req.query?.status || null
+      status: req.query?.status || null,
+      platform: req.query?.platform || null,
+      startDate: req.query?.startDate || null,
+      endDate: req.query?.endDate || null,
+      includeCancelled: req.query?.includeCancelled ?? null,
+      limit: req.query?.limit || 200
     });
     return res.status(200).json({
       success: true,

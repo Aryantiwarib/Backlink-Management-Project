@@ -533,4 +533,83 @@ describe('LINKORA — Feature 45: Automated Content Scheduling', () => {
     assert.equal(jsonDump.includes('encryptedAuthSecret'), false);
     assert.equal(jsonDump.includes('wp-app-secret-1234'), false);
   });
+
+  it('calendar backend: supports date-range, platform, status, and cancelled exclusion filters with populated article titles and ownership enforcement', async () => {
+    const wpSchedRes = await request(app)
+      .post(`/api/articles/${websiteA._id}/${articleWpA._id}/schedule`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        platform: 'wordpress',
+        connectionId: wpConnA._id.toString(),
+        scheduledFor: '2027-09-10T10:00:00.000Z',
+        timezone: 'UTC'
+      });
+    assert.equal(wpSchedRes.status, 201);
+
+    const capiSchedRes = await request(app)
+      .post(`/api/articles/${websiteA._id}/${articleCapiA._id}/schedule`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        platform: 'custom_api',
+        connectionId: capiConnA._id.toString(),
+        scheduledFor: '2027-09-20T14:30:00.000Z',
+        timezone: 'America/New_York'
+      });
+    assert.equal(capiSchedRes.status, 201);
+
+    // Create and cancel a third article schedule in the same month
+    const cancelArticle = await Article.create({
+      userId: userA._id,
+      websiteId: websiteA._id,
+      title: 'Cancelled Calendar Entry',
+      slug: 'cancelled-calendar-entry',
+      primaryKeyword: 'cancelled schedule',
+      status: ARTICLE_STATUSES.DRAFT
+    });
+    const cancelSchedRes = await request(app)
+      .post(`/api/articles/${websiteA._id}/${cancelArticle._id}/schedule`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        platform: 'wordpress',
+        connectionId: wpConnA._id.toString(),
+        scheduledFor: '2027-09-25T09:00:00.000Z',
+        timezone: 'UTC'
+      });
+    assert.equal(cancelSchedRes.status, 201);
+
+    await request(app)
+      .post(`/api/articles/${websiteA._id}/${cancelArticle._id}/schedules/${cancelSchedRes.body.schedule._id}/cancel`)
+      .set('Authorization', `Bearer ${tokenA}`);
+
+    // Default calendar query excludes cancelled items and populates articleTitle
+    const defaultCalRes = await request(app)
+      .get(`/api/articles/${websiteA._id}/schedules?startDate=2027-09-01T00:00:00.000Z&endDate=2027-09-30T23:59:59.999Z`)
+      .set('Authorization', `Bearer ${tokenA}`);
+    assert.equal(defaultCalRes.status, 200);
+    assert.equal(defaultCalRes.body.schedules.length, 2);
+    assert.equal(defaultCalRes.body.schedules[0].articleTitle, 'Scheduled WordPress Deep Dive');
+    assert.equal(defaultCalRes.body.schedules[1].articleTitle, 'Scheduled Custom API Guide');
+
+    // Date-range subset returns only events inside that window
+    const narrowRangeRes = await request(app)
+      .get(`/api/articles/${websiteA._id}/schedules?startDate=2027-09-15T00:00:00.000Z&endDate=2027-09-22T23:59:59.999Z`)
+      .set('Authorization', `Bearer ${tokenA}`);
+    assert.equal(narrowRangeRes.status, 200);
+    assert.equal(narrowRangeRes.body.schedules.length, 1);
+    assert.equal(narrowRangeRes.body.schedules[0].platform, 'custom_api');
+
+    // Combined platform + status + includeCancelled filter
+    const cancelledOnlyRes = await request(app)
+      .get(`/api/articles/${websiteA._id}/schedules?platform=wordpress&status=cancelled`)
+      .set('Authorization', `Bearer ${tokenA}`);
+    assert.equal(cancelledOnlyRes.status, 200);
+    assert.equal(cancelledOnlyRes.body.schedules.length, 1);
+    assert.equal(cancelledOnlyRes.body.schedules[0].articleTitle, 'Cancelled Calendar Entry');
+
+    // Website ownership enforced strictly
+    const otherUserCalRes = await request(app)
+      .get(`/api/articles/${websiteA._id}/schedules`)
+      .set('Authorization', `Bearer ${tokenB}`);
+    assert.equal(otherUserCalRes.status, 404);
+  });
 });

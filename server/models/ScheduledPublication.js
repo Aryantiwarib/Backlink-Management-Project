@@ -157,17 +157,30 @@ scheduledPublicationSchema.index(
   }
 );
 
-// Optimized poll index for scheduler worker
+// Optimized poll & calendar query indexes
 scheduledPublicationSchema.index({ status: 1, scheduledFor: 1, nextRetryAt: 1 });
+scheduledPublicationSchema.index({ userId: 1, websiteId: 1, scheduledFor: 1, status: 1 });
 scheduledPublicationSchema.index({ userId: 1, websiteId: 1, articleId: 1, createdAt: -1 });
 
 scheduledPublicationSchema.methods.toSafeObject = function toSafeObject() {
+  const populatedArticle =
+    this.articleId && typeof this.articleId === 'object' && this.articleId.title !== undefined
+      ? this.articleId
+      : null;
+
   return {
     id: this._id.toString(),
     _id: this._id.toString(),
     userId: this.userId?.toString?.() || String(this.userId || ''),
     websiteId: this.websiteId?.toString?.() || String(this.websiteId || ''),
-    articleId: this.articleId?.toString?.() || String(this.articleId || ''),
+    articleId: populatedArticle
+      ? populatedArticle._id.toString()
+      : this.articleId?.toString?.() || String(this.articleId || ''),
+    articleTitle: populatedArticle?.title || this.publishOptions?.title || 'Untitled Article',
+    articleSlug: populatedArticle?.slug || this.publishOptions?.slug || '',
+    articleType: populatedArticle?.articleType || null,
+    articleStatus: populatedArticle?.status || null,
+    primaryKeyword: populatedArticle?.primaryKeyword || '',
     platform: this.platform,
     connectionId: this.connectionId?.toString?.() || String(this.connectionId || ''),
     destinationName: this.destinationName || '',

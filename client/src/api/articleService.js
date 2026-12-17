@@ -210,9 +210,22 @@ export const articleService = {
     return parseJsonResponse(res, 'Failed to publish article via Custom API');
   },
 
-  async listWebsiteSchedules(websiteId, status = '') {
-    const query = status ? `?status=${encodeURIComponent(status)}` : '';
-    const res = await fetch(`${API_BASE}/articles/${websiteId}/schedules${query}`, {
+  async listWebsiteSchedules(websiteId, filters = {}) {
+    const params = new URLSearchParams();
+    if (typeof filters === 'string' && filters) {
+      params.set('status', filters);
+    } else if (filters && typeof filters === 'object') {
+      if (filters.status && filters.status !== 'all') params.set('status', filters.status);
+      if (filters.platform && filters.platform !== 'all') params.set('platform', filters.platform);
+      if (filters.startDate) params.set('startDate', filters.startDate);
+      if (filters.endDate) params.set('endDate', filters.endDate);
+      if (filters.includeCancelled !== undefined) {
+        params.set('includeCancelled', String(Boolean(filters.includeCancelled)));
+      }
+      if (filters.limit) params.set('limit', String(filters.limit));
+    }
+    const qs = params.toString();
+    const res = await fetch(`${API_BASE}/articles/${websiteId}/schedules${qs ? `?${qs}` : ''}`, {
       method: 'GET',
       headers: getAuthHeaders(),
       credentials: 'include'
