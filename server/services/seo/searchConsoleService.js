@@ -168,56 +168,148 @@ export function resolveSearchConsoleDateRange({
   };
 }
 
+function extractGoogleApiErrorInfo(err) {
+  const httpStatus = Number(err?.response?.status || err?.status || err?.code) || null;
+  const rawErrField = err?.response?.data?.error;
+  const errorObj = rawErrField && typeof rawErrField === 'object' ? rawErrField : null;
+  const oauthError = typeof rawErrField === 'string' ? rawErrField.toLowerCase() : '';
+  const googleStatus = errorObj?.status ? String(errorObj.status) : null;
+  const apiErrors = Array.isArray(errorObj?.errors)
+    ? errorObj.errors
+    : Array.isArray(err?.errors)
+      ? err.errors
+      : [];
+  const details = Array.isArray(errorObj?.details) ? errorObj.details : [];
+  const reasons = [
+    ...apiErrors.map((e) => e?.reason).filter(Boolean),
+    ...details.map((d) => d?.reason).filter(Boolean)
+  ].map((r) => String(r));
+  const rawGoogleMessage = String(
+    errorObj?.message ||
+      apiErrors[0]?.message ||
+      err?.response?.data?.error_description ||
+      err?.message ||
+      ''
+  ).trim();
+  // Strip bearer/token strings just in case a third-party message echoes a parameter
+  const safeGoogleMessage = rawGoogleMessage
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .slice(0, 320);
+
+  return {
+    httpStatus,
+    oauthError,
+    googleStatus,
+    reasons,
+    reasonsLower: reasons.map((r) => r.toLowerCase()),
+    safeGoogleMessage,
+    rawMessageLower: safeGoogleMessage.toLowerCase()
+  };
+}
+
 function mapGoogleApiError(err, fallbackMessage = 'Google Search Console request failed.') {
   if (err?.statusCode && err?.code) {
     return err;
   }
 
-  const httpStatus = err?.response?.status || err?.status || err?.code;
-  const oauthError = String(err?.response?.data?.error || '').toLowerCase();
-  const apiErrors = err?.response?.data?.error?.errors || err?.errors || [];
-  const reason = String(apiErrors[0]?.reason || '').toLowerCase();
-  const rawMessage = String(err?.response?.data?.error?.message || err?.message || '').toLowerCase();
+  const {
+    httpStatus,
+    oauthError,
+    googleStatus,
+    reasons,
+    reasonsLower,
+    safeGoogleMessage,
+    rawMessageLower
+  } = extractGoogleApiErrorInfo(err);
+
+  if (httpStatus || googleStatus || reasons.length > 0 || oauthError) {
+    console.error('[SearchConsoleService] Google API error:', {
+      httpStatus,
+      oauthError: oauthError || undefined,
+      googleStatus: googleStatus || undefined,
+      reasons: reasons.length ? reasons : undefined,
+      message: safeGoogleMessage || undefined
+    });
+  }
+
+  const hasReason = (...targets) => targets.some((t) => reasonsLower.includes(t.toLowerCase()));
+  const safeDetails = {
+    ...(googleStatus && { googleStatus }),
+    ...(reasons.length > 0 && { reasons })
+  };
+  const extra = Object.keys(safeDetails).length > 0 ? { gscDetails: safeDetails } : {};
 
   if (
     oauthError === 'invalid_grant' ||
-    rawMessage.includes('invalid_grant') ||
+    rawMessageLower.includes('invalid_grant') ||
     httpStatus === 401 ||
-    reason === 'autherror'
+    hasReason('authError', 'UNAUTHENTICATED')
   ) {
     return createServiceError(
       'Google Search Console authorization expired or was revoked. Please reconnect your Google account.',
       401,
-      'GSC_TOKEN_REVOKED'
+      'GSC_TOKEN_REVOKED',
+      extra
     );
   }
 
   if (
     httpStatus === 429 ||
-    reason === 'ratelimitexceeded' ||
-    reason === 'userratelimitexceeded' ||
-    reason === 'quotaexceeded'
+    hasReason('rateLimitExceeded', 'userRateLimitExceeded', 'quotaExceeded', 'dailyLimitExceeded')
   ) {
     return createServiceError(
       'Google Search Console API rate limit reached. Please wait a few minutes and try again.',
       429,
-      'GSC_RATE_LIMITED'
+      'GSC_RATE_LIMITED',
+      extra
     );
   }
 
-  if (httpStatus === 403 || reason === 'forbidden' || reason === 'insufficientpermissions') {
+  if (
+    hasReason('accessNotConfigured', 'SERVICE_DISABLED') ||
+    rawMessageLower.includes('has not been used in project') ||
+    (rawMessageLower.includes('search console api') && rawMessageLower.includes('disabled'))
+  ) {
     return createServiceError(
-      'Access denied by Google Search Console for this property or account.',
+      'Google Search Console API (searchconsole.googleapis.com) is not enabled in the Google Cloud Console project for this OAuth app. Enable it in Google Cloud Console and retry.',
       403,
-      'GSC_FORBIDDEN'
+      'GSC_API_NOT_ENABLED',
+      extra
+    );
+  }
+
+  if (
+    hasReason('insufficientPermissions', 'ACCESS_TOKEN_SCOPE_INSUFFICIENT') ||
+    rawMessageLower.includes('insufficient authentication scopes') ||
+    rawMessageLower.includes('insufficient permission')
+  ) {
+    return createServiceError(
+      'Google account authorization does not include the required Search Console permission (webmasters.readonly). Disconnect and reconnect Google Search Console while checking the Search Console permission box.',
+      403,
+      'GSC_INSUFFICIENT_SCOPE',
+      extra
+    );
+  }
+
+  if (httpStatus === 403 || googleStatus === 'PERMISSION_DENIED' || hasReason('forbidden')) {
+    const detailedSuffix =
+      safeGoogleMessage && safeGoogleMessage.toLowerCase() !== 'forbidden'
+        ? ` (${safeGoogleMessage})`
+        : '';
+    return createServiceError(
+      `Access denied by Google Search Console for this property or account${detailedSuffix}.`,
+      403,
+      'GSC_FORBIDDEN',
+      extra
     );
   }
 
   if (httpStatus === 400 || oauthError === 'invalid_request') {
     return createServiceError(
-      fallbackMessage,
+      safeGoogleMessage || fallbackMessage,
       400,
-      'GSC_BAD_REQUEST'
+      'GSC_BAD_REQUEST',
+      extra
     );
   }
 
@@ -229,7 +321,7 @@ function mapGoogleApiError(err, fallbackMessage = 'Google Search Console request
     );
   }
 
-  return createServiceError(fallbackMessage, 502, 'GSC_API_ERROR');
+  return createServiceError(safeGoogleMessage || fallbackMessage, 502, 'GSC_API_ERROR', extra);
 }
 
 function normalizeMetricRow(row, keyField) {
@@ -346,6 +438,22 @@ class SearchConsoleService {
       );
     }
 
+    const grantedScopes = typeof tokens.scope === 'string'
+      ? tokens.scope.split(/\s+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+
+    if (
+      grantedScopes.length > 0 &&
+      !grantedScopes.includes('https://www.googleapis.com/auth/webmasters.readonly') &&
+      !grantedScopes.includes('https://www.googleapis.com/auth/webmasters')
+    ) {
+      throw createServiceError(
+        'Google Search Console read-only permission (webmasters.readonly) was not granted. Please reconnect and allow Search Console access.',
+        403,
+        'GSC_INSUFFICIENT_SCOPE'
+      );
+    }
+
     let connection = await SearchConsoleConnection.findOne({ userId }).select('+accessToken +refreshToken');
     if (!connection) {
       connection = new SearchConsoleConnection({ userId });
@@ -365,13 +473,13 @@ class SearchConsoleService {
 
     if (tokens.expiry_date) {
       connection.tokenExpiry = new Date(tokens.expiry_date);
+    } else if (tokens.expires_in) {
+      connection.tokenExpiry = new Date(Date.now() + Number(tokens.expires_in) * 1000);
     } else {
       connection.tokenExpiry = new Date(Date.now() + 55 * 60 * 1000);
     }
 
-    connection.scope = typeof tokens.scope === 'string' && tokens.scope.trim()
-      ? tokens.scope.trim()
-      : GSC_SCOPES[0];
+    connection.scope = grantedScopes.length > 0 ? grantedScopes : [...GSC_SCOPES];
     connection.status = GSC_CONNECTION_STATUSES.CONNECTED;
     if (tokens.refresh_token || connection.refreshToken) {
       connection.lastErrorCode = null;
@@ -443,7 +551,9 @@ class SearchConsoleService {
         }
         connection.tokenExpiry = creds.expiry_date
           ? new Date(creds.expiry_date)
-          : new Date(Date.now() + 55 * 60 * 1000);
+          : creds.expires_in
+            ? new Date(Date.now() + Number(creds.expires_in) * 1000)
+            : new Date(Date.now() + 55 * 60 * 1000);
         connection.status = GSC_CONNECTION_STATUSES.CONNECTED;
         connection.lastErrorCode = null;
         connection.lastErrorMessage = null;
@@ -530,16 +640,21 @@ class SearchConsoleService {
     let response;
     try {
       response = await searchconsole.sites.list();
+      if (connection.lastErrorCode || connection.lastErrorMessage) {
+        connection.lastErrorCode = null;
+        connection.lastErrorMessage = null;
+        await connection.save();
+      }
     } catch (err) {
       const mapped = mapGoogleApiError(err, 'Failed to fetch verified Search Console properties.');
       if (mapped.code === 'GSC_TOKEN_REVOKED') {
         connection.status = GSC_CONNECTION_STATUSES.REVOKED;
         connection.accessToken = null;
         connection.refreshToken = null;
-        connection.lastErrorCode = mapped.code;
-        connection.lastErrorMessage = mapped.message;
-        await connection.save();
       }
+      connection.lastErrorCode = mapped.code;
+      connection.lastErrorMessage = String(mapped.message || '').slice(0, 400);
+      await connection.save();
       throw mapped;
     }
 

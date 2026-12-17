@@ -80,6 +80,7 @@ export const GoogleSearchConsoleView = ({
   loadingStatus = false,
   propertiesData = null,
   loadingProperties = false,
+  propertiesError = null,
   analyticsData = null,
   loadingAnalytics = false,
   analyticsError = null,
@@ -105,7 +106,13 @@ export const GoogleSearchConsoleView = ({
 }) => {
   const isConnected = Boolean(statusData?.connected);
   const connectionStatus = statusData?.status || 'disconnected';
-  const isAuthIssue = connectionStatus === 'revoked' || connectionStatus === 'expired';
+  const lastErrorCode = propertiesError?.code || statusData?.connection?.lastErrorCode || '';
+  const isAuthIssue =
+    connectionStatus === 'revoked' ||
+    connectionStatus === 'expired' ||
+    lastErrorCode === 'GSC_INSUFFICIENT_SCOPE' ||
+    lastErrorCode === 'GSC_TOKEN_REVOKED' ||
+    lastErrorCode === 'GSC_TOKEN_EXPIRED';
   const isConfigured = statusData?.configured !== false;
   const linkedProperty = statusData?.selectedProperty || analyticsData?.property || null;
   const properties = propertiesData?.properties || [];
@@ -249,7 +256,7 @@ export const GoogleSearchConsoleView = ({
           </div>
         )}
 
-        {(actionError || statusData?.connection?.lastErrorMessage) && (
+        {(actionError || (!propertiesError && statusData?.connection?.lastErrorMessage)) && (
           <div className="mt-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-300 text-xs flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400" />
@@ -312,15 +319,17 @@ export const GoogleSearchConsoleView = ({
               aria-label="Select Google Search Console property"
               value={pendingPropertyUrl}
               onChange={(e) => onSelectPendingProperty?.(e.target.value)}
-              disabled={loadingProperties || savingProperty}
-              className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#0B0D10] border border-white/[0.1] text-xs text-text-primary focus:outline-none focus:border-emerald-500/50"
+              disabled={loadingProperties || savingProperty || Boolean(propertiesError)}
+              className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#0B0D10] border border-white/[0.1] text-xs text-text-primary focus:outline-none focus:border-emerald-500/50 disabled:opacity-60"
             >
               <option value="">
                 {loadingProperties
                   ? 'Loading verified Search Console properties...'
-                  : properties.length === 0
-                    ? 'No verified Search Console properties found in this Google account'
-                    : 'Select a verified Search Console property...'}
+                  : propertiesError
+                    ? 'Unable to load Search Console properties — see error below'
+                    : properties.length === 0
+                      ? 'No verified Search Console properties found in this Google account'
+                      : 'Select a verified Search Console property...'}
               </option>
               {properties.map((prop) => (
                 <option key={prop.siteUrl} value={prop.siteUrl}>
@@ -334,7 +343,7 @@ export const GoogleSearchConsoleView = ({
               <button
                 type="button"
                 onClick={onSaveProperty}
-                disabled={savingProperty || !pendingPropertyUrl}
+                disabled={savingProperty || !pendingPropertyUrl || Boolean(propertiesError)}
                 className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-[#0B0D10] transition-colors disabled:opacity-50"
               >
                 {savingProperty ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
@@ -354,6 +363,52 @@ export const GoogleSearchConsoleView = ({
               )}
             </div>
           </div>
+
+          {propertiesError && (
+            <div
+              className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              data-testid="gsc-properties-error"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-400 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="font-semibold text-rose-300">
+                    {propertiesError.message || 'Unable to load Google Search Console properties.'}
+                  </div>
+                  {(propertiesError.code || propertiesError.data?.details?.reasons?.length > 0) && (
+                    <div className="text-[11px] font-mono text-rose-300/80">
+                      {[
+                        propertiesError.code,
+                        ...(propertiesError.data?.details?.reasons || [])
+                      ]
+                        .filter(Boolean)
+                        .join(' • ')}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 flex-shrink-0">
+                {(propertiesError.code === 'GSC_INSUFFICIENT_SCOPE' ||
+                  propertiesError.code === 'GSC_TOKEN_REVOKED' ||
+                  propertiesError.code === 'GSC_TOKEN_EXPIRED') && (
+                  <button
+                    type="button"
+                    onClick={onConnect}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-500 text-[#0B0D10] font-semibold whitespace-nowrap"
+                  >
+                    Reconnect Google Account
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onReloadProperties}
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.12] text-text-primary font-semibold whitespace-nowrap"
+                >
+                  Retry
+                </button>
+              </div>
+            </div>
+          )}
 
           {hasProperty && (
             <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
@@ -709,6 +764,7 @@ export const GoogleSearchConsoleSection = () => {
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [propertiesData, setPropertiesData] = useState(null);
   const [loadingProperties, setLoadingProperties] = useState(false);
+  const [propertiesError, setPropertiesError] = useState(null);
   const [pendingPropertyUrl, setPendingPropertyUrl] = useState('');
   const [savingProperty, setSavingProperty] = useState(false);
 
@@ -727,6 +783,7 @@ export const GoogleSearchConsoleSection = () => {
   const loadProperties = useCallback(async () => {
     if (!websiteId) return;
     setLoadingProperties(true);
+    setPropertiesError(null);
     try {
       const res = await searchConsoleService.listProperties(websiteId);
       setPropertiesData(res);
@@ -737,7 +794,8 @@ export const GoogleSearchConsoleSection = () => {
         setPendingPropertyUrl(matched ? matched.siteUrl : '');
       }
     } catch (err) {
-      setActionError(err.message || 'Unable to load Google Search Console properties.');
+      setPropertiesData(null);
+      setPropertiesError(err);
     } finally {
       setLoadingProperties(false);
     }
@@ -793,6 +851,7 @@ export const GoogleSearchConsoleSection = () => {
         await loadProperties();
       } else {
         setPropertiesData(null);
+        setPropertiesError(null);
       }
     } catch (err) {
       setActionError(err.message || 'Failed to check Google Search Console status.');
@@ -856,6 +915,7 @@ export const GoogleSearchConsoleSection = () => {
       await searchConsoleService.disconnectAccount();
       setAnalyticsData(null);
       setPropertiesData(null);
+      setPropertiesError(null);
       setPendingPropertyUrl('');
       await Promise.all([loadStatus(), refreshWebsites?.()]);
       addToast('Google Search Console disconnected.', 'info');
@@ -916,6 +976,7 @@ export const GoogleSearchConsoleSection = () => {
       loadingStatus={loadingStatus}
       propertiesData={propertiesData}
       loadingProperties={loadingProperties}
+      propertiesError={propertiesError}
       analyticsData={analyticsData}
       loadingAnalytics={loadingAnalytics}
       analyticsError={analyticsError}

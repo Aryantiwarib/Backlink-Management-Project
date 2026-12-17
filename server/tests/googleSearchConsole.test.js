@@ -25,7 +25,7 @@ describe('LINKORA — Feature 47: Google Search Console Integration', () => {
   let mockSitesEntries = [];
   let mockAnalyticsHandlers = {};
 
-  function installMockGoogle({ failRefresh = false, analyticsError = null } = {}) {
+  function installMockGoogle({ failRefresh = false, sitesError = null, analyticsError = null } = {}) {
     apiCalls = [];
     setSearchConsoleTestOverrides({
       googleFactory: () => ({
@@ -74,6 +74,9 @@ describe('LINKORA — Feature 47: Google Search Console Integration', () => {
           sites: {
             list: async () => {
               apiCalls.push({ op: 'sites.list' });
+              if (sitesError) {
+                throw sitesError;
+              }
               return { data: { siteEntry: mockSitesEntries } };
             }
           },
@@ -275,6 +278,12 @@ describe('LINKORA — Feature 47: Google Search Console Integration', () => {
     assert.ok(apiCalls.some((c) => c.op === 'refreshAccessToken'));
     assert.equal(propsRes.body.properties.length, 2);
 
+    // Confirm refreshed token was encrypted & persisted in MongoDB
+    const refreshedConn = await SearchConsoleConnection.findOne({ userId: user._id }).select('+accessToken');
+    assert.equal(isEncryptedTokenFormat(refreshedConn.accessToken), true);
+    assert.equal(refreshedConn.getDecryptedTokens().accessToken, mockRefreshResponse.access_token);
+    assert.equal(refreshedConn.status, 'connected');
+
     // 2. Force expired again and simulate invalid_grant revocation
     await SearchConsoleConnection.updateOne(
       { userId: user._id },
@@ -454,6 +463,83 @@ describe('LINKORA — Feature 47: Google Search Console Integration', () => {
     assert.throws(
       () => resolveSearchConsoleDateRange({ range: 'custom', startDate: '2026-12-15', endDate: '2026-12-01', now: fixedNow }),
       (err) => err.code === 'GSC_INVALID_DATE_RANGE'
+    );
+  });
+
+  it('distinguishes Google 403 causes (API disabled, insufficient scope, generic 403) and rejects OAuth callback missing webmasters.readonly', async () => {
+    const { user, website, token } = await createAuthenticatedUser();
+    await SearchConsoleConnection.create({
+      userId: user._id,
+      accessToken: 'active-token',
+      refreshToken: 'active-refresh',
+      tokenExpiry: new Date(Date.now() + 3600 * 1000),
+      status: 'connected'
+    });
+
+    // 1. Search Console API disabled in Google Cloud project
+    const apiDisabledErr = new Error('Google Search Console API has not been used in project 12345 before or it is disabled.');
+    apiDisabledErr.response = {
+      status: 403,
+      data: {
+        error: {
+          code: 403,
+          status: 'PERMISSION_DENIED',
+          message: 'Google Search Console API has not been used in project 12345 before or it is disabled.',
+          errors: [{ reason: 'accessNotConfigured', message: 'API disabled' }],
+          details: [{ reason: 'SERVICE_DISABLED' }]
+        }
+      }
+    };
+    installMockGoogle({ sitesError: apiDisabledErr });
+
+    const disabledRes = await request(app)
+      .get(`/api/gsc/${website._id}/properties`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(403);
+    assert.equal(disabledRes.body.code, 'GSC_API_NOT_ENABLED');
+    assert.ok(disabledRes.body.message.includes('searchconsole.googleapis.com'));
+    assert.deepEqual(disabledRes.body.details.reasons, ['accessNotConfigured', 'SERVICE_DISABLED']);
+
+    // 2. Insufficient OAuth scope returned by Google API
+    const scopeErr = new Error('Request had insufficient authentication scopes.');
+    scopeErr.response = {
+      status: 403,
+      data: {
+        error: {
+          code: 403,
+          status: 'PERMISSION_DENIED',
+          message: 'Request had insufficient authentication scopes.',
+          errors: [{ reason: 'insufficientPermissions', message: 'Insufficient Permission' }],
+          details: [{ reason: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' }]
+        }
+      }
+    };
+    installMockGoogle({ sitesError: scopeErr });
+
+    const scopeRes = await request(app)
+      .get(`/api/gsc/${website._id}/properties`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(403);
+    assert.equal(scopeRes.body.code, 'GSC_INSUFFICIENT_SCOPE');
+    assert.ok(scopeRes.body.message.includes('webmasters.readonly'));
+
+    // Connection preserves lastErrorCode / lastErrorMessage for UI visibility without leaking tokens
+    const statusAfter403 = await request(app)
+      .get(`/api/gsc/status?websiteId=${website._id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    assert.equal(statusAfter403.body.connection.lastErrorCode, 'GSC_INSUFFICIENT_SCOPE');
+
+    // 3. OAuth callback rejects token response that omitted webmasters.readonly
+    mockTokenResponse = {
+      access_token: 'partial-token',
+      refresh_token: 'partial-refresh',
+      expiry_date: Date.now() + 3600 * 1000,
+      scope: 'openid email'
+    };
+    await assert.rejects(
+      () => searchConsoleService.handleOAuthCallback('auth-code-partial', user._id),
+      (err) => err.code === 'GSC_INSUFFICIENT_SCOPE'
     );
   });
 });

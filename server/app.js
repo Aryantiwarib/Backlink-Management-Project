@@ -187,6 +187,7 @@ app.use((err, req, res, next) => {
   res.status(err.status || err.statusCode || 500).json({
     success: false,
     ...(err?.code && { code: err.code }),
+    ...(err?.gscDetails && { details: err.gscDetails }),
     message: err.message || 'Internal Server Error',
     ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
   });

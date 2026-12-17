@@ -154,4 +154,29 @@ describe('LINKORA — Feature 47: Google Search Console Dashboard UI', () => {
     assert.ok(html.includes('Unavailable'));
     assert.ok(html.includes('No Search Console data is available'));
   });
+
+  it('displays actionable 403 property listing errors instead of claiming no verified properties exist', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(GoogleSearchConsoleView, {
+        website: { _id: 'w1', domain: 'example.com' },
+        statusData: {
+          configured: true,
+          connected: true,
+          status: 'connected',
+          selectedProperty: null
+        },
+        propertiesError: {
+          code: 'GSC_API_NOT_ENABLED',
+          message:
+            'Google Search Console API (searchconsole.googleapis.com) is not enabled in the Google Cloud Console project for this OAuth app.',
+          data: { details: { reasons: ['accessNotConfigured'] } }
+        }
+      })
+    );
+
+    assert.ok(html.includes('gsc-properties-error'));
+    assert.ok(html.includes('searchconsole.googleapis.com'));
+    assert.ok(html.includes('Unable to load Search Console properties'));
+    assert.equal(html.includes('No verified Search Console properties found in this Google account'), false);
+  });
 });
