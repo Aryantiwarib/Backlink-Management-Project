@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Copy, Check, Terminal } from 'lucide-react';
+import { sanitizeSafeHttpUrl } from '../../utils/urlSanitizer';
 
 /**
  * Lightweight, robust Markdown and rich-text formatter for AI Assistant responses
@@ -279,11 +280,15 @@ function parseInlineFormatting(text) {
     // Links [title](url)
     const linkMatch = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
     if (linkMatch) {
-      const [, label, href] = linkMatch;
+      const [, label, rawHref] = linkMatch;
+      const safeHref = sanitizeSafeHttpUrl(rawHref);
+      if (!safeHref) {
+        return <span key={index}>{label}</span>;
+      }
       return (
         <a
           key={index}
-          href={href}
+          href={safeHref}
           target="_blank"
           rel="noopener noreferrer"
           className="text-emerald-400 underline hover:text-emerald-300 font-medium transition-colors"

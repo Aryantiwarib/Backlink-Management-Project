@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { sanitizeSafeHttpUrl } from '../utils/urlSanitizer';
 import {
   Plug,
   Plus,
@@ -273,16 +274,23 @@ export const WordPressIntegrationsPage = () => {
                           {conn.connectionName || conn.siteMetadata?.siteName || conn.websiteUrl}
                         </h3>
                       </div>
-                      <a
-                        href={conn.websiteUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs text-emerald-400 hover:underline truncate max-w-full"
-                      >
-                        <Globe className="w-3 h-3 shrink-0" />
-                        <span className="truncate">{conn.websiteUrl}</span>
-                        <ExternalLink className="w-3 h-3 shrink-0" />
-                      </a>
+                      {sanitizeSafeHttpUrl(conn.websiteUrl) ? (
+                        <a
+                          href={sanitizeSafeHttpUrl(conn.websiteUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs text-emerald-400 hover:underline truncate max-w-full"
+                        >
+                          <Globe className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{conn.websiteUrl}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-xs text-text-muted truncate max-w-full">
+                          <Globe className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{conn.websiteUrl}</span>
+                        </span>
+                      )}
                     </div>
 
                     <span

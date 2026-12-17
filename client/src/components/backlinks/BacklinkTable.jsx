@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useToast } from '../../context/ToastContext';
+import { sanitizeSafeHttpUrl } from '../../utils/urlSanitizer';
 
 /**
  * Domain Initial Avatar with deterministic palette
@@ -194,16 +195,18 @@ export const BacklinkTable = ({
                           <span className="font-semibold text-text-primary group-hover:text-emerald-400 transition-colors truncate">
                             {domain}
                           </span>
-                          <a
-                            href={link.sourceUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            onClick={(e) => e.stopPropagation()}
-                            className="text-text-muted hover:text-emerald-400 transition-colors flex-shrink-0"
-                            title="Open source URL in new tab"
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
+                          {sanitizeSafeHttpUrl(link.sourceUrl) && (
+                            <a
+                              href={sanitizeSafeHttpUrl(link.sourceUrl)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                              className="text-text-muted hover:text-emerald-400 transition-colors flex-shrink-0"
+                              title="Open source URL in new tab"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
                         </div>
                         <p
                           className="text-[11px] font-mono text-text-muted truncate mt-0.5"
@@ -224,16 +227,18 @@ export const BacklinkTable = ({
                       >
                         {link.targetUrl.replace(/^https?:\/\/[^/]+/, '') || '/'}
                       </span>
-                      <a
-                        href={link.targetUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                        className="text-text-muted hover:text-emerald-400 transition-colors flex-shrink-0"
-                        title="Open landing page in new tab"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
+                      {sanitizeSafeHttpUrl(link.targetUrl) && (
+                        <a
+                          href={sanitizeSafeHttpUrl(link.targetUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="text-text-muted hover:text-emerald-400 transition-colors flex-shrink-0"
+                          title="Open landing page in new tab"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
                     </div>
                   </td>
 

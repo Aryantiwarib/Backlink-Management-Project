@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import passport from 'passport';
 import User from '../models/User.js';
-import { createAuthToken } from '../utils/tokenHelper.js';
+import { createAuthToken, revokeAuthToken, revokeAllUserTokens } from '../utils/tokenHelper.js';
 import { issueCsrfToken, CSRF_COOKIE_NAME } from '../middleware/csrfMiddleware.js';
 import {
   ensureSessionOAuthBinding,
@@ -87,6 +87,9 @@ export const signup = async (req, res, next) => {
 
     // Automatically log in the user after successful registration
     req.login(newUser, (loginErr) => {
+      if (req.session) {
+        req.session.tokenVersion = newUser.tokenVersion ?? 0;
+      }
       const token = createAuthToken(newUser);
       if (loginErr) {
         console.error('Auto-login error after signup:', loginErr);
@@ -145,6 +148,18 @@ export const login = (req, res, next) => {
         return next(loginErr);
       }
 
+      if (user.isDisabled) {
+        return res.status(403).json({
+          success: false,
+          code: 'ACCOUNT_DISABLED',
+          message: 'This account has been disabled. Please contact support.'
+        });
+      }
+
+      if (req.session) {
+        req.session.tokenVersion = user.tokenVersion ?? 0;
+      }
+
       const safeUser = user.toSafeObject ? user.toSafeObject() : user;
       const token = createAuthToken(user);
       const csrfToken = issueCsrfToken(req, res);
@@ -165,7 +180,17 @@ export const login = (req, res, next) => {
  * Log out user and destroy session
  * POST /api/auth/logout
  */
-export const logout = (req, res, next) => {
+export const logout = async (req, res, next) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const bearerToken = authHeader.slice(7).trim();
+      if (bearerToken) {
+        await revokeAuthToken(bearerToken).catch(() => false);
+      }
+    }
+  } catch (_) {}
+
   req.logout((err) => {
     if (err) {
       console.error('req.logout error:', err);
@@ -193,6 +218,44 @@ export const logout = (req, res, next) => {
       });
     }
   });
+};
+
+/**
+ * Invalidate all active sessions and Bearer tokens for the authenticated user
+ * POST /api/auth/logout-all
+ */
+export const logoutAll = async (req, res, next) => {
+  try {
+    if (!req.user || !req.user._id) {
+      return res.status(401).json({ success: false, message: 'Unauthorized.' });
+    }
+    await revokeAllUserTokens(req.user._id);
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      await revokeAuthToken(authHeader.slice(7).trim()).catch(() => false);
+    }
+    req.logout(() => {
+      if (req.session) {
+        req.session.destroy(() => {
+          res.clearCookie('connect.sid', { path: '/' });
+          res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
+          return res.status(200).json({
+            success: true,
+            message: 'All sessions and tokens revoked.'
+          });
+        });
+      } else {
+        res.clearCookie('connect.sid', { path: '/' });
+        res.clearCookie(CSRF_COOKIE_NAME, { path: '/' });
+        return res.status(200).json({
+          success: true,
+          message: 'All sessions and tokens revoked.'
+        });
+      }
+    });
+  } catch (err) {
+    return next(err);
+  }
 };
 
 /**
@@ -363,6 +426,9 @@ export const handleGoogleCallback = async (req, res, next) => {
       }
 
       try {
+        if (req.session) {
+          req.session.tokenVersion = user.tokenVersion ?? 0;
+        }
         // Establish synchronized CSRF token for browser session
         issueCsrfToken(req, res);
 

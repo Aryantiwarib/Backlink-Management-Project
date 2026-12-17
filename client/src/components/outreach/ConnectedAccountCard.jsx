@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { sanitizeImageUrl } from '../../utils/urlSanitizer';
 import {
   Mail,
   CheckCircle2,
@@ -44,9 +45,9 @@ export const ConnectedAccountCard = ({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 relative z-10">
         <div className="flex items-start gap-4">
           <div className="relative">
-            {account?.metadata?.picture ? (
+            {sanitizeImageUrl(account?.metadata?.picture) ? (
               <img
-                src={account.metadata.picture}
+                src={sanitizeImageUrl(account.metadata.picture)}
                 alt="Google avatar"
                 className="w-12 h-12 rounded-2xl border border-white/[0.1] object-cover"
               />

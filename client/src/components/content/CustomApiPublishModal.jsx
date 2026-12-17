@@ -15,6 +15,7 @@ import {
 import { Modal } from '../common/Modal';
 import { customApiService } from '../../api/customApiService';
 import { articleService } from '../../api/articleService';
+import { sanitizeSafeHttpUrl, sanitizeImageUrl } from '../../utils/urlSanitizer';
 
 function createPublishIdempotencyKey() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -405,9 +406,9 @@ export const CustomApiPublishModal = ({
                   <RefreshCw className="w-3.5 h-3.5" />
                   Previously published (ID: {existingDestForSelectedConn.destinationArticleId})
                 </span>
-                {existingDestForSelectedConn.destinationUrl && (
+                {sanitizeSafeHttpUrl(existingDestForSelectedConn.destinationUrl) && (
                   <a
-                    href={existingDestForSelectedConn.destinationUrl}
+                    href={sanitizeSafeHttpUrl(existingDestForSelectedConn.destinationUrl)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-emerald-300 hover:underline"
@@ -513,9 +514,9 @@ export const CustomApiPublishModal = ({
           </div>
 
           <div className="p-3 rounded-xl bg-[#0B0D10]/60 border border-white/[0.06] flex items-center gap-3">
-            {featuredImageUrl ? (
+            {sanitizeImageUrl(featuredImageUrl) ? (
               <img
-                src={featuredImageUrl}
+                src={sanitizeImageUrl(featuredImageUrl)}
                 alt={title}
                 className="w-12 h-12 object-contain rounded-lg border border-white/10 bg-black/40 shrink-0"
               />
@@ -569,9 +570,9 @@ export const CustomApiPublishModal = ({
                     </span>
                     {h.httpStatusCode ? ` (HTTP ${h.httpStatusCode})` : ''}
                   </span>
-                  {h.destinationUrl && (
+                  {sanitizeSafeHttpUrl(h.destinationUrl) && (
                     <a
-                      href={h.destinationUrl}
+                      href={sanitizeSafeHttpUrl(h.destinationUrl)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-emerald-400 hover:underline shrink-0"

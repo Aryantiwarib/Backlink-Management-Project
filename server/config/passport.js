@@ -33,6 +33,12 @@ export const configurePassport = () => {
             });
           }
 
+          if (user.isDisabled) {
+            return done(null, false, {
+              message: 'This account has been disabled. Please contact support.'
+            });
+          }
+
           const isMatch = await user.comparePassword(password);
           if (!isMatch) {
             return done(null, false, { message: 'Invalid email or password' });
@@ -92,6 +98,9 @@ export const configurePassport = () => {
             let user = await User.findOne({ googleId });
 
             if (user) {
+              if (user.isDisabled) {
+                return done(new Error('This account has been disabled. Please contact support.'), null);
+              }
               // Existing Google-linked user
               let modified = false;
               if (avatar && !user.avatar) {
@@ -112,6 +121,9 @@ export const configurePassport = () => {
             user = await User.findOne({ email });
 
             if (user) {
+              if (user.isDisabled) {
+                return done(new Error('This account has been disabled. Please contact support.'), null);
+              }
               // Safety check: Never overwrite an existing different Google account
               if (user.googleId && user.googleId !== googleId) {
                 return done(
@@ -167,7 +179,7 @@ export const configurePassport = () => {
   passport.deserializeUser(async (id, done) => {
     try {
       const user = await User.findById(id).select('-password');
-      if (!user) {
+      if (!user || user.isDisabled) {
         return done(null, false);
       }
       done(null, user);

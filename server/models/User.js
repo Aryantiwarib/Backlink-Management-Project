@@ -46,6 +46,19 @@ const userSchema = new mongoose.Schema(
       type: String,
       enum: ['user', 'admin'],
       default: 'user'
+    },
+    isDisabled: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    disabledAt: {
+      type: Date,
+      default: null
+    },
+    tokenVersion: {
+      type: Number,
+      default: 0
     }
   },
   {
@@ -70,6 +83,7 @@ userSchema.methods.toSafeObject = function () {
     providers: this.providers || ['local'],
     hasPassword: !!this.password,
     role: this.role || 'user',
+    isDisabled: Boolean(this.isDisabled),
     createdAt: this.createdAt,
     updatedAt: this.updatedAt
   };
@@ -81,6 +95,7 @@ userSchema.set('toJSON', {
     ret.id = ret._id.toString();
     ret.hasPassword = !!ret.password;
     delete ret.password;
+    delete ret.tokenVersion;
     delete ret.__v;
     return ret;
   }

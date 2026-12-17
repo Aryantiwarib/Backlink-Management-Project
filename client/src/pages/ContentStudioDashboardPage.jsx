@@ -19,6 +19,7 @@ import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/common/Modal';
 import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
 import { ArticlePreviewOverlayModal } from '../components/content/ArticlePreviewOverlayModal';
+import { sanitizeSafeHttpUrl } from '../utils/urlSanitizer';
 
 const STATUS_BADGE_MAP = {
   draft: 'bg-white/[0.06] text-text-secondary border-white/10',
@@ -303,26 +304,40 @@ export const ContentStudioDashboardPage = () => {
                         <p className="text-[10px] text-rose-400 mt-1">Generation failed</p>
                       )}
                       {art.wordpressPublishing?.postId && (
-                        <a
-                          href={art.wordpressPublishing.publishedUrl || '#'}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="block text-[10px] text-emerald-400 hover:underline mt-1"
-                        >
-                          WP #{art.wordpressPublishing.postId} ·{' '}
-                          {art.wordpressPublishing.wpStatus === 'publish' ? 'Published' : 'Draft'}
-                        </a>
+                        sanitizeSafeHttpUrl(art.wordpressPublishing.publishedUrl) ? (
+                          <a
+                            href={sanitizeSafeHttpUrl(art.wordpressPublishing.publishedUrl)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="block text-[10px] text-emerald-400 hover:underline mt-1"
+                          >
+                            WP #{art.wordpressPublishing.postId} ·{' '}
+                            {art.wordpressPublishing.wpStatus === 'publish' ? 'Published' : 'Draft'}
+                          </a>
+                        ) : (
+                          <span className="block text-[10px] text-emerald-400 mt-1">
+                            WP #{art.wordpressPublishing.postId} ·{' '}
+                            {art.wordpressPublishing.wpStatus === 'publish' ? 'Published' : 'Draft'}
+                          </span>
+                        )
                       )}
                       {art.customApiPublishing?.destinationArticleId && (
-                        <a
-                          href={art.customApiPublishing.destinationUrl || '#'}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="block text-[10px] text-emerald-400 hover:underline mt-1"
-                        >
-                          API #{art.customApiPublishing.destinationArticleId} ·{' '}
-                          {art.customApiPublishing.publishStatus === 'publish' ? 'Published' : 'Draft'}
-                        </a>
+                        sanitizeSafeHttpUrl(art.customApiPublishing.destinationUrl) ? (
+                          <a
+                            href={sanitizeSafeHttpUrl(art.customApiPublishing.destinationUrl)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="block text-[10px] text-emerald-400 hover:underline mt-1"
+                          >
+                            API #{art.customApiPublishing.destinationArticleId} ·{' '}
+                            {art.customApiPublishing.publishStatus === 'publish' ? 'Published' : 'Draft'}
+                          </a>
+                        ) : (
+                          <span className="block text-[10px] text-emerald-400 mt-1">
+                            API #{art.customApiPublishing.destinationArticleId} ·{' '}
+                            {art.customApiPublishing.publishStatus === 'publish' ? 'Published' : 'Draft'}
+                          </span>
+                        )
                       )}
                     </td>
                     <td className="py-3.5 px-4 text-right font-mono text-text-primary">

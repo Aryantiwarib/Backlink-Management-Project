@@ -2,11 +2,11 @@ import mongoose from 'mongoose';
 import Backlink, { extractDomainFromUrl } from '../models/Backlink.js';
 import SeoSnapshot from '../models/SeoSnapshot.js';
 import { usageService } from './usageService.js';
-
-// Regex escape helper
-function escapeRegex(text) {
-  return text.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
-}
+import {
+  buildSafeSearchRegex,
+  sanitizeStringFilter,
+  resolveAllowlistedSort
+} from '../utils/querySanitizer.js';
 
 const ALLOWED_SORT_FIELDS = [
   'fetchedAt',
@@ -412,23 +412,26 @@ export class BacklinkStorageService {
     };
 
     // Link Type Filter (dofollow, nofollow, unknown)
-    if (linkType && linkType !== 'all') {
-      query.linkType = linkType.toLowerCase();
+    const cleanLinkType = sanitizeStringFilter(linkType);
+    if (cleanLinkType) {
+      query.linkType = cleanLinkType.toLowerCase();
     }
 
     // Status Filter (active, lost, broken)
-    if (status && status !== 'all') {
-      query.status = status.toLowerCase();
+    const cleanStatus = sanitizeStringFilter(status);
+    if (cleanStatus) {
+      query.status = cleanStatus.toLowerCase();
     }
 
     // Provider Filter (moz, dataforseo, manual)
-    if (provider && provider !== 'all') {
-      query.provider = provider.toLowerCase();
+    const cleanProvider = sanitizeStringFilter(provider);
+    if (cleanProvider) {
+      query.provider = cleanProvider.toLowerCase();
     }
 
     // Specific Source Domain Filter
-    if (sourceDomain && sourceDomain.trim()) {
-      const domainRegex = new RegExp(escapeRegex(sourceDomain.trim()), 'i');
+    const domainRegex = buildSafeSearchRegex(sourceDomain);
+    if (domainRegex) {
       query.$or = [
         { sourceDomain: domainRegex },
         { sourceUrl: domainRegex }
@@ -436,18 +439,19 @@ export class BacklinkStorageService {
     }
 
     // Specific Target Page Filter
-    if (targetUrl && targetUrl.trim()) {
-      query.targetUrl = new RegExp(escapeRegex(targetUrl.trim()), 'i');
+    const targetRegex = buildSafeSearchRegex(targetUrl);
+    if (targetRegex) {
+      query.targetUrl = targetRegex;
     }
 
     // Free text search (partial, case-insensitive across 4 key fields)
-    if (search && search.trim()) {
-      const regex = new RegExp(escapeRegex(search.trim()), 'i');
+    const searchRegex = buildSafeSearchRegex(search);
+    if (searchRegex) {
       const searchConditions = [
-        { anchorText: regex },
-        { sourceUrl: regex },
-        { sourceDomain: regex },
-        { targetUrl: regex }
+        { anchorText: searchRegex },
+        { sourceUrl: searchRegex },
+        { sourceDomain: searchRegex },
+        { targetUrl: searchRegex }
       ];
 
       if (query.$or) {
@@ -459,8 +463,12 @@ export class BacklinkStorageService {
     }
 
     // Validate Sort Field and Direction
-    const validSortField = ALLOWED_SORT_FIELDS.includes(sortBy) ? sortBy : 'fetchedAt';
-    const sortDir = String(sortOrder).toLowerCase() === 'asc' ? 1 : -1;
+    const { sortField: validSortField, sortDirection: sortDir } = resolveAllowlistedSort(
+      sortBy,
+      sortOrder,
+      ALLOWED_SORT_FIELDS,
+      'fetchedAt'
+    );
     const sort = { [validSortField]: sortDir, _id: sortDir };
 
     const [total, records] = await Promise.all([

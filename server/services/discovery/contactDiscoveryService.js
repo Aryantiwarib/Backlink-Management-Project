@@ -89,9 +89,9 @@ const DUMMY_PREFIXES = [
 
 const FILE_EXT_REGEX = /\.(png|jpg|jpeg|gif|webp|svg|css|js|ico|woff|woff2|ttf|eot|mp4|pdf)$/i;
 
-// Email extraction regex
-const EMAIL_REGEX = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,10}\b/g;
-const MAILTO_REGEX = /mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,10})/gi;
+// Email extraction regex (bounded domain labels to prevent catastrophic backtracking / ReDoS)
+const EMAIL_REGEX = /\b[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,10}\b/g;
+const MAILTO_REGEX = /mailto:([A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,10})/gi;
 
 // Subpaths to check for contact information
 const CONTACT_SUBPATHS = [

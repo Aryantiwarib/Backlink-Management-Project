@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { ArrowRight, Search, ExternalLink, Link2, Wrench } from 'lucide-react';
 import { useDashboard } from '../../context/DashboardContext';
 import { TableSkeleton } from '../common/SkeletonLoader';
+import { sanitizeSafeHttpUrl } from '../../utils/urlSanitizer';
 
 /**
  * Domain Initial Avatar with deterministic palette
@@ -129,14 +130,16 @@ export const RecentBacklinksTable = () => {
                       <div>
                         <div className="font-semibold text-text-primary hover:text-emerald-400 transition-colors flex items-center gap-1">
                           <span>{item.domain}</span>
-                          <a
-                            href={item.sourceUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-block"
-                          >
-                            <ExternalLink className="w-3 h-3 text-text-muted opacity-0 group-hover:opacity-100 transition-opacity" />
-                          </a>
+                          {sanitizeSafeHttpUrl(item.sourceUrl) && (
+                            <a
+                              href={sanitizeSafeHttpUrl(item.sourceUrl)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-block"
+                            >
+                              <ExternalLink className="w-3 h-3 text-text-muted opacity-0 group-hover:opacity-100 transition-opacity" />
+                            </a>
+                          )}
                         </div>
                         <span className="text-[10px] text-text-muted font-mono">{item.provider || 'moz'}</span>
                       </div>
@@ -145,15 +148,19 @@ export const RecentBacklinksTable = () => {
 
                   {/* Source Page Path */}
                   <td className="py-3.5 px-4 font-mono text-text-secondary text-[11px] max-w-[200px] truncate">
-                    <a
-                      href={item.sourceUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-text-primary hover:underline transition-colors"
-                      title={item.sourceUrl}
-                    >
-                      {item.sourcePath}
-                    </a>
+                    {sanitizeSafeHttpUrl(item.sourceUrl) ? (
+                      <a
+                        href={sanitizeSafeHttpUrl(item.sourceUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="hover:text-text-primary hover:underline transition-colors"
+                        title={item.sourceUrl}
+                      >
+                        {item.sourcePath}
+                      </a>
+                    ) : (
+                      <span title={item.sourceUrl}>{item.sourcePath}</span>
+                    )}
                   </td>
 
                   {/* Anchor Text */}

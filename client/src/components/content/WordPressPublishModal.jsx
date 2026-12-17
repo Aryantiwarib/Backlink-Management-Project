@@ -16,6 +16,7 @@ import {
 import { Modal } from '../common/Modal';
 import { wordpressService } from '../../api/wordpressService';
 import { articleService } from '../../api/articleService';
+import { sanitizeSafeHttpUrl, sanitizeImageUrl } from '../../utils/urlSanitizer';
 
 function createPublishIdempotencyKey() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -391,9 +392,9 @@ export const WordPressPublishModal = ({
                   <RefreshCw className="w-3.5 h-3.5" />
                   Already linked to WordPress Post #{existingPostForSelectedSite.postId}
                 </span>
-                {existingPostForSelectedSite.publishedUrl && (
+                {sanitizeSafeHttpUrl(existingPostForSelectedSite.publishedUrl) && (
                   <a
-                    href={existingPostForSelectedSite.publishedUrl}
+                    href={sanitizeSafeHttpUrl(existingPostForSelectedSite.publishedUrl)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-emerald-300 hover:underline"
@@ -494,9 +495,9 @@ export const WordPressPublishModal = ({
           {/* Featured Image Preview & Selection (0 extra credits) */}
           <div className="p-3.5 rounded-xl bg-[#0B0D10]/60 border border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              {hasFeaturedImage ? (
+              {hasFeaturedImage && sanitizeImageUrl(article.featuredImage.imageUrl) ? (
                 <img
-                  src={article.featuredImage.imageUrl}
+                  src={sanitizeImageUrl(article.featuredImage.imageUrl)}
                   alt={article.featuredImage.altText || title}
                   className="w-16 h-16 object-contain rounded-lg border border-white/10 bg-black/40 shrink-0"
                 />
@@ -548,9 +549,9 @@ export const WordPressPublishModal = ({
                     : `Published to WordPress (Post #${publishSuccess.postId})`}{' '}
                   ({publishSuccess.wpStatus})
                 </span>
-                {publishSuccess.publishedUrl && (
+                {sanitizeSafeHttpUrl(publishSuccess.publishedUrl) && (
                   <a
-                    href={publishSuccess.publishedUrl}
+                    href={sanitizeSafeHttpUrl(publishSuccess.publishedUrl)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500 text-black font-semibold text-[11px]"

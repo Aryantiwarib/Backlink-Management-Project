@@ -21,6 +21,7 @@ import {
   getPlanPricePaise
 } from '../config/plans.js';
 import { subscriptionService } from './subscriptionService.js';
+import { buildSafeSearchRegex, sanitizeStringFilter } from '../utils/querySanitizer.js';
 
 const TOKEN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const userRedemptionLocks = new Map();
@@ -465,23 +466,27 @@ export class DiscountTokenService {
     );
 
     const filter = {};
-    if (status && Object.values(TOKEN_STATUSES).includes(status)) {
-      filter.status = status;
+    const cleanStatus = sanitizeStringFilter(status);
+    if (cleanStatus && Object.values(TOKEN_STATUSES).includes(cleanStatus)) {
+      filter.status = cleanStatus;
     }
-    if (plan && PAID_PLAN_KEYS.includes(String(plan).toLowerCase())) {
-      filter.applicablePlans = String(plan).toLowerCase();
+    const cleanPlan = sanitizeStringFilter(plan);
+    if (cleanPlan && PAID_PLAN_KEYS.includes(cleanPlan.toLowerCase())) {
+      filter.applicablePlans = cleanPlan.toLowerCase();
     }
-    if (audience && Object.values(TOKEN_AUDIENCES).includes(audience)) {
-      filter.audience = audience;
+    const cleanAudience = sanitizeStringFilter(audience);
+    if (cleanAudience && Object.values(TOKEN_AUDIENCES).includes(cleanAudience)) {
+      filter.audience = cleanAudience;
     }
-    if (durationType && Object.values(TOKEN_DURATION_TYPES).includes(durationType)) {
-      filter.durationType = durationType;
+    const cleanDurationType = sanitizeStringFilter(durationType);
+    if (cleanDurationType && Object.values(TOKEN_DURATION_TYPES).includes(cleanDurationType)) {
+      filter.durationType = cleanDurationType;
     }
-    if (typeof search === 'string' && search.trim()) {
-      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const searchRegex = buildSafeSearchRegex(search);
+    if (searchRegex) {
       filter.$or = [
-        { token: new RegExp(escaped, 'i') },
-        { name: new RegExp(escaped, 'i') }
+        { token: searchRegex },
+        { name: searchRegex }
       ];
     }
 
@@ -516,9 +521,8 @@ export class DiscountTokenService {
    */
   async searchUsersForTargeting(query = '') {
     const filter = {};
-    if (typeof query === 'string' && query.trim()) {
-      const escaped = query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(escaped, 'i');
+    const regex = buildSafeSearchRegex(query);
+    if (regex) {
       filter.$or = [{ email: regex }, { name: regex }];
     }
     const users = await User.find(filter, '_id name email role')

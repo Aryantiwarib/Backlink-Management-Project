@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { sanitizeSafeHttpUrl } from '../utils/urlSanitizer';
 import {
   Wrench,
   Globe,
@@ -953,15 +954,19 @@ export const SeoToolsPage = () => {
                 backlinks.map((link) => (
                   <tr key={link.id || link._id} className="hover:bg-white/[0.02] transition-colors">
                     <td className="py-3.5 px-4 font-mono max-w-xs truncate">
-                      <a
-                        href={link.sourceUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-text-primary hover:text-emerald-400 flex items-center gap-1.5 group"
-                      >
-                        <span className="truncate">{link.sourceUrl}</span>
-                        <ExternalLink className="w-3 h-3 text-text-muted opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0" />
-                      </a>
+                      {sanitizeSafeHttpUrl(link.sourceUrl) ? (
+                        <a
+                          href={sanitizeSafeHttpUrl(link.sourceUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-text-primary hover:text-emerald-400 flex items-center gap-1.5 group"
+                        >
+                          <span className="truncate">{link.sourceUrl}</span>
+                          <ExternalLink className="w-3 h-3 text-text-muted opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0" />
+                        </a>
+                      ) : (
+                        <span className="text-text-muted truncate block">{link.sourceUrl}</span>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 font-mono max-w-xs truncate text-text-muted">
                       {link.targetUrl}

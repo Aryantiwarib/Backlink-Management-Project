@@ -17,6 +17,7 @@ import {
 import { razorpayService } from './razorpayService.js';
 import { imageCreditService } from './imageCreditService.js';
 import { logWebhookEvent } from '../utils/webhookLogger.js';
+import { buildSafeSearchRegex } from '../utils/querySanitizer.js';
 
 const userPurchaseLocks = new Map();
 const STALE_WEBHOOK_LOCK_MS = 60 * 1000;
@@ -733,21 +734,21 @@ export class ImageCreditPurchaseService {
       query.status = status.trim().toLowerCase();
     }
 
-    const cleanSearch = typeof search === 'string' ? search.trim() : '';
-    if (cleanSearch) {
+    const searchRegex = buildSafeSearchRegex(search);
+    if (searchRegex) {
       const matchedUsers = await User.find({
         $or: [
-          { email: { $regex: cleanSearch, $options: 'i' } },
-          { name: { $regex: cleanSearch, $options: 'i' } }
+          { email: searchRegex },
+          { name: searchRegex }
         ]
       })
         .select('_id')
         .lean();
       const matchedIds = matchedUsers.map((u) => u._id);
       query.$or = [
-        { razorpayOrderId: { $regex: cleanSearch, $options: 'i' } },
-        { razorpayPaymentId: { $regex: cleanSearch, $options: 'i' } },
-        { packageId: { $regex: cleanSearch, $options: 'i' } },
+        { razorpayOrderId: searchRegex },
+        { razorpayPaymentId: searchRegex },
+        { packageId: searchRegex },
         ...(matchedIds.length > 0 ? [{ userId: { $in: matchedIds } }] : [])
       ];
     }

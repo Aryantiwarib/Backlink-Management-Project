@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { sanitizeSafeHttpUrl } from '../../utils/urlSanitizer';
 import {
   ExternalLink,
   PlusCircle,
@@ -185,15 +186,19 @@ export const MonitoringEventsList = ({
                   <div className="flex items-center gap-1.5 text-text-primary font-medium truncate">
                     <Globe className="w-3.5 h-3.5 text-text-muted shrink-0" />
                     <span className="text-text-muted">Source:</span>
-                    <a
-                      href={evt.sourceUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-emerald-400 underline decoration-white/[0.2] hover:decoration-emerald-400 truncate flex items-center gap-1"
-                    >
-                      <span className="truncate">{evt.sourceUrl}</span>
-                      <ExternalLink className="w-3 h-3 shrink-0 opacity-60" />
-                    </a>
+                    {sanitizeSafeHttpUrl(evt.sourceUrl) ? (
+                      <a
+                        href={sanitizeSafeHttpUrl(evt.sourceUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="hover:text-emerald-400 underline decoration-white/[0.2] hover:decoration-emerald-400 truncate flex items-center gap-1"
+                      >
+                        <span className="truncate">{evt.sourceUrl}</span>
+                        <ExternalLink className="w-3 h-3 shrink-0 opacity-60" />
+                      </a>
+                    ) : (
+                      <span className="truncate text-text-secondary">{evt.sourceUrl}</span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1.5 text-text-muted truncate">

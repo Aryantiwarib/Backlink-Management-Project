@@ -1,9 +1,31 @@
 import React from 'react';
+import { sanitizeSafeHttpUrl } from '../../utils/urlSanitizer';
 
 function renderInlineTokens(text, keyPrefix) {
-  const parts = String(text || '').split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g);
+  const parts = String(text || '').split(/(\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g);
   return parts.map((part, idx) => {
     const key = `${keyPrefix}-${idx}`;
+    if (part.startsWith('[') && part.endsWith(')')) {
+      const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
+      if (linkMatch) {
+        const [, label, rawHref] = linkMatch;
+        const safeHref = sanitizeSafeHttpUrl(rawHref);
+        if (!safeHref) {
+          return <React.Fragment key={key}>{label}</React.Fragment>;
+        }
+        return (
+          <a
+            key={key}
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-slate-900 underline decoration-slate-400 hover:text-slate-700"
+          >
+            {label}
+          </a>
+        );
+      }
+    }
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return (
         <strong key={key} className="font-semibold text-slate-900">

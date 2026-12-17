@@ -1,5 +1,6 @@
 import React from 'react';
 import { useToast } from '../../context/ToastContext';
+import { sanitizeSafeHttpUrl } from '../../utils/urlSanitizer';
 import { CheckCircle2, AlertTriangle, AlertCircle, Info, X, ExternalLink } from 'lucide-react';
 
 export const ToastContainer = () => {
@@ -40,9 +41,9 @@ export const ToastContainer = () => {
               {toast.details && (
                 <div className="text-xs text-text-secondary mt-1 leading-relaxed">{toast.details}</div>
               )}
-              {toast.action?.href && (
+              {sanitizeSafeHttpUrl(toast.action?.href) && (
                 <a
-                  href={toast.action.href}
+                  href={sanitizeSafeHttpUrl(toast.action.href)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 mt-2 px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-semibold transition-colors"

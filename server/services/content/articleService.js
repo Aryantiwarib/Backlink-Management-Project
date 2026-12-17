@@ -17,6 +17,7 @@ import {
 import { imageCreditService } from '../imageCreditService.js';
 import { computeArticleWordCount, validateArticleQuality } from './articleQualityService.js';
 import { buildFeaturedImagePrompt, buildSectionImagePrompt } from './articleImagePromptService.js';
+import { buildSafeSearchRegex, sanitizeStringFilter } from '../../utils/querySanitizer.js';
 
 function createArticleError(message, code, status = 400, extra = {}) {
   const err = new Error(message);
@@ -463,14 +464,16 @@ export class ArticleService {
     await verifyOwnedWebsite(websiteId, userId);
 
     const query = { userId, websiteId };
-    if (filters.articleType && filters.articleType !== 'all') {
-      query.articleType = filters.articleType;
+    const cleanType = sanitizeStringFilter(filters.articleType, Object.values(ARTICLE_TYPES));
+    if (cleanType) {
+      query.articleType = cleanType;
     }
-    if (filters.status && filters.status !== 'all') {
-      query.status = filters.status;
+    const cleanStatus = sanitizeStringFilter(filters.status, Object.values(ARTICLE_STATUSES));
+    if (cleanStatus) {
+      query.status = cleanStatus;
     }
-    if (typeof filters.search === 'string' && filters.search.trim()) {
-      const rx = new RegExp(filters.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    const rx = buildSafeSearchRegex(filters.search);
+    if (rx) {
       query.$or = [{ title: rx }, { primaryKeyword: rx }];
     }
 

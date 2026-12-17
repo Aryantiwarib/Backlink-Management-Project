@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { X, ChevronLeft, ChevronRight } from 'lucide-react';
+import { sanitizeImageUrl } from '../../utils/urlSanitizer';
 
 export const ImageLightboxModal = ({
   isOpen,
@@ -99,12 +100,18 @@ export const ImageLightboxModal = ({
           </button>
         )}
 
-        <img
-          src={current.url}
-          alt={current.alt || current.title || 'Article image'}
-          onClick={(e) => e.stopPropagation()}
-          className="max-w-full max-h-[78vh] w-auto h-auto object-contain rounded-lg shadow-2xl select-none"
-        />
+        {sanitizeImageUrl(current.url) ? (
+          <img
+            src={sanitizeImageUrl(current.url)}
+            alt={current.alt || current.title || 'Article image'}
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-full max-h-[78vh] w-auto h-auto object-contain rounded-lg shadow-2xl select-none"
+          />
+        ) : (
+          <div className="px-4 py-3 rounded-lg bg-black/70 text-xs text-rose-300 border border-rose-500/30">
+            Blocked unsafe image URL.
+          </div>
+        )}
 
         {hasMultiple && (
           <button

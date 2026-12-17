@@ -7,11 +7,11 @@ import Website from '../models/Website.js';
 import { campaignDiscoveryService } from './discovery/campaignDiscoveryService.js';
 import { contactDiscoveryService } from './discovery/contactDiscoveryService.js';
 import { usageService } from './usageService.js';
-
-// Regex escape helper
-function escapeRegex(text) {
-  return text.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
-}
+import {
+  buildSafeSearchRegex,
+  sanitizeStringFilter,
+  resolveAllowlistedSort
+} from '../utils/querySanitizer.js';
 
 const ALLOWED_CAMPAIGN_SORT_FIELDS = [
   'createdAt',
@@ -220,31 +220,30 @@ export class CampaignService {
 
     // Status filtering:
     // Exclude 'archived' by default unless explicitly requested via status === 'archived'
-    if (status === 'archived') {
+    const cleanStatus = sanitizeStringFilter(status);
+    if (cleanStatus === 'archived') {
       query.status = 'archived';
-    } else if (status && status !== 'all') {
-      query.status = status;
+    } else if (cleanStatus) {
+      query.status = cleanStatus;
     } else {
       // Default view or status === 'all': exclude archived campaigns
       query.status = { $ne: 'archived' };
     }
 
     // Campaign Type filtering
-    if (campaignType && campaignType !== 'all') {
-      query.campaignType = campaignType;
+    const cleanCampaignType = sanitizeStringFilter(campaignType);
+    if (cleanCampaignType) {
+      query.campaignType = cleanCampaignType;
     }
 
     // Search query
-    if (search && typeof search === 'string' && search.trim()) {
-      const escaped = escapeRegex(search.trim());
-      const regex = new RegExp(escaped, 'i');
+    const regex = buildSafeSearchRegex(search);
+    if (regex) {
       query.$or = [{ name: regex }, { description: regex }, { objective: regex }];
     }
 
     // Sorting
-    const sortField = ALLOWED_CAMPAIGN_SORT_FIELDS.includes(sortBy) ? sortBy : 'createdAt';
-    const sortDirection = String(sortOrder).toLowerCase() === 'asc' ? 1 : -1;
-    const sort = { [sortField]: sortDirection };
+    const { sort } = resolveAllowlistedSort(sortBy, sortOrder, ALLOWED_CAMPAIGN_SORT_FIELDS, 'createdAt');
 
     const [total, campaigns] = await Promise.all([
       Campaign.countDocuments(query),
@@ -774,9 +773,8 @@ export class CampaignService {
     }
 
     // If searching, add search condition
-    if (search && search.trim()) {
-      const escaped = escapeRegex(search.trim());
-      const regex = new RegExp(escaped, 'i');
+    const regex = buildSafeSearchRegex(search);
+    if (regex) {
       prospectConditions.push({
         $or: [{ prospectDomain: regex }, { prospectUrl: regex }, { contactEmail: regex }, { notes: regex }]
       });
@@ -793,9 +791,7 @@ export class CampaignService {
       query.prospectId = { $in: pIds };
     }
 
-    const sortField = ALLOWED_ASSIGNMENT_SORT_FIELDS.includes(sortBy) ? sortBy : 'assignedAt';
-    const sortDirection = String(sortOrder).toLowerCase() === 'asc' ? 1 : -1;
-    const sort = { [sortField]: sortDirection };
+    const { sort } = resolveAllowlistedSort(sortBy, sortOrder, ALLOWED_ASSIGNMENT_SORT_FIELDS, 'assignedAt');
 
     // Also calculate contact summary stats for campaign tabs
     const [total, assignments, allAssignmentsForStats] = await Promise.all([

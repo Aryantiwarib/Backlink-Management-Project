@@ -23,6 +23,7 @@ import { useWebsite } from '../context/WebsiteContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/common/Modal';
 import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
+import { sanitizeSafeHttpUrl, sanitizeImageUrl } from '../utils/urlSanitizer';
 import { ArticlePreviewOverlayModal } from '../components/content/ArticlePreviewOverlayModal';
 import { ArticleExportDropdown } from '../components/content/ArticleExportDropdown';
 import { ArticleQualityPanel } from '../components/content/ArticleQualityPanel';
@@ -741,9 +742,9 @@ export const ArticleEditorPage = () => {
                     ).toLocaleString()}
                   </span>
                 )}
-                {article.wordpressPublishing.publishedUrl && (
+                {sanitizeSafeHttpUrl(article.wordpressPublishing.publishedUrl) && (
                   <a
-                    href={article.wordpressPublishing.publishedUrl}
+                    href={sanitizeSafeHttpUrl(article.wordpressPublishing.publishedUrl)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-emerald-400 hover:underline font-medium"
@@ -779,9 +780,9 @@ export const ArticleEditorPage = () => {
                     ).toLocaleString()}
                   </span>
                 )}
-                {article.customApiPublishing.destinationUrl && (
+                {sanitizeSafeHttpUrl(article.customApiPublishing.destinationUrl) && (
                   <a
-                    href={article.customApiPublishing.destinationUrl}
+                    href={sanitizeSafeHttpUrl(article.customApiPublishing.destinationUrl)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-emerald-400 hover:underline font-medium"
@@ -962,10 +963,10 @@ export const ArticleEditorPage = () => {
               </div>
             </div>
 
-            {featuredImage?.imageUrl && (
+            {sanitizeImageUrl(featuredImage?.imageUrl) && (
               <div className="surface-elevated p-4 rounded-xl border border-white/10 flex flex-col sm:flex-row sm:items-center gap-4">
                 <img
-                  src={featuredImage.imageUrl}
+                  src={sanitizeImageUrl(featuredImage.imageUrl)}
                   alt={featuredImage.altText || title}
                   className="w-32 h-20 object-cover rounded-lg border border-white/10 shrink-0"
                 />
@@ -1088,10 +1089,10 @@ export const ArticleEditorPage = () => {
                   />
                 </div>
 
-                {sec.imageUrl && (
+                {sanitizeImageUrl(sec.imageUrl) && (
                   <div className="surface-elevated p-3 rounded-lg border border-white/10 flex flex-col sm:flex-row sm:items-center gap-3">
                     <img
-                      src={sec.imageUrl}
+                      src={sanitizeImageUrl(sec.imageUrl)}
                       alt={sec.imageAltText || sec.heading}
                       className="w-24 h-16 object-cover rounded border border-white/10 shrink-0"
                     />
@@ -1373,11 +1374,11 @@ export const ArticleEditorPage = () => {
                 </div>
               </label>
 
-              {featuredImage?.imageUrl && (
+              {sanitizeSafeHttpUrl(featuredImage?.imageUrl) && (
                 <a
-                  href={featuredImage.imageUrl}
+                  href={sanitizeSafeHttpUrl(featuredImage.imageUrl)}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-xs text-emerald-400 hover:underline"
                 >
                   Open Stored Image <ExternalLink className="w-3 h-3" />
@@ -1385,9 +1386,9 @@ export const ArticleEditorPage = () => {
               )}
             </div>
 
-            {featuredImage?.imageUrl && (
+            {sanitizeImageUrl(featuredImage?.imageUrl) && (
               <img
-                src={featuredImage.imageUrl}
+                src={sanitizeImageUrl(featuredImage.imageUrl)}
                 alt={featuredImage.altText || title}
                 className="w-full max-w-md h-48 object-cover rounded-lg border border-white/10"
               />
@@ -1449,9 +1450,9 @@ export const ArticleEditorPage = () => {
                         </div>
                       </label>
 
-                      {sec.imageUrl && (
+                      {sanitizeImageUrl(sec.imageUrl) && (
                         <img
-                          src={sec.imageUrl}
+                          src={sanitizeImageUrl(sec.imageUrl)}
                           alt={sec.imageAltText || sec.heading}
                           className="w-24 h-16 object-cover rounded border border-white/10"
                         />

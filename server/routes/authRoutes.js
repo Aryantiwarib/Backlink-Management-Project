@@ -3,6 +3,7 @@ import {
   signup,
   login,
   logout,
+  logoutAll,
   getMe,
   getStatus,
   getCsrfToken,
@@ -20,6 +21,7 @@ const router = express.Router();
 router.post('/signup', authLimiter, signup);
 router.post('/login', authLimiter, login);
 router.post('/logout', logout);
+router.post('/logout-all', ensureAuthenticated, logoutAll);
 router.post('/set-password', authLimiter, ensureAuthenticated, setPassword);
 
 // Session, CSRF & Profile Inspection

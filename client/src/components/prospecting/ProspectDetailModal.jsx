@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { sanitizeExternalSiteUrl } from '../../utils/urlSanitizer';
 import {
   X,
   ExternalLink,
@@ -89,14 +90,16 @@ export const ProspectDetailModal = ({
             <div>
               <h3 className="text-base font-bold text-text-primary flex items-center gap-2">
                 <span>{prospect.prospectDomain}</span>
-                <a
-                  href={prospect.prospectUrl || `https://${prospect.prospectDomain}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-text-muted hover:text-emerald-400 transition-colors"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
+                {sanitizeExternalSiteUrl(prospect.prospectUrl || prospect.prospectDomain) && (
+                  <a
+                    href={sanitizeExternalSiteUrl(prospect.prospectUrl || prospect.prospectDomain)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-text-muted hover:text-emerald-400 transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
               </h3>
               <p className="text-xs text-text-muted mt-0.5 truncate max-w-md">
                 {prospect.prospectUrl}

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { sanitizeExternalSiteUrl } from '../../utils/urlSanitizer';
 import {
   ExternalLink,
   Search,
@@ -364,15 +365,21 @@ export const SavedProspectsTable = ({
                           >
                             {prospect.prospectDomain}
                           </button>
-                          <a
-                            href={prospect.prospectUrl || `https://${prospect.prospectDomain}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-[11px] text-text-muted hover:text-text-secondary truncate flex items-center gap-1"
-                          >
-                            <span className="truncate">{prospect.prospectUrl}</span>
-                            <ExternalLink className="w-2.5 h-2.5 opacity-60 shrink-0" />
-                          </a>
+                          {sanitizeExternalSiteUrl(prospect.prospectUrl || prospect.prospectDomain) ? (
+                            <a
+                              href={sanitizeExternalSiteUrl(prospect.prospectUrl || prospect.prospectDomain)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[11px] text-text-muted hover:text-text-secondary truncate flex items-center gap-1"
+                            >
+                              <span className="truncate">{prospect.prospectUrl}</span>
+                              <ExternalLink className="w-2.5 h-2.5 opacity-60 shrink-0" />
+                            </a>
+                          ) : (
+                            <span className="text-[11px] text-text-muted truncate block">
+                              {prospect.prospectUrl}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </td>

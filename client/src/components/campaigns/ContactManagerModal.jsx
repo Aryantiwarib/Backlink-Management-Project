@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { sanitizeSafeHttpUrl } from '../../utils/urlSanitizer';
 import {
   X,
   Mail,
@@ -170,9 +171,9 @@ export const ContactManagerModal = ({
                         </p>
                       )}
 
-                      {c.sourceUrl && (
+                      {sanitizeSafeHttpUrl(c.sourceUrl) && (
                         <a
-                          href={c.sourceUrl}
+                          href={sanitizeSafeHttpUrl(c.sourceUrl)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-[10px] text-text-muted hover:text-emerald-400 inline-flex items-center gap-1 truncate max-w-sm"

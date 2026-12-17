@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { sanitizeExternalSiteUrl } from '../../utils/urlSanitizer';
 import {
   ExternalLink,
   Plus,
@@ -186,15 +187,19 @@ export const DiscoveredProspectsTable = ({
                     <div className="flex items-center gap-2">
                       <Globe className="w-3.5 h-3.5 text-text-muted shrink-0" />
                       <div className="truncate max-w-xs">
-                        <a
-                          href={prospect.prospectUrl || `https://${prospect.prospectDomain}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="font-medium text-text-primary hover:text-emerald-400 transition-colors inline-flex items-center gap-1"
-                        >
-                          <span>{prospect.prospectDomain}</span>
-                          <ExternalLink className="w-3 h-3 text-text-muted opacity-60" />
-                        </a>
+                        {sanitizeExternalSiteUrl(prospect.prospectUrl || prospect.prospectDomain) ? (
+                          <a
+                            href={sanitizeExternalSiteUrl(prospect.prospectUrl || prospect.prospectDomain)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-medium text-text-primary hover:text-emerald-400 transition-colors inline-flex items-center gap-1"
+                          >
+                            <span>{prospect.prospectDomain}</span>
+                            <ExternalLink className="w-3 h-3 text-text-muted opacity-60" />
+                          </a>
+                        ) : (
+                          <span className="font-medium text-text-primary">{prospect.prospectDomain}</span>
+                        )}
                         {prospect.sampleAnchorText && (
                           <div className="text-[11px] text-text-muted truncate mt-0.5 italic">
                             "{prospect.sampleAnchorText}"

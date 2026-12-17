@@ -2,11 +2,12 @@ import mongoose from 'mongoose';
 import Prospect, { normalizeDomain } from '../../models/Prospect.js';
 import { calculateOpportunityScore } from './opportunityScorer.js';
 import { usageService } from '../usageService.js';
-
-// Regex escape helper for safe searches
-function escapeRegex(text) {
-  return text.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
-}
+import {
+  buildSafeSearchRegex,
+  sanitizeStringFilter,
+  sanitizeFiniteNumberFilter,
+  resolveAllowlistedSort
+} from '../../utils/querySanitizer.js';
 
 const ALLOWED_SORT_FIELDS = [
   'createdAt',
@@ -185,9 +186,8 @@ export class ProspectService {
     };
 
     // Text search on prospectDomain, prospectUrl, notes, discoveryKeyword
-    if (search && typeof search === 'string' && search.trim()) {
-      const escaped = escapeRegex(search.trim());
-      const regex = new RegExp(escaped, 'i');
+    const regex = buildSafeSearchRegex(search);
+    if (regex) {
       query.$or = [
         { prospectDomain: regex },
         { prospectUrl: regex },
@@ -197,36 +197,38 @@ export class ProspectService {
       ];
     }
 
-    // Status filter
-    if (status && status !== 'all') {
-      query.status = status;
+    // Status & Source filters
+    const cleanStatus = sanitizeStringFilter(status);
+    if (cleanStatus) {
+      query.status = cleanStatus;
     }
-
-    // Source filter
-    if (source && source !== 'all') {
-      query.source = source;
+    const cleanSource = sanitizeStringFilter(source);
+    if (cleanSource) {
+      query.source = cleanSource;
     }
 
     // Domain Authority range filter
-    if (minDA !== undefined && minDA !== '' && minDA !== null) {
-      query.domainAuthority = { ...query.domainAuthority, $gte: Number(minDA) };
+    const minDaNum = sanitizeFiniteNumberFilter(minDA);
+    const maxDaNum = sanitizeFiniteNumberFilter(maxDA);
+    if (minDaNum !== null) {
+      query.domainAuthority = { ...query.domainAuthority, $gte: minDaNum };
     }
-    if (maxDA !== undefined && maxDA !== '' && maxDA !== null) {
-      query.domainAuthority = { ...query.domainAuthority, $lte: Number(maxDA) };
+    if (maxDaNum !== null) {
+      query.domainAuthority = { ...query.domainAuthority, $lte: maxDaNum };
     }
 
     // Opportunity score range filter
-    if (minScore !== undefined && minScore !== '' && minScore !== null) {
-      query.opportunityScore = { ...query.opportunityScore, $gte: Number(minScore) };
+    const minScoreNum = sanitizeFiniteNumberFilter(minScore);
+    const maxScoreNum = sanitizeFiniteNumberFilter(maxScore);
+    if (minScoreNum !== null) {
+      query.opportunityScore = { ...query.opportunityScore, $gte: minScoreNum };
     }
-    if (maxScore !== undefined && maxScore !== '' && maxScore !== null) {
-      query.opportunityScore = { ...query.opportunityScore, $lte: Number(maxScore) };
+    if (maxScoreNum !== null) {
+      query.opportunityScore = { ...query.opportunityScore, $lte: maxScoreNum };
     }
 
     // Sorting
-    const sortField = ALLOWED_SORT_FIELDS.includes(sortBy) ? sortBy : 'createdAt';
-    const sortDirection = String(sortOrder).toLowerCase() === 'asc' ? 1 : -1;
-    const sort = { [sortField]: sortDirection };
+    const { sort } = resolveAllowlistedSort(sortBy, sortOrder, ALLOWED_SORT_FIELDS, 'createdAt');
 
     const [total, prospects] = await Promise.all([
       Prospect.countDocuments(query),
@@ -495,13 +497,14 @@ export class ProspectService {
    */
   async exportCsv({ userId, websiteId, search, status, source }) {
     const query = { userId, websiteId };
-    if (search && typeof search === 'string' && search.trim()) {
-      const escaped = escapeRegex(search.trim());
-      const regex = new RegExp(escaped, 'i');
+    const regex = buildSafeSearchRegex(search);
+    if (regex) {
       query.$or = [{ prospectDomain: regex }, { prospectUrl: regex }, { notes: regex }];
     }
-    if (status && status !== 'all') query.status = status;
-    if (source && source !== 'all') query.source = source;
+    const cleanStatus = sanitizeStringFilter(status);
+    if (cleanStatus) query.status = cleanStatus;
+    const cleanSource = sanitizeStringFilter(source);
+    if (cleanSource) query.source = cleanSource;
 
     const prospects = await Prospect.find(query).sort({ opportunityScore: -1, createdAt: -1 }).limit(1000);
 

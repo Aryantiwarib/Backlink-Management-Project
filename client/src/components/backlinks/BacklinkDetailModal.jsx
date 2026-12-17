@@ -14,6 +14,7 @@ import {
   Database
 } from 'lucide-react';
 import { useToast } from '../../context/ToastContext';
+import { sanitizeSafeHttpUrl } from '../../utils/urlSanitizer';
 
 export const BacklinkDetailModal = ({ backlink, isOpen, onClose }) => {
   const { addToast } = useToast();
@@ -105,15 +106,17 @@ export const BacklinkDetailModal = ({ backlink, isOpen, onClose }) => {
                     )}
                     <span>Copy</span>
                   </button>
-                  <a
-                    href={backlink.sourceUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center gap-1 hover:text-emerald-400 transition-colors text-[11px]"
-                  >
-                    <ExternalLink className="w-3 h-3" />
-                    <span>Open</span>
-                  </a>
+                  {sanitizeSafeHttpUrl(backlink.sourceUrl) && (
+                    <a
+                      href={sanitizeSafeHttpUrl(backlink.sourceUrl)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-1 hover:text-emerald-400 transition-colors text-[11px]"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Open</span>
+                    </a>
+                  )}
                 </div>
               </div>
               <p className="font-mono text-xs text-text-primary break-all select-all leading-relaxed">
@@ -140,15 +143,17 @@ export const BacklinkDetailModal = ({ backlink, isOpen, onClose }) => {
                     )}
                     <span>Copy</span>
                   </button>
-                  <a
-                    href={backlink.targetUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center gap-1 hover:text-emerald-400 transition-colors text-[11px]"
-                  >
-                    <ExternalLink className="w-3 h-3" />
-                    <span>Open</span>
-                  </a>
+                  {sanitizeSafeHttpUrl(backlink.targetUrl) && (
+                    <a
+                      href={sanitizeSafeHttpUrl(backlink.targetUrl)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-1 hover:text-emerald-400 transition-colors text-[11px]"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Open</span>
+                    </a>
+                  )}
                 </div>
               </div>
               <p className="font-mono text-xs text-text-primary break-all select-all leading-relaxed">

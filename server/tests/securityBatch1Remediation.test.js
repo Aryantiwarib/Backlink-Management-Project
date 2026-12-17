@@ -261,11 +261,13 @@ describe('Security Remediation Batch 1: Google-Only Account Takeover, CORS & CSR
       const prevNodeEnv = process.env.NODE_ENV;
       const prevClientUrl = process.env.CLIENT_URL;
       const prevAllowed = process.env.ALLOWED_ORIGINS;
+      const prevCorsAllowed = process.env.CORS_ALLOWED_ORIGINS;
 
       try {
         process.env.NODE_ENV = 'production';
         process.env.CLIENT_URL = 'https://app.linkora.example';
         process.env.ALLOWED_ORIGINS = 'https://preview.linkora.example';
+        delete process.env.CORS_ALLOWED_ORIGINS;
 
         const allowedProd = await request(app)
           .get('/api/health')
@@ -293,6 +295,8 @@ describe('Security Remediation Batch 1: Google-Only Account Takeover, CORS & CSR
         else process.env.CLIENT_URL = prevClientUrl;
         if (prevAllowed === undefined) delete process.env.ALLOWED_ORIGINS;
         else process.env.ALLOWED_ORIGINS = prevAllowed;
+        if (prevCorsAllowed === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+        else process.env.CORS_ALLOWED_ORIGINS = prevCorsAllowed;
       }
     });
   });

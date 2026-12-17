@@ -34,6 +34,7 @@ import { ensureAuthenticated, ensureAdmin } from './middleware/authMiddleware.js
 import { createCorsOptions } from './middleware/corsConfig.js';
 import { csrfProtection } from './middleware/csrfMiddleware.js';
 import { resolveSessionSecret, validateProductionSecrets } from './config/secrets.js';
+import { rejectNoSqlInjection } from './utils/querySanitizer.js';
 
 if (process.env.NODE_ENV === 'production') {
   validateProductionSecrets();
@@ -57,6 +58,7 @@ app.post(
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use('/api', rejectNoSqlInjection);
 
 // Express Session with MongoDB store
 const mongoSessionStore = MongoStore.create({

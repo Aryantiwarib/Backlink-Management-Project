@@ -11,6 +11,7 @@ import OutreachEmail from '../models/OutreachEmail.js';
 import ScheduledFollowUp from '../models/ScheduledFollowUp.js';
 import ConnectedEmailAccount from '../models/ConnectedEmailAccount.js';
 import { websiteMetricsService } from './websiteMetricsService.js';
+import { buildSafeSearchRegex } from '../utils/querySanitizer.js';
 
 /**
  * OpenAI Tool/Function Definitions for LINKORA SEO Assistant
@@ -430,8 +431,12 @@ async function executeGetCampaignDetails({ userId, campaignId, campaignName }) {
   let query = { userId };
   if (campaignId && mongoose.Types.ObjectId.isValid(campaignId)) {
     query._id = campaignId;
-  } else if (campaignName) {
-    query.name = new RegExp(campaignName.trim(), 'i');
+  } else if (typeof campaignName === 'string' && campaignName.trim()) {
+    const safeRegex = buildSafeSearchRegex(campaignName);
+    if (!safeRegex) {
+      return { success: false, message: 'Please provide a valid campaignName.' };
+    }
+    query.name = safeRegex;
   } else {
     return { success: false, message: 'Please provide either campaignId or campaignName.' };
   }

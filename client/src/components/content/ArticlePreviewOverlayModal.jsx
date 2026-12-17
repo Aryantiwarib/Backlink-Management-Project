@@ -14,6 +14,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { ImageLightboxModal } from './ImageLightboxModal';
 import { FormattedProse } from './FormattedProse';
+import { sanitizeImageUrl } from '../../utils/urlSanitizer';
 
 const EXIT_ANIMATION_MS = 230;
 
@@ -404,7 +405,7 @@ export const ArticlePreviewOverlayModal = ({
             </header>
 
             {/* Featured Image (100% Uncropped) */}
-            {preview.featuredImage?.imageUrl && (
+            {sanitizeImageUrl(preview.featuredImage?.imageUrl) && (
               <figure className="my-10 flex flex-col items-center space-y-3">
                 <button
                   type="button"
@@ -413,7 +414,7 @@ export const ArticlePreviewOverlayModal = ({
                   className="group relative inline-flex justify-center max-w-full rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-400"
                 >
                   <img
-                    src={preview.featuredImage.imageUrl}
+                    src={sanitizeImageUrl(preview.featuredImage.imageUrl)}
                     alt={preview.featuredImage.altText || preview.title}
                     className="block max-w-full w-auto h-auto max-h-[75vh] object-contain rounded-xl border border-slate-200 bg-slate-50 cursor-zoom-in transition-transform duration-200 group-hover:scale-[1.006]"
                   />
@@ -445,7 +446,7 @@ export const ArticlePreviewOverlayModal = ({
                     {sec.heading}
                   </h2>
 
-                  {sec.imageUrl && (
+                  {sanitizeImageUrl(sec.imageUrl) && (
                     <figure className="my-7 flex flex-col items-center space-y-2.5">
                       <button
                         type="button"
@@ -454,7 +455,7 @@ export const ArticlePreviewOverlayModal = ({
                         className="group relative inline-flex justify-center max-w-full rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-400"
                       >
                         <img
-                          src={sec.imageUrl}
+                          src={sanitizeImageUrl(sec.imageUrl)}
                           alt={sec.imageAltText || sec.heading}
                           className="block max-w-full w-auto h-auto max-h-[75vh] object-contain rounded-xl border border-slate-200 bg-slate-50 cursor-zoom-in transition-transform duration-200 group-hover:scale-[1.006]"
                         />

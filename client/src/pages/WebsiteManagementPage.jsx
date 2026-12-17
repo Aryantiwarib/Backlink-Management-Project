@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { sanitizeExternalSiteUrl } from '../utils/urlSanitizer';
 import {
   Globe,
   Plus,
@@ -308,15 +309,21 @@ export const WebsiteManagementPage = () => {
                           </h3>
                         </div>
                         <div className="flex items-center gap-1.5 mt-0.5">
-                          <a
-                            href={site.url.startsWith('http') ? site.url : `https://${site.url}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="font-mono text-xs text-text-secondary hover:text-emerald-400 flex items-center gap-1 transition-colors"
-                          >
-                            <span>{site.domain}</span>
-                            <ExternalLink className="w-3 h-3 text-text-muted" />
-                          </a>
+                          {sanitizeExternalSiteUrl(site.url) ? (
+                            <a
+                              href={sanitizeExternalSiteUrl(site.url)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-mono text-xs text-text-secondary hover:text-emerald-400 flex items-center gap-1 transition-colors"
+                            >
+                              <span>{site.domain}</span>
+                              <ExternalLink className="w-3 h-3 text-text-muted" />
+                            </a>
+                          ) : (
+                            <span className="font-mono text-xs text-text-secondary">
+                              {site.domain}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>

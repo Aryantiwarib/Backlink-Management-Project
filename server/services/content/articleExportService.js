@@ -78,10 +78,18 @@ function escapeHtml(value) {
 }
 
 function sanitizePublicUrl(rawUrl) {
-  const clean = String(rawUrl || '').trim();
+  const clean = String(rawUrl || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
   if (!clean) return '';
-  if (/^https?:\/\/.+/i.test(clean) || /^\/(?!\/)/.test(clean)) {
-    return clean;
+  if (clean.startsWith('/')) {
+    return !clean.startsWith('//') && !clean.includes('\\') ? clean : '';
+  }
+  try {
+    const parsed = new URL(clean);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password) {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
   }
   return '';
 }
