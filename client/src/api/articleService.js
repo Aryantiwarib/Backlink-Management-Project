@@ -208,5 +208,71 @@ export const articleService = {
       body: JSON.stringify(payload)
     });
     return parseJsonResponse(res, 'Failed to publish article via Custom API');
+  },
+
+  async listWebsiteSchedules(websiteId, status = '') {
+    const query = status ? `?status=${encodeURIComponent(status)}` : '';
+    const res = await fetch(`${API_BASE}/articles/${websiteId}/schedules${query}`, {
+      method: 'GET',
+      headers: getAuthHeaders(),
+      credentials: 'include'
+    });
+    return parseJsonResponse(res, 'Failed to load scheduled publications');
+  },
+
+  async getArticleSchedules(websiteId, articleId) {
+    const res = await fetch(`${API_BASE}/articles/${websiteId}/${articleId}/schedules`, {
+      method: 'GET',
+      headers: getAuthHeaders(),
+      credentials: 'include'
+    });
+    return parseJsonResponse(res, 'Failed to load article schedule details');
+  },
+
+  async scheduleArticle(websiteId, articleId, payload) {
+    const res = await fetch(`${API_BASE}/articles/${websiteId}/${articleId}/schedule`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      credentials: 'include',
+      body: JSON.stringify(payload)
+    });
+    return parseJsonResponse(res, 'Failed to schedule article publication');
+  },
+
+  async updateSchedule(websiteId, articleId, scheduleId, payload) {
+    const res = await fetch(
+      `${API_BASE}/articles/${websiteId}/${articleId}/schedules/${scheduleId}`,
+      {
+        method: 'PATCH',
+        headers: getAuthHeaders(),
+        credentials: 'include',
+        body: JSON.stringify(payload)
+      }
+    );
+    return parseJsonResponse(res, 'Failed to update scheduled publication');
+  },
+
+  async cancelSchedule(websiteId, articleId, scheduleId) {
+    const res = await fetch(
+      `${API_BASE}/articles/${websiteId}/${articleId}/schedules/${scheduleId}/cancel`,
+      {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        credentials: 'include'
+      }
+    );
+    return parseJsonResponse(res, 'Failed to cancel scheduled publication');
+  },
+
+  async retrySchedule(websiteId, articleId, scheduleId) {
+    const res = await fetch(
+      `${API_BASE}/articles/${websiteId}/${articleId}/schedules/${scheduleId}/retry`,
+      {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        credentials: 'include'
+      }
+    );
+    return parseJsonResponse(res, 'Failed to retry scheduled publication');
   }
 };

@@ -12,6 +12,10 @@ import {
   startMaintenanceScheduler,
   stopMaintenanceScheduler
 } from './services/maintenanceScheduler.js';
+import {
+  startScheduledPublishingScheduler,
+  stopScheduledPublishingScheduler
+} from './services/content/scheduledPublishingScheduler.js';
 // import 'dotenv/config';
 
 const PORT = parseInt(process.env.PORT, 10) || 5002;
@@ -24,12 +28,13 @@ const startServer = async () => {
     }
     await connectDB();
 
-    // Start background backlink monitoring scheduler, email queue, and maintenance schedulers
+    // Start background backlink monitoring scheduler, email queue, maintenance, and content schedulers
     if (process.env.NODE_ENV !== 'test') {
       startMonitoringScheduler();
       emailQueueService.startScheduler();
       startDiscountTokenScheduler();
       startMaintenanceScheduler();
+      startScheduledPublishingScheduler();
     }
 
     const server = app.listen(PORT, '0.0.0.0', () => {
@@ -88,6 +93,7 @@ const startServer = async () => {
       stopMonitoringScheduler();
       stopDiscountTokenScheduler();
       stopMaintenanceScheduler();
+      stopScheduledPublishingScheduler();
       server.close(async () => {
         for (const s of secondaryServers) {
           try {

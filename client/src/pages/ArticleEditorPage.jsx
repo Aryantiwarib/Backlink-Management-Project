@@ -16,7 +16,8 @@ import {
   ShieldCheck,
   ExternalLink,
   Send,
-  Code2
+  Code2,
+  CalendarClock
 } from 'lucide-react';
 import { articleService } from '../api/articleService';
 import { useWebsite } from '../context/WebsiteContext';
@@ -35,6 +36,11 @@ import {
   CustomApiPublishModal,
   buildCustomApiPublishToastPayload
 } from '../components/content/CustomApiPublishModal';
+import {
+  SchedulePublicationModal,
+  SCHEDULE_STATUS_META,
+  formatUtcDateInTimeZone
+} from '../components/content/SchedulePublicationModal';
 import {
   buildFeaturedImagePromptClient,
   buildSectionImagePromptClient
@@ -136,6 +142,7 @@ export const ArticleEditorPage = () => {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [wpPublishOpen, setWpPublishOpen] = useState(false);
   const [customApiPublishOpen, setCustomApiPublishOpen] = useState(false);
+  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
   const [generatingImages, setGeneratingImages] = useState(false);
   const [lastImageOutcome, setLastImageOutcome] = useState(null);
   const [pendingBatchKey, setPendingBatchKey] = useState(null);
@@ -285,6 +292,46 @@ export const ArticleEditorPage = () => {
   const handleCloseCustomApiModal = useCallback(() => {
     setCustomApiPublishOpen(false);
   }, []);
+
+  const handleCloseScheduleModal = useCallback(() => {
+    setScheduleModalOpen(false);
+  }, []);
+
+  const handleScheduleUpdated = useCallback(
+    (updatedArticle, schedule) => {
+      if (updatedArticle) {
+        setArticle((prev) => ({
+          ...(prev || {}),
+          status: updatedArticle.status || prev?.status,
+          wordpressPublishing: updatedArticle.wordpressPublishing || prev?.wordpressPublishing,
+          customApiPublishing: updatedArticle.customApiPublishing || prev?.customApiPublishing,
+          scheduledPublishing:
+            updatedArticle.scheduledPublishing ?? prev?.scheduledPublishing ?? null
+        }));
+        if (updatedArticle.status) {
+          setStatus(updatedArticle.status);
+        }
+      }
+      if (schedule) {
+        const msgMap = {
+          scheduled: 'Article scheduled for automatic publication.',
+          published: 'Scheduled article published successfully!',
+          cancelled: 'Scheduled publication cancelled.',
+          failed: schedule.lastErrorMessage || 'Scheduled publication failed.'
+        };
+        const level =
+          schedule.status === 'failed'
+            ? 'error'
+            : schedule.status === 'cancelled'
+              ? 'info'
+              : 'success';
+        addToast(msgMap[schedule.status] || 'Schedule updated.', level, 6000, {
+          details: `${schedule.destinationName || schedule.platform} · ${formatUtcDateInTimeZone(schedule.scheduledFor, schedule.timezone)}`
+        });
+      }
+    },
+    [addToast]
+  );
 
   const handleWordPressPublished = useCallback(
     (updatedArticle, pubRes) => {
@@ -795,6 +842,35 @@ export const ArticleEditorPage = () => {
                 )}
               </span>
             )}
+            {article.scheduledPublishing?.status && (
+              <span className="inline-flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                    (
+                      SCHEDULE_STATUS_META[article.scheduledPublishing.status] ||
+                      SCHEDULE_STATUS_META.scheduled
+                    ).badgeClass
+                  }`}
+                >
+                  <CalendarClock className="w-3 h-3" />
+                  {(
+                    SCHEDULE_STATUS_META[article.scheduledPublishing.status] ||
+                    SCHEDULE_STATUS_META.scheduled
+                  ).label}
+                  {article.scheduledPublishing.destinationName
+                    ? ` · ${article.scheduledPublishing.destinationName}`
+                    : ''}
+                </span>
+                {article.scheduledPublishing.scheduledFor && (
+                  <span className="text-[11px] text-text-muted">
+                    {formatUtcDateInTimeZone(
+                      article.scheduledPublishing.scheduledFor,
+                      article.scheduledPublishing.timezone
+                    )}
+                  </span>
+                )}
+              </span>
+            )}
           </div>
         </div>
 
@@ -850,6 +926,17 @@ export const ArticleEditorPage = () => {
             {article.customApiPublishing?.destinationArticleId
               ? 'Update Custom API'
               : 'Publish via API'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setScheduleModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-xs font-medium text-emerald-400 transition-colors"
+          >
+            <CalendarClock className="w-4 h-4" />
+            {['scheduled', 'failed'].includes(article.scheduledPublishing?.status)
+              ? 'Manage Schedule'
+              : 'Schedule'}
           </button>
 
           <button
@@ -1743,6 +1830,14 @@ export const ArticleEditorPage = () => {
         article={publishModalArticle}
         onClose={handleCloseCustomApiModal}
         onPublished={handleCustomApiPublished}
+      />
+
+      <SchedulePublicationModal
+        isOpen={scheduleModalOpen}
+        websiteId={websiteId}
+        article={publishModalArticle}
+        onClose={handleCloseScheduleModal}
+        onScheduleUpdated={handleScheduleUpdated}
       />
     </div>
   );

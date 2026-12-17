@@ -292,6 +292,32 @@ const articleSchema = new mongoose.Schema(
       endpointUrl: { type: String, default: null, trim: true },
       lastPublishedAt: { type: Date, default: null },
       lastUpdatedAt: { type: Date, default: null }
+    },
+    scheduledPublishing: {
+      scheduleId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'ScheduledPublication',
+        default: null
+      },
+      platform: { type: String, enum: ['wordpress', 'custom_api', null], default: null },
+      connectionId: { type: mongoose.Schema.Types.ObjectId, default: null },
+      destinationName: { type: String, default: null, trim: true },
+      status: {
+        type: String,
+        enum: ['scheduled', 'publishing', 'published', 'failed', 'cancelled', null],
+        default: null
+      },
+      scheduledFor: { type: Date, default: null },
+      timezone: { type: String, default: null, trim: true },
+      targetPublishStatus: { type: String, enum: ['publish', 'draft', null], default: null },
+      retryCount: { type: Number, default: 0 },
+      maxRetries: { type: Number, default: 3 },
+      nextRetryAt: { type: Date, default: null },
+      failureType: { type: String, enum: ['temporary', 'permanent', null], default: null },
+      lastErrorCode: { type: String, default: null, trim: true },
+      lastErrorMessage: { type: String, default: null, trim: true },
+      publishedAt: { type: Date, default: null },
+      publishedUrl: { type: String, default: null, trim: true }
     }
   },
   {

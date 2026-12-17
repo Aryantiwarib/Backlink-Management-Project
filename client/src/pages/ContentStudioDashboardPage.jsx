@@ -19,6 +19,10 @@ import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/common/Modal';
 import { BuyImageCreditsModal } from '../components/credits/BuyImageCreditsModal';
 import { ArticlePreviewOverlayModal } from '../components/content/ArticlePreviewOverlayModal';
+import {
+  SCHEDULE_STATUS_META,
+  formatUtcDateInTimeZone
+} from '../components/content/SchedulePublicationModal';
 import { sanitizeSafeHttpUrl } from '../utils/urlSanitizer';
 
 const STATUS_BADGE_MAP = {
@@ -338,6 +342,27 @@ export const ContentStudioDashboardPage = () => {
                             {art.customApiPublishing.publishStatus === 'publish' ? 'Published' : 'Draft'}
                           </span>
                         )
+                      )}
+                      {art.scheduledPublishing?.status && (
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] mt-1 ${
+                            (
+                              SCHEDULE_STATUS_META[art.scheduledPublishing.status] ||
+                              SCHEDULE_STATUS_META.scheduled
+                            ).badgeClass
+                          }`}
+                        >
+                          {(
+                            SCHEDULE_STATUS_META[art.scheduledPublishing.status] ||
+                            SCHEDULE_STATUS_META.scheduled
+                          ).label}
+                          {art.scheduledPublishing.scheduledFor
+                            ? ` · ${formatUtcDateInTimeZone(
+                                art.scheduledPublishing.scheduledFor,
+                                art.scheduledPublishing.timezone
+                              )}`
+                            : ''}
+                        </span>
                       )}
                     </td>
                     <td className="py-3.5 px-4 text-right font-mono text-text-primary">

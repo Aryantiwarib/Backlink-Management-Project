@@ -13,7 +13,13 @@ import {
   downloadArticlePdf,
   exportArticle,
   getWordPressPublishHistory,
-  publishArticleToWordPress
+  publishArticleToWordPress,
+  listWebsiteSchedules,
+  getArticleSchedules,
+  scheduleArticlePublication,
+  updateArticleSchedule,
+  cancelArticleSchedule,
+  retryArticleSchedule
 } from '../controllers/articleController.js';
 import {
   getCustomApiPublishHistory,
@@ -29,7 +35,13 @@ const router = express.Router();
 
 router.get('/credits/balance', getArticleImageCreditsBalance);
 router.post('/:websiteId/generate', aiGenerationLimiter, generateArticle);
+router.get('/:websiteId/schedules', listWebsiteSchedules);
 router.get('/:websiteId', listArticles);
+router.get('/:websiteId/:articleId/schedules', getArticleSchedules);
+router.post('/:websiteId/:articleId/schedule', scheduleArticlePublication);
+router.patch('/:websiteId/:articleId/schedules/:scheduleId', updateArticleSchedule);
+router.post('/:websiteId/:articleId/schedules/:scheduleId/cancel', cancelArticleSchedule);
+router.post('/:websiteId/:articleId/schedules/:scheduleId/retry', retryArticleSchedule);
 router.get('/:websiteId/:articleId/pdf', exportLimiter, downloadArticlePdf);
 router.get('/:websiteId/:articleId/export', exportLimiter, exportArticle);
 router.get('/:websiteId/:articleId', getArticleDetails);

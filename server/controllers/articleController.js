@@ -5,6 +5,7 @@ import {
   normalizeExportFormat
 } from '../services/content/articleExportService.js';
 import { wordpressPublishingService } from '../services/wordpress/wordpressPublishingService.js';
+import { scheduledPublicationService } from '../services/content/scheduledPublicationService.js';
 import Website from '../models/Website.js';
 
 function handleArticleError(err, res, next) {
@@ -391,6 +392,147 @@ export async function publishArticleToWordPress(req, res, next) {
 
     return res.status(200).json({
       success: true,
+      ...result
+    });
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * GET /api/articles/:websiteId/schedules
+ * List scheduled publications for a website
+ */
+export async function listWebsiteSchedules(req, res, next) {
+  try {
+    const result = await scheduledPublicationService.listSchedules({
+      userId: req.user._id,
+      websiteId: req.params.websiteId,
+      status: req.query?.status || null
+    });
+    return res.status(200).json({
+      success: true,
+      ...result
+    });
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * GET /api/articles/:websiteId/:articleId/schedules
+ * Retrieve active schedule and schedule attempt history for a specific article
+ */
+export async function getArticleSchedules(req, res, next) {
+  try {
+    const result = await scheduledPublicationService.listSchedules({
+      userId: req.user._id,
+      websiteId: req.params.websiteId,
+      articleId: req.params.articleId,
+      status: req.query?.status || null
+    });
+    return res.status(200).json({
+      success: true,
+      ...result
+    });
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * POST /api/articles/:websiteId/:articleId/schedule
+ * Schedule an article for future automatic publication
+ */
+export async function scheduleArticlePublication(req, res, next) {
+  try {
+    const body = req.body || {};
+    const result = await scheduledPublicationService.createSchedule({
+      userId: req.user._id,
+      websiteId: req.params.websiteId,
+      articleId: req.params.articleId,
+      platform: body.platform,
+      connectionId: body.connectionId,
+      scheduledFor: body.scheduledFor || null,
+      localDateTime: body.localDateTime || null,
+      timezone: body.timezone || 'UTC',
+      targetPublishStatus: body.targetPublishStatus || 'publish',
+      publishOptions: body.publishOptions || {}
+    });
+    return res.status(201).json({
+      success: true,
+      ...result
+    });
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * PATCH /api/articles/:websiteId/:articleId/schedules/:scheduleId
+ * Reschedule or edit a pending/failed scheduled publication
+ */
+export async function updateArticleSchedule(req, res, next) {
+  try {
+    const body = req.body || {};
+    const result = await scheduledPublicationService.updateSchedule({
+      userId: req.user._id,
+      websiteId: req.params.websiteId,
+      articleId: req.params.articleId,
+      scheduleId: req.params.scheduleId,
+      updates: {
+        platform: body.platform,
+        connectionId: body.connectionId,
+        scheduledFor: body.scheduledFor,
+        localDateTime: body.localDateTime,
+        timezone: body.timezone,
+        targetPublishStatus: body.targetPublishStatus,
+        publishOptions: body.publishOptions
+      }
+    });
+    return res.status(200).json({
+      success: true,
+      ...result
+    });
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * POST /api/articles/:websiteId/:articleId/schedules/:scheduleId/cancel
+ * Cancel a pending or failed scheduled publication
+ */
+export async function cancelArticleSchedule(req, res, next) {
+  try {
+    const result = await scheduledPublicationService.cancelSchedule({
+      userId: req.user._id,
+      websiteId: req.params.websiteId,
+      articleId: req.params.articleId,
+      scheduleId: req.params.scheduleId
+    });
+    return res.status(200).json({
+      success: true,
+      ...result
+    });
+  } catch (err) {
+    return handleArticleError(err, res, next);
+  }
+}
+
+/**
+ * POST /api/articles/:websiteId/:articleId/schedules/:scheduleId/retry
+ * Manually retry a failed or due scheduled publication
+ */
+export async function retryArticleSchedule(req, res, next) {
+  try {
+    const result = await scheduledPublicationService.retrySchedule({
+      userId: req.user._id,
+      websiteId: req.params.websiteId,
+      articleId: req.params.articleId,
+      scheduleId: req.params.scheduleId
+    });
+    return res.status(result.success ? 200 : 422).json({
       ...result
     });
   } catch (err) {
