@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 
 export const OAUTH_TOKEN_KINDS = [
   'gmail_state',
+  'gsc_state',
   'google_login_state',
   'google_exchange_code'
 ];

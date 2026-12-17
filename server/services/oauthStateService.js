@@ -149,7 +149,7 @@ export async function verifyAndConsumeOAuthState({
     throw createOAuthStateError('OAuth state has expired. Please try again.', 'EXPIRED_OAUTH_STATE', 400);
   }
 
-  if (expectedKind === 'gmail_state' && !payload.uid) {
+  if ((expectedKind === 'gmail_state' || expectedKind === 'gsc_state') && !payload.uid) {
     throw createOAuthStateError('OAuth state missing user binding.', 'INVALID_OAUTH_STATE', 400);
   }
 

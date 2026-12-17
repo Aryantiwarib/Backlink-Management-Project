@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 import { sanitizeSafeHttpUrl } from '../utils/urlSanitizer';
 import {
   Wrench,
@@ -279,23 +280,33 @@ export const SeoToolsPage = () => {
           </p>
         </div>
 
-        {/* Website Selector */}
-        {websites.length > 0 && (
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-text-muted">Domain:</span>
-            <select
-              value={activeWebsite?.id || activeWebsite?._id || ''}
-              onChange={(e) => switchActiveWebsite(e.target.value)}
-              className="px-3 py-1.5 rounded-xl bg-[#15191E] border border-white/[0.08] text-xs font-mono text-emerald-400 focus:outline-none focus:border-emerald-500/50"
-            >
-              {websites.map((w) => (
-                <option key={w.id || w._id} value={w.id || w._id}>
-                  {w.domain} {w.verificationStatus === 'verified' ? '✓' : '(Pending)'}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        {/* Website Selector & Search Console Link */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Link
+            to="/analytics?tab=search-console"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/25 text-xs font-semibold text-emerald-400 transition-colors"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span>Search Console</span>
+          </Link>
+
+          {websites.length > 0 && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-text-muted">Domain:</span>
+              <select
+                value={activeWebsite?.id || activeWebsite?._id || ''}
+                onChange={(e) => switchActiveWebsite(e.target.value)}
+                className="px-3 py-1.5 rounded-xl bg-[#15191E] border border-white/[0.08] text-xs font-mono text-emerald-400 focus:outline-none focus:border-emerald-500/50"
+              >
+                {websites.map((w) => (
+                  <option key={w.id || w._id} value={w.id || w._id}>
+                    {w.domain} {w.verificationStatus === 'verified' ? '✓' : '(Pending)'}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Provider Status & Cost Safeguard Bar */}

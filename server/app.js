@@ -30,6 +30,7 @@ import imageCreditRoutes from './routes/imageCreditRoutes.js';
 import adminImageCreditRoutes from './routes/adminImageCreditRoutes.js';
 import wordpressRoutes from './routes/wordpressRoutes.js';
 import customApiRoutes from './routes/customApiRoutes.js';
+import searchConsoleRoutes from './routes/searchConsoleRoutes.js';
 import { handleImageCreditWebhook } from './controllers/imageCreditController.js';
 import { ensureAuthenticated, ensureAdmin } from './middleware/authMiddleware.js';
 import { createCorsOptions } from './middleware/corsConfig.js';
@@ -148,6 +149,7 @@ app.use('/api/backlinks', ensureAuthenticated, backlinkRoutes);
 app.use('/api/monitoring', ensureAuthenticated, monitoringRoutes);
 app.use('/api/prospects', ensureAuthenticated, prospectRoutes);
 app.use('/api/outreach', outreachRoutes);
+app.use('/api/gsc', searchConsoleRoutes);
 app.use('/api/assistant', ensureAuthenticated, assistantRoutes);
 app.use('/api/analytics', ensureAuthenticated, analyticsRoutes);
 app.use('/api/reports', ensureAuthenticated, analyticsRoutes);
@@ -182,8 +184,9 @@ app.use((err, req, res, next) => {
     });
   }
   console.error('[Linkora Server Error]:', err);
-  res.status(err.status || 500).json({
+  res.status(err.status || err.statusCode || 500).json({
     success: false,
+    ...(err?.code && { code: err.code }),
     message: err.message || 'Internal Server Error',
     ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
   });

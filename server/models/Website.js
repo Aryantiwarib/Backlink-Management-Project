@@ -60,6 +60,13 @@ const websiteSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
       index: true
+    },
+    searchConsole: {
+      siteUrl: { type: String, default: null, trim: true },
+      propertyType: { type: String, enum: ['domain', 'url_prefix', null], default: null },
+      permissionLevel: { type: String, default: null, trim: true },
+      selectedAt: { type: Date, default: null },
+      lastSyncAt: { type: Date, default: null }
     }
   },
   {
@@ -84,6 +91,15 @@ websiteSchema.methods.toSafeObject = function (includeToken = false) {
     verificationMethod: this.verificationMethod,
     verifiedAt: this.verifiedAt,
     isActive: this.isActive,
+    searchConsole: this.searchConsole?.siteUrl
+      ? {
+          siteUrl: this.searchConsole.siteUrl,
+          propertyType: this.searchConsole.propertyType || null,
+          permissionLevel: this.searchConsole.permissionLevel || null,
+          selectedAt: this.searchConsole.selectedAt || null,
+          lastSyncAt: this.searchConsole.lastSyncAt || null
+        }
+      : null,
     createdAt: this.createdAt,
     updatedAt: this.updatedAt
   };

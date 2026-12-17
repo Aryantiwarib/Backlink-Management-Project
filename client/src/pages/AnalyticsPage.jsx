@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   LayoutDashboard,
@@ -7,6 +8,7 @@ import {
   Target,
   Mail,
   Zap,
+  Search,
   Loader2,
   AlertCircle
 } from 'lucide-react';
@@ -20,6 +22,7 @@ import { CampaignAnalyticsTab } from '../components/analytics/CampaignAnalyticsT
 import { ProspectAnalyticsTab } from '../components/analytics/ProspectAnalyticsTab';
 import { OutreachAnalyticsTab } from '../components/analytics/OutreachAnalyticsTab';
 import { SeoInsightsSection } from '../components/analytics/SeoInsightsSection';
+import { GoogleSearchConsoleSection } from '../components/analytics/GoogleSearchConsoleSection';
 import { ExecutiveReportModal } from '../components/analytics/ExecutiveReportModal';
 import { QuotaUpgradePrompt } from '../components/subscription/QuotaUpgradePrompt';
 import { parseQuotaOrFeatureError } from '../utils/quotaErrors';
@@ -31,14 +34,35 @@ const TABS = [
   { id: 'campaigns', label: 'Campaigns', icon: Rocket },
   { id: 'prospects', label: 'Prospecting', icon: Target },
   { id: 'outreach', label: 'Outreach & Hub', icon: Mail },
-  { id: 'insights', label: 'SEO Insights', icon: Zap }
+  { id: 'insights', label: 'SEO Insights', icon: Zap },
+  { id: 'search-console', label: 'Search Console', icon: Search }
 ];
+
+const VALID_TAB_IDS = new Set(TABS.map((t) => t.id));
 
 export const AnalyticsPage = () => {
   const { activeWebsite } = useWebsite();
   const { addToast } = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [activeTab, setActiveTab] = useState('overview');
+  const initialTab = searchParams.get('tab');
+  const [activeTab, setActiveTab] = useState(
+    initialTab && VALID_TAB_IDS.has(initialTab) ? initialTab : 'overview'
+  );
+
+  useEffect(() => {
+    const paramTab = searchParams.get('tab');
+    if (paramTab && VALID_TAB_IDS.has(paramTab)) {
+      setActiveTab(paramTab);
+    }
+  }, [searchParams]);
+
+  const handleSelectTab = (tabId) => {
+    setActiveTab(tabId);
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', tabId);
+    setSearchParams(next, { replace: true });
+  };
   const [dateRange, setDateRange] = useState('30d');
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
@@ -213,7 +237,7 @@ export const AnalyticsPage = () => {
           return (
             <button
               key={tab.id}
-              onClick={() => setActiveTab(tab.id)}
+              onClick={() => handleSelectTab(tab.id)}
               className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all ${
                 active
                   ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 shadow-sm'
@@ -228,7 +252,9 @@ export const AnalyticsPage = () => {
       </div>
 
       {/* Tab Content Display */}
-      {loadingOverview && !overviewData ? (
+      {activeTab === 'search-console' ? (
+        <GoogleSearchConsoleSection />
+      ) : loadingOverview && !overviewData ? (
         <div className="h-64 flex flex-col items-center justify-center text-text-muted bg-[#15191E] rounded-2xl border border-white/[0.06]">
           <Loader2 className="w-8 h-8 animate-spin text-emerald-400 mb-2" />
           <div className="text-xs">Computing real-time analytics...</div>
@@ -242,7 +268,7 @@ export const AnalyticsPage = () => {
         <div>
           {activeTab === 'overview' && (
             <div className="space-y-8">
-              <AnalyticsOverviewTab overviewData={overviewData} onSelectTab={setActiveTab} />
+              <AnalyticsOverviewTab overviewData={overviewData} onSelectTab={handleSelectTab} />
               <div className="pt-6 border-t border-white/[0.06]">
                 {insightsError && parseQuotaOrFeatureError(insightsError).isQuotaOrFeatureError ? (
                   <QuotaUpgradePrompt error={insightsError} />
