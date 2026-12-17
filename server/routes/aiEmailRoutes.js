@@ -8,6 +8,7 @@ import {
   deleteDraft
 } from '../controllers/aiEmailController.js';
 import { ensureAuthenticated } from '../middleware/authMiddleware.js';
+import { aiGenerationLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
@@ -15,8 +16,8 @@ const router = express.Router();
 router.use(ensureAuthenticated);
 
 // AI Generation & Modification
-router.post('/generate', generateEmail);
-router.post('/modify', modifyEmail);
+router.post('/generate', aiGenerationLimiter, generateEmail);
+router.post('/modify', aiGenerationLimiter, modifyEmail);
 
 // Drafts Management CRUD
 router.post('/drafts', saveDraft);

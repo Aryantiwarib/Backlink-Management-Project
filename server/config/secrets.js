@@ -5,6 +5,10 @@ const DISALLOWED_PLACEHOLDER_SECRETS = new Set([
   'linkora_development_session_secret_2026_growth_seo',
   'linkora_docker_session_secret_2026',
   'linkora-encryption-secret-key-32chars!',
+  'your_super_secret_session_key_here',
+  'your_32_plus_char_wordpress_encryption_key_here',
+  'your_32_plus_char_custom_api_encryption_key_here',
+  'your_encryption_key_here',
   'changeme',
   'secret',
   'default',
@@ -38,7 +42,13 @@ export function isWeakOrPlaceholderSecret(value, minLength = 16) {
   if (typeof value !== 'string') return true;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length < minLength) return true;
-  if (DISALLOWED_PLACEHOLDER_SECRETS.has(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
+  if (DISALLOWED_PLACEHOLDER_SECRETS.has(trimmed) || DISALLOWED_PLACEHOLDER_SECRETS.has(lower)) {
+    return true;
+  }
+  if (lower.startsWith('your_') && lower.endsWith('_here')) {
+    return true;
+  }
   // Reject trivial repeated-character secrets (e.g. "aaaaaaaaaaaaaaaa")
   if (new Set(trimmed).size < 6) return true;
   return false;
@@ -120,6 +130,46 @@ export function resolveEncryptionSecret(envVars = ['GMAIL_ENCRYPTION_KEY', 'ENCR
 }
 
 /**
+ * Resolve and validate an integration-scoped encryption key using explicit fallback order.
+ * Rejects weak, short, empty, or placeholder configured keys and never falls back to a hardcoded default.
+ */
+export function resolveScopedEncryptionSecret(
+  envVars,
+  { missingCode = 'ENCRYPTION_KEY_MISSING', missingMessage = null } = {}
+) {
+  const isProd = process.env.NODE_ENV === 'production';
+  const minLen = isProd ? 32 : 16;
+
+  for (const name of envVars) {
+    if (!Object.prototype.hasOwnProperty.call(process.env, name) || process.env[name] === undefined) {
+      continue;
+    }
+
+    const val = String(process.env[name]).trim();
+    if (!val) {
+      throw createSecretError(
+        `Encryption key "${name}" cannot be empty when configured.`,
+        'INVALID_ENCRYPTION_KEY'
+      );
+    }
+
+    if (isWeakOrPlaceholderSecret(val, minLen)) {
+      throw createSecretError(
+        `Encryption key "${name}" is invalid: must be at least ${minLen} characters, high-entropy, and non-placeholder.`,
+        'INVALID_ENCRYPTION_KEY'
+      );
+    }
+
+    return val;
+  }
+
+  throw createSecretError(
+    missingMessage || `Server encryption key is not configured (${envVars.join(' or ')}).`,
+    missingCode
+  );
+}
+
+/**
  * Resolve dedicated domain-separated secret for OAuth state and tracking signatures.
  */
 export function resolveOAuthStateSecret() {
@@ -163,4 +213,44 @@ export function validateProductionSecrets() {
   resolveSessionSecret();
   resolveJwtSecret();
   resolveEncryptionSecret(['GMAIL_ENCRYPTION_KEY', 'ENCRYPTION_KEY']);
+
+  if (
+    Object.prototype.hasOwnProperty.call(process.env, 'ENCRYPTION_KEY') &&
+    process.env.ENCRYPTION_KEY !== undefined
+  ) {
+    const genericVal = String(process.env.ENCRYPTION_KEY).trim();
+    if (!genericVal || isWeakOrPlaceholderSecret(genericVal, 32)) {
+      throw createSecretError(
+        'Encryption key "ENCRYPTION_KEY" is invalid: must be at least 32 characters, high-entropy, and non-placeholder.',
+        'INVALID_ENCRYPTION_KEY'
+      );
+    }
+  }
+
+  const wpEnabledOrConfigured =
+    Object.prototype.hasOwnProperty.call(process.env, 'WORDPRESS_ENCRYPTION_KEY') ||
+    process.env.WORDPRESS_ENABLED === 'true' ||
+    process.env.WORDPRESS_REQUEST_TIMEOUT_MS !== undefined;
+  if (wpEnabledOrConfigured) {
+    resolveScopedEncryptionSecret(['WORDPRESS_ENCRYPTION_KEY', 'ENCRYPTION_KEY'], {
+      missingCode: 'WORDPRESS_ENCRYPTION_KEY_MISSING',
+      missingMessage:
+        'Server encryption key is not configured (WORDPRESS_ENCRYPTION_KEY or ENCRYPTION_KEY).'
+    });
+  }
+
+  const customApiEnabledOrConfigured =
+    Object.prototype.hasOwnProperty.call(process.env, 'CUSTOM_API_ENCRYPTION_KEY') ||
+    process.env.CUSTOM_API_ENABLED === 'true' ||
+    process.env.CUSTOM_API_TIMEOUT_MS !== undefined;
+  if (customApiEnabledOrConfigured) {
+    resolveScopedEncryptionSecret(
+      ['CUSTOM_API_ENCRYPTION_KEY', 'WORDPRESS_ENCRYPTION_KEY', 'ENCRYPTION_KEY'],
+      {
+        missingCode: 'CUSTOM_API_ENCRYPTION_KEY_MISSING',
+        missingMessage:
+          'Server encryption key is not configured (CUSTOM_API_ENCRYPTION_KEY, WORDPRESS_ENCRYPTION_KEY, or ENCRYPTION_KEY).'
+      }
+    );
+  }
 }

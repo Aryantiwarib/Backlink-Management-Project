@@ -9,12 +9,13 @@ import {
   removeClusterKeyword,
   aiGroupKeywords
 } from '../controllers/topicClusterController.js';
+import { aiGenerationLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
 router.get('/:websiteId', listTopicClusters);
 router.post('/:websiteId', createTopicCluster);
-router.post('/:websiteId/ai-group', aiGroupKeywords);
+router.post('/:websiteId/ai-group', aiGenerationLimiter, aiGroupKeywords);
 router.get('/:websiteId/:clusterId', getTopicClusterDetails);
 router.patch('/:websiteId/:clusterId', updateTopicCluster);
 router.delete('/:websiteId/:clusterId', deleteTopicCluster);

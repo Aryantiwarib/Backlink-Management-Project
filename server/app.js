@@ -1,6 +1,7 @@
 import './config/loadEnv.js';
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
 import session from 'express-session';
 import MongoStore from 'connect-mongo';
 import mongoose from 'mongoose';
@@ -44,6 +45,33 @@ const app = express();
 
 // Trust reverse proxy (essential for Render, Heroku, Cloudflare, etc. to recognize HTTPS & set secure cookies)
 app.set('trust proxy', 1);
+
+// Enforce HTTP security headers across API responses with OAuth & Razorpay-compatible policies
+const isProd = process.env.NODE_ENV === 'production';
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        baseUri: ["'self'"],
+        fontSrc: ["'self'", 'https:', 'data:'],
+        formAction: ["'self'"],
+        frameAncestors: ["'none'"],
+        imgSrc: ["'self'", 'https:', 'data:'],
+        objectSrc: ["'none'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", 'https:', "'unsafe-inline'"],
+        ...(isProd ? { upgradeInsecureRequests: [] } : {})
+      }
+    },
+    crossOriginEmbedderPolicy: false,
+    crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    frameguard: { action: 'deny' },
+    hsts: isProd ? { maxAge: 31536000, includeSubDomains: true } : false,
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' }
+  })
+);
 
 // Enforce explicit CORS origin allowlist (never reflect untrusted origins)
 app.use(cors(createCorsOptions()));

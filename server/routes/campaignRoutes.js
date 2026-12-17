@@ -17,6 +17,7 @@ import {
   runDiscovery,
   runContactDiscovery
 } from '../controllers/campaignController.js';
+import { discoveryLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
@@ -32,8 +33,8 @@ router.patch('/:websiteId/:campaignId/status', updateCampaignStatus);
 router.delete('/:websiteId/:campaignId', deleteCampaign);
 
 // Automated Discovery & Contact Pipeline Triggers
-router.post('/:websiteId/:campaignId/discover', runDiscovery);
-router.post('/:websiteId/:campaignId/contact-discovery', runContactDiscovery);
+router.post('/:websiteId/:campaignId/discover', discoveryLimiter, runDiscovery);
+router.post('/:websiteId/:campaignId/contact-discovery', discoveryLimiter, runContactDiscovery);
 
 // Campaign Prospect Assignments & Contact Management
 router.get('/:websiteId/:campaignId/prospects', getCampaignProspects);

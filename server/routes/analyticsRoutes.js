@@ -10,6 +10,7 @@ import {
   exportAnalyticsCsv
 } from '../controllers/analyticsController.js';
 import { checkFeature } from '../middleware/subscriptionMiddleware.js';
+import { exportLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
@@ -19,7 +20,7 @@ router.get('/campaigns', getCampaignAnalytics);
 router.get('/prospects', getProspectAnalytics);
 router.get('/outreach', getOutreachAnalytics);
 router.get('/insights', checkFeature('advancedAnalytics'), getSeoInsights);
-router.get('/report', checkFeature('exportPdf'), getExecutiveReport);
+router.get('/report', exportLimiter, checkFeature('exportPdf'), getExecutiveReport);
 router.get('/export/csv', checkFeature('exportCsv'), exportAnalyticsCsv);
 
 // Default endpoint alias to overview

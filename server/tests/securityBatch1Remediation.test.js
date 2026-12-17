@@ -150,6 +150,15 @@ describe('Security Remediation Batch 1: Google-Only Account Takeover, CORS & CSR
       assert.equal(setRes.body.success, true);
       assert.equal(setRes.body.data.role, 'admin');
       assert.equal(setRes.body.data.password, undefined);
+      assert.ok(setRes.body.data.token, 'Refreshed Bearer token should be returned after set-password');
+
+      // Prior Bearer token must now be invalidated (Batch 4 tokenVersion bump)
+      const staleRes = await request(app)
+        .get('/api/auth/me')
+        .set('Authorization', `Bearer ${adminToken}`);
+      assert.equal(staleRes.status, 401);
+
+      const refreshedAdminToken = setRes.body.data.token;
 
       const updated = await User.findById(googleAdmin._id);
       assert.equal(updated.role, 'admin');
@@ -169,7 +178,7 @@ describe('Security Remediation Batch 1: Google-Only Account Takeover, CORS & CSR
       // Subsequent password change requires currentPassword
       const noCurrentRes = await request(app)
         .post('/api/auth/set-password')
-        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Authorization', `Bearer ${refreshedAdminToken}`)
         .send({
           password: 'AnotherPassword123!',
           confirmPassword: 'AnotherPassword123!'
@@ -178,7 +187,7 @@ describe('Security Remediation Batch 1: Google-Only Account Takeover, CORS & CSR
 
       const wrongCurrentRes = await request(app)
         .post('/api/auth/set-password')
-        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Authorization', `Bearer ${refreshedAdminToken}`)
         .send({
           currentPassword: 'WrongPassword!',
           password: 'AnotherPassword123!',
@@ -188,7 +197,7 @@ describe('Security Remediation Batch 1: Google-Only Account Takeover, CORS & CSR
 
       const validChangeRes = await request(app)
         .post('/api/auth/set-password')
-        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Authorization', `Bearer ${refreshedAdminToken}`)
         .send({
           currentPassword: 'StrongPassword123!',
           password: 'AnotherPassword123!',

@@ -9,6 +9,7 @@ import {
   cancelUserSubscription,
   getUserBillingHistory
 } from '../controllers/subscriptionController.js';
+import { paymentActionLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
@@ -28,25 +29,25 @@ router.get('/plans', getAvailablePlans);
  * POST /api/subscription/checkout
  * Create recurring Razorpay subscription for verified internal plan & cycle
  */
-router.post('/checkout', createSubscriptionCheckout);
+router.post('/checkout', paymentActionLimiter, createSubscriptionCheckout);
 
 /**
  * POST /api/subscription/checkout/release
  * Release an unpaid checkout and any reserved partial discount token slot
  */
-router.post('/checkout/release', releaseSubscriptionCheckout);
+router.post('/checkout/release', paymentActionLimiter, releaseSubscriptionCheckout);
 
 /**
  * POST /api/subscription/verify
  * Verify Razorpay checkout signature and reconcile subscription state
  */
-router.post('/verify', verifySubscriptionCheckout);
+router.post('/verify', paymentActionLimiter, verifySubscriptionCheckout);
 
 /**
  * POST /api/subscription/reconcile
  * Reconcile pending or active Razorpay subscription directly with Razorpay
  */
-router.post('/reconcile', reconcileSubscription);
+router.post('/reconcile', paymentActionLimiter, reconcileSubscription);
 
 /**
  * POST /api/subscription/cancel

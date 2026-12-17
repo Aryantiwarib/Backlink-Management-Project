@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import passport from 'passport';
 import User from '../models/User.js';
@@ -304,15 +305,29 @@ export const initiateGoogleAuth = async (req, res, next) => {
  * This terminates the multi-hop HTTPS -> HTTP cross-port redirect chain cleanly,
  * preventing Safari and other WebKit browsers from throwing "Safari cannot connect to the server".
  */
+const escapeHtmlAttr = (val) =>
+  String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
 const sendClientRedirect = (res, targetUrl) => {
+  const nonce = crypto.randomBytes(16).toString('base64');
+  const safeAttrUrl = escapeHtmlAttr(targetUrl);
+  const safeJsUrl = JSON.stringify(String(targetUrl || ''));
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader(
+    'Content-Security-Policy',
+    `default-src 'none'; base-uri 'self'; frame-ancestors 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'`
+  );
   return res.status(200).send(`<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="refresh" content="0;url=${targetUrl}">
+  <meta http-equiv="refresh" content="0;url=${safeAttrUrl}">
   <title>Signing in to LINKORA...</title>
-  <style>
+  <style nonce="${nonce}">
     body {
       margin: 0;
       background-color: #0B0D10;
@@ -370,13 +385,13 @@ const sendClientRedirect = (res, targetUrl) => {
   <div class="spinner"></div>
   <div class="title">Signing in with Google...</div>
   <div class="subtitle">Redirecting to your LINKORA dashboard...</div>
-  <a class="btn" href="${targetUrl}">Click here if not redirected automatically</a>
-  <script>
+  <a class="btn" href="${safeAttrUrl}">Click here if not redirected automatically</a>
+  <script nonce="${nonce}">
     // Immediate client-side top-level navigation to bypass Safari cross-port redirect blocks
     try {
-      window.location.replace("${targetUrl}");
+      window.location.replace(${safeJsUrl});
     } catch (_) {
-      window.location.href = "${targetUrl}";
+      window.location.href = ${safeJsUrl};
     }
   </script>
 </body>
@@ -645,13 +660,49 @@ export const setPassword = async (req, res, next) => {
       user.providers.push('local');
     }
 
+    // Invalidate all prior sessions and Bearer tokens upon password setup/change
+    user.tokenVersion = (Number.isInteger(user.tokenVersion) ? user.tokenVersion : 0) + 1;
+
     await user.save();
 
-    return res.status(200).json({
-      success: true,
-      message: 'Local password configured successfully.',
-      data: user.toSafeObject()
-    });
+    // Explicitly revoke the caller's old Bearer token if presented
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && /^bearer\s+/i.test(authHeader.trim())) {
+      const oldBearerToken = authHeader.trim().slice(6).trim();
+      if (oldBearerToken) {
+        await revokeAuthToken(oldBearerToken).catch(() => false);
+      }
+    }
+
+    req.user = user;
+    if (req.session) {
+      req.session.tokenVersion = user.tokenVersion;
+    }
+
+    const csrfToken = issueCsrfToken(req, res);
+    const refreshedToken = createAuthToken(user);
+
+    const sendResponse = () =>
+      res.status(200).json({
+        success: true,
+        message: 'Local password configured successfully.',
+        csrfToken,
+        data: {
+          ...user.toSafeObject(),
+          token: refreshedToken
+        }
+      });
+
+    if (req.session && typeof req.session.save === 'function') {
+      return req.session.save((saveErr) => {
+        if (saveErr) {
+          console.error('Session save error after password update:', saveErr);
+        }
+        return sendResponse();
+      });
+    }
+
+    return sendResponse();
   } catch (error) {
     return next(error);
   }

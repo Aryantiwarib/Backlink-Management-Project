@@ -1,5 +1,9 @@
 import crypto from 'crypto';
-import { resolveEncryptionSecret, isWeakOrPlaceholderSecret } from '../config/secrets.js';
+import {
+  resolveEncryptionSecret,
+  resolveScopedEncryptionSecret,
+  isWeakOrPlaceholderSecret
+} from '../config/secrets.js';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16;
@@ -168,19 +172,11 @@ const WP_SECRET_PREFIX = 'wp_v1';
  * Never falls back to hardcoded secrets for WordPress credentials.
  */
 export function resolveWordPressEncryptionKey() {
-  const configured =
-    process.env.WORDPRESS_ENCRYPTION_KEY?.trim() ||
-    process.env.ENCRYPTION_KEY?.trim() ||
-    '';
-
-  if (!configured) {
-    const err = new Error(
+  const configured = resolveScopedEncryptionSecret(['WORDPRESS_ENCRYPTION_KEY', 'ENCRYPTION_KEY'], {
+    missingCode: 'WORDPRESS_ENCRYPTION_KEY_MISSING',
+    missingMessage:
       'Server encryption key is not configured (WORDPRESS_ENCRYPTION_KEY or ENCRYPTION_KEY).'
-    );
-    err.code = 'WORDPRESS_ENCRYPTION_KEY_MISSING';
-    err.status = 500;
-    throw err;
-  }
+  });
 
   return crypto
     .createHash('sha256')
@@ -251,20 +247,14 @@ const CUSTOM_API_SECRET_PREFIX = 'capi_v1';
  * Resolves encryption key for Custom API credentials strictly from environment variables.
  */
 export function resolveCustomApiEncryptionKey() {
-  const configured =
-    process.env.CUSTOM_API_ENCRYPTION_KEY?.trim() ||
-    process.env.WORDPRESS_ENCRYPTION_KEY?.trim() ||
-    process.env.ENCRYPTION_KEY?.trim() ||
-    '';
-
-  if (!configured) {
-    const err = new Error(
-      'Server encryption key is not configured (CUSTOM_API_ENCRYPTION_KEY, WORDPRESS_ENCRYPTION_KEY, or ENCRYPTION_KEY).'
-    );
-    err.code = 'CUSTOM_API_ENCRYPTION_KEY_MISSING';
-    err.status = 500;
-    throw err;
-  }
+  const configured = resolveScopedEncryptionSecret(
+    ['CUSTOM_API_ENCRYPTION_KEY', 'WORDPRESS_ENCRYPTION_KEY', 'ENCRYPTION_KEY'],
+    {
+      missingCode: 'CUSTOM_API_ENCRYPTION_KEY_MISSING',
+      missingMessage:
+        'Server encryption key is not configured (CUSTOM_API_ENCRYPTION_KEY, WORDPRESS_ENCRYPTION_KEY, or ENCRYPTION_KEY).'
+    }
+  );
 
   return crypto
     .createHash('sha256')

@@ -19,19 +19,24 @@ import {
   getCustomApiPublishHistory,
   publishArticleToCustomApi
 } from '../controllers/customApiController.js';
+import {
+  aiGenerationLimiter,
+  aiImageLimiter,
+  exportLimiter
+} from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
 router.get('/credits/balance', getArticleImageCreditsBalance);
-router.post('/:websiteId/generate', generateArticle);
+router.post('/:websiteId/generate', aiGenerationLimiter, generateArticle);
 router.get('/:websiteId', listArticles);
-router.get('/:websiteId/:articleId/pdf', downloadArticlePdf);
-router.get('/:websiteId/:articleId/export', exportArticle);
+router.get('/:websiteId/:articleId/pdf', exportLimiter, downloadArticlePdf);
+router.get('/:websiteId/:articleId/export', exportLimiter, exportArticle);
 router.get('/:websiteId/:articleId', getArticleDetails);
 router.patch('/:websiteId/:articleId', updateArticle);
 router.delete('/:websiteId/:articleId', deleteArticle);
-router.post('/:websiteId/:articleId/generate-images', generateArticleImages);
-router.post('/:websiteId/:articleId/generate-metadata', generateArticleMetadata);
+router.post('/:websiteId/:articleId/generate-images', aiImageLimiter, generateArticleImages);
+router.post('/:websiteId/:articleId/generate-metadata', aiGenerationLimiter, generateArticleMetadata);
 router.post('/:websiteId/:articleId/validate', validateArticle);
 router.post('/:websiteId/:articleId/preview', previewArticle);
 router.get('/:websiteId/:articleId/wordpress-history', getWordPressPublishHistory);

@@ -126,6 +126,9 @@ export const AuthProvider = ({ children }) => {
     try {
       const res = await authService.setPassword(payload);
       if (res && res.data) {
+        if (res.data.token) {
+          setAuthToken(res.data.token);
+        }
         setUser(res.data);
         return { success: true, user: res.data, message: res.message };
       }

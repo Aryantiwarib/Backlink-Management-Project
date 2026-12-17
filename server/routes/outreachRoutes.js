@@ -27,6 +27,7 @@ import {
   retrySingle
 } from '../controllers/bulkEmailController.js';
 import { ensureAuthenticated } from '../middleware/authMiddleware.js';
+import { aiGenerationLimiter, publicTrackingLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
@@ -35,8 +36,8 @@ const router = express.Router();
 // =============================================================================
 
 // Email open & click tracking
-router.get('/track/open/:trackingId', trackOpen);
-router.get('/track/click/:trackingId', trackClick);
+router.get('/track/open/:trackingId', publicTrackingLimiter, trackOpen);
+router.get('/track/click/:trackingId', publicTrackingLimiter, trackClick);
 
 // Google OAuth redirect callback (matches Google Cloud Console redirect URI)
 router.get('/connect/google/callback', handleGoogleCallback);
@@ -46,8 +47,8 @@ router.get('/connect/google/callback', handleGoogleCallback);
 // =============================================================================
 
 // Bulk Email Automation & Generation Endpoints
-router.post('/bulk/template/generate', ensureAuthenticated, generateTemplate);
-router.post('/bulk/template/modify', ensureAuthenticated, modifyTemplate);
+router.post('/bulk/template/generate', ensureAuthenticated, aiGenerationLimiter, generateTemplate);
+router.post('/bulk/template/modify', ensureAuthenticated, aiGenerationLimiter, modifyTemplate);
 router.post('/bulk/preview', ensureAuthenticated, previewBatch);
 router.post('/bulk/send', ensureAuthenticated, sendBulk);
 router.post('/bulk/retry', ensureAuthenticated, retrySingle);

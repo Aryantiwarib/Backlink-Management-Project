@@ -17,6 +17,7 @@ import {
 } from '../controllers/prospectController.js';
 
 import { checkFeature } from '../middleware/subscriptionMiddleware.js';
+import { discoveryLimiter } from '../middleware/rateLimiter.js';
 
 const router = express.Router();
 
@@ -24,9 +25,9 @@ const router = express.Router();
 router.get('/discovery/status', getDiscoveryStatus);
 
 // Discovery operations
-router.post('/:websiteId/discover/competitor', discoverCompetitors);
-router.post('/:websiteId/discover/keyword', discoverKeywords);
-router.post('/:websiteId/enrich', enrichDomain);
+router.post('/:websiteId/discover/competitor', discoveryLimiter, discoverCompetitors);
+router.post('/:websiteId/discover/keyword', discoveryLimiter, discoverKeywords);
+router.post('/:websiteId/enrich', discoveryLimiter, enrichDomain);
 
 // Stats & CSV Export
 router.get('/:websiteId/stats', getStats);

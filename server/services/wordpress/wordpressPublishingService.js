@@ -9,6 +9,7 @@ import WordPressConnection, {
 } from '../../models/WordPressConnection.js';
 import WordPressPublishLog from '../../models/WordPressPublishLog.js';
 import { getS3Client } from '../mediaStorageService.js';
+import { safeFetchPublicUrl } from '../../utils/ssrfProtection.js';
 import {
   assertSafeWordPressDestination,
   buildBasicAuthHeader,
@@ -277,11 +278,13 @@ async function bodyToBuffer(body) {
  * Loads an article's image bytes strictly from owned MediaAsset / R2 storage
  * or validated HTTPS URL, validating file type & size without consuming AI credits.
  */
-async function loadOwnedImagePayload({
+export async function loadOwnedImagePayload({
   userId,
   mediaAssetId = null,
   imageUrl = null,
-  imageLoader = null
+  imageLoader = null,
+  dnsResolver = null,
+  httpFetcher = null
 }) {
   const loader = imageLoader || testImageLoaderOverride;
   if (typeof loader === 'function') {
@@ -338,33 +341,41 @@ async function loadOwnedImagePayload({
   }
 
   if (typeof imageUrl === 'string' && imageUrl.trim()) {
-    await assertSafeWordPressDestination(imageUrl.trim());
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
     try {
-      const res = await globalThis.fetch(imageUrl.trim(), {
-        redirect: 'manual',
-        signal: controller.signal
+      const res = await safeFetchPublicUrl(imageUrl.trim(), {
+        timeoutMs: 15000,
+        maxRedirects: 3,
+        maxBytes: MAX_WP_MEDIA_BYTES,
+        allowedProtocols: ['https:'],
+        dnsResolver,
+        httpFetcher
       });
-      if (!res.ok) {
-        throw createPublishError(`Unable to fetch stored image (HTTP ${res.status}).`, 'WP_MEDIA_UPLOAD_FAILED', 502);
+      if (!res || res.status < 200 || res.status >= 300) {
+        throw createPublishError(
+          `Unable to fetch stored image (HTTP ${res?.status || 'error'}).`,
+          'WP_MEDIA_UPLOAD_FAILED',
+          502
+        );
       }
-      const arr = await res.arrayBuffer();
-      const buffer = Buffer.from(arr);
-      if (buffer.length === 0 || buffer.length > MAX_WP_MEDIA_BYTES) {
+      const buffer = res.body;
+      if (!buffer || buffer.length === 0 || buffer.length > MAX_WP_MEDIA_BYTES) {
         throw createPublishError('Image is empty or exceeds maximum 25 MB upload limit.', 'WP_MEDIA_INVALID', 400);
       }
-      const headerMime = res.headers?.get?.('content-type')?.split(';')[0]?.trim();
+      const headerMimeRaw = res.headers?.get
+        ? res.headers.get('content-type')
+        : res.headers?.['content-type'] || res.headers?.['Content-Type'];
+      const headerMime = typeof headerMimeRaw === 'string' ? headerMimeRaw.split(';')[0].trim() : '';
       const mimeType = detectImageMimeType(buffer, headerMime);
       if (!mimeType) {
         throw createPublishError('Unsupported image format for WordPress upload.', 'WP_MEDIA_INVALID_TYPE', 400);
       }
       return { buffer, mimeType };
     } catch (err) {
+      if (err?.code === 'SSRF_RESPONSE_TOO_LARGE') {
+        throw createPublishError('Image is empty or exceeds maximum 25 MB upload limit.', 'WP_MEDIA_INVALID', 400);
+      }
       if (err?.code) throw err;
       throw createPublishError(`Failed downloading stored image: ${err.message}`, 'WP_MEDIA_UPLOAD_FAILED', 502);
-    } finally {
-      clearTimeout(timer);
     }
   }
 
