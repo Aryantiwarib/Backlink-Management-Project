@@ -258,7 +258,7 @@ export class MonitoringService {
       throw preScanErr;
     }
 
-    const providerId = seoService.provider?.id || 'moz';
+    const providerId = seoService.provider?.id || 'dataforseo';
 
     // 6. Create running scan record
     let scan;

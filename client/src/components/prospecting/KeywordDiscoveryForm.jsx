@@ -71,7 +71,7 @@ export const KeywordDiscoveryForm = ({
             <p className="text-[11px] text-text-muted">
               Web search discovery requires a Google Custom Search API key or Serper API key in{' '}
               <code className="text-amber-300 font-mono">server/.env</code>. Competitor Backlink Discovery
-              remains fully functional via Moz API.
+              remains fully functional via your active SEO provider.
             </p>
             <button
               type="button"

@@ -240,8 +240,8 @@ async function runTests() {
     'Competitor discovery reports configuration status'
   );
   assert(
-    discoveryStatus.competitorDiscovery.provider === 'moz',
-    'Active competitor discovery provider is Moz'
+    ['dataforseo', 'moz'].includes(discoveryStatus.competitorDiscovery.provider),
+    `Active competitor discovery provider is valid (${discoveryStatus.competitorDiscovery.provider})`
   );
   assert(discoveryStatus.keywordDiscovery.supportedEngines.length >= 3, 'Reports supported search engines');
 

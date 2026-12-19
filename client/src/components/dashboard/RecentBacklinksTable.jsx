@@ -96,7 +96,7 @@ export const RecentBacklinksTable = () => {
           <div>
             <p className="font-semibold text-text-secondary text-sm">No Backlinks Stored in Database</p>
             <p className="text-[11px] text-text-muted mt-0.5">
-              Backlinks discovered from Moz API or manually added will appear here.
+              Backlinks discovered from your SEO provider or manually added will appear here.
             </p>
           </div>
           <button

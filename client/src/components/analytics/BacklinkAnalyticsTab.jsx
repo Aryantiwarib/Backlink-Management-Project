@@ -80,7 +80,7 @@ export const BacklinkAnalyticsTab = ({ backlinkData }) => {
                 Backlink Growth Over Time
               </h3>
               <p className="text-[11px] text-text-muted mt-0.5">
-                Historical Moz Web Index snapshot progression
+                Historical SEO Index snapshot progression
               </p>
             </div>
             <span className="text-[11px] text-text-muted font-mono">

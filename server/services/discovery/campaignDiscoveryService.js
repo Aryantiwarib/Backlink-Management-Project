@@ -398,7 +398,7 @@ export class CampaignDiscoveryService {
         if (!campaign.discoverySummary.warnings.some((w) => w.source === 'enrichment')) {
           campaign.discoverySummary.warnings.push({
             source: 'enrichment',
-            message: `SEO Provider (${seoService.provider?.name || 'Moz'}) metric enrichment notice: ${enrichErr.message}. Prospects evaluated using search ranking & baseline opportunity scoring.`,
+            message: `SEO Provider (${seoService.provider?.name || 'DataForSEO'}) metric enrichment notice: ${enrichErr.message}. Prospects evaluated using search ranking & baseline opportunity scoring.`,
             timestamp: new Date()
           });
         }

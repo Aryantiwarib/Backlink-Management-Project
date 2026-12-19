@@ -360,7 +360,9 @@ export const LinkProspectingPage = () => {
           <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/[0.03] border border-white/[0.08] text-xs text-text-muted">
             <span className="w-2 h-2 rounded-full bg-emerald-400" />
             <span>SEO Data:</span>
-            <span className="font-semibold text-text-primary uppercase">Moz API</span>
+            <span className="font-semibold text-text-primary uppercase">
+              {discoveryStatus?.competitorDiscovery?.provider === 'moz' ? 'Moz API' : 'DataForSEO API'}
+            </span>
           </div>
 
           <button

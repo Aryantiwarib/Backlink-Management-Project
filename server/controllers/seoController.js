@@ -62,21 +62,27 @@ export const getOverview = async (req, res) => {
 
     try {
       // Save SEO snapshot in MongoDB (handles duplicate prevention)
+      const activeProviderId = result.providerId || seoService.provider?.id || 'dataforseo';
       const snapshotResult = await backlinkStorageService.saveSnapshot({
         userId: req.user._id,
         websiteId: website._id,
         domain: website.domain,
         seoData: result,
-        provider: result.providerId || 'moz'
+        provider: activeProviderId
       });
 
       // Also attempt to fetch and persist individual backlink rows if provider provides them
       let backlinkRows = [];
+      let rowFetchWarning = null;
       try {
-        backlinkRows = await seoService.fetchBacklinks(website.domain, { limit: 50 });
+        backlinkRows = await seoService.fetchBacklinks(website.domain, {
+          limit: 50,
+          forceRefresh
+        });
       } catch (linkErr) {
-        // Individual link rows may be restricted on some free tiers; this does not invalidate the snapshot
+        // Individual link rows may fail independently (e.g., tier or row-endpoint restriction); do not invalidate snapshot
         console.warn(`[SEO Overview] Row-level link fetch warning: ${linkErr.message}`);
+        rowFetchWarning = linkErr.message;
       }
 
       let backlinkSaveResult = {
@@ -90,7 +96,7 @@ export const getOverview = async (req, res) => {
           userId: req.user._id,
           websiteId: website._id,
           backlinksList: backlinkRows,
-          provider: result.providerId || 'moz'
+          provider: activeProviderId
         });
       }
 
@@ -103,7 +109,7 @@ export const getOverview = async (req, res) => {
         backlinksSaved: backlinkSaveResult.upsertedCount,
         backlinksUpdated: backlinkSaveResult.updatedCount || 0,
         totalProcessedBacklinks: backlinkSaveResult.totalProcessed,
-        backlinkWarning: backlinkSaveResult.backlinkWarning || null
+        backlinkWarning: backlinkSaveResult.backlinkWarning || rowFetchWarning || null
       };
     } catch (storageError) {
       // Log DB failure without failing the user's data presentation
@@ -270,12 +276,13 @@ export const syncSeoData = async (req, res) => {
     const overview = await seoService.getOverview(website.domain, { forceRefresh: true });
 
     // Save snapshot
+    const activeProviderId = overview.providerId || seoService.provider?.id || 'dataforseo';
     const snapshotResult = await backlinkStorageService.saveSnapshot({
       userId: req.user._id,
       websiteId: website._id,
       domain: website.domain,
       seoData: overview,
-      provider: overview.providerId || 'moz'
+      provider: activeProviderId
     });
 
     // Fetch backlinks and persist strictly within atomic backlinkRows quota
@@ -284,7 +291,10 @@ export const syncSeoData = async (req, res) => {
     let backlinkWarning = null;
 
     try {
-      backlinkRows = await seoService.fetchBacklinks(website.domain, { limit: 50 });
+      backlinkRows = await seoService.fetchBacklinks(website.domain, {
+        limit: 50,
+        forceRefresh: true
+      });
     } catch (e) {
       console.warn(`[Sync SEO] Backlink row fetch note: ${e.message}`);
       backlinkWarning = e.message;
@@ -294,7 +304,7 @@ export const syncSeoData = async (req, res) => {
       userId: req.user._id,
       websiteId: website._id,
       backlinksList: backlinkRows,
-      provider: overview.providerId || 'moz'
+      provider: activeProviderId
     });
 
     if (backlinkSaveResult.backlinkWarning && !backlinkWarning) {
@@ -334,7 +344,7 @@ function handleSeoError(error, res) {
   console.error(`[SEO API Error] (${status}):`, error.message);
 
   if (error.code === 'PROVIDER_UNCONFIGURED') {
-    const isMoz = (process.env.SEO_PROVIDER || 'moz').toLowerCase() === 'moz';
+    const isMoz = (process.env.SEO_PROVIDER || 'dataforseo').toLowerCase().trim() === 'moz';
     return res.status(503).json({
       success: false,
       code: 'PROVIDER_UNCONFIGURED',
@@ -348,7 +358,7 @@ function handleSeoError(error, res) {
           }
         : {
             provider: 'DataForSEO',
-            requiredEnvVars: ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'],
+            requiredEnvVars: ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD', 'SEO_PROVIDER'],
             signupUrl: 'https://app.dataforseo.com/register',
             docsUrl: 'https://docs.dataforseo.com/v3/backlinks/summary/live/'
           })
@@ -359,6 +369,14 @@ function handleSeoError(error, res) {
     return res.status(401).json({
       success: false,
       code: 'PROVIDER_AUTH_FAILED',
+      message: error.message
+    });
+  }
+
+  if (error.code === 'PROVIDER_FORBIDDEN') {
+    return res.status(403).json({
+      success: false,
+      code: 'PROVIDER_FORBIDDEN',
       message: error.message
     });
   }

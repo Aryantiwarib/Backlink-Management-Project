@@ -134,7 +134,7 @@ export const KpiCards = () => {
     },
     {
       id: 'domain-authority',
-      title: 'Moz Domain Authority',
+      title: 'Domain Authority / Rating',
       value: metrics.domainAuthority?.current !== null ? metrics.domainAuthority?.current : 'N/A',
       subValue: '/ 100',
       progress: metrics.domainAuthority?.current || 0,
@@ -145,7 +145,7 @@ export const KpiCards = () => {
     },
     {
       id: 'page-authority',
-      title: 'Moz Page Authority',
+      title: 'Page Authority',
       value: metrics.pageAuthority?.current !== null ? metrics.pageAuthority?.current : 'N/A',
       subValue: '/ 100',
       progress: metrics.pageAuthority?.current || 0,

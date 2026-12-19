@@ -174,8 +174,8 @@ export const SeoToolsPage = () => {
     }
   }, [activeWebsite, loadLatestSnapshot, loadSavedBacklinks]);
 
-  // Determine active provider identity (defaults to 'moz')
-  const activeProviderId = providerStatus?.id || seoData?.providerId || 'moz';
+  // Determine active provider identity from backend status (defaults to 'dataforseo')
+  const activeProviderId = providerStatus?.id || seoData?.providerId || 'dataforseo';
   const isMoz = activeProviderId === 'moz';
 
   // Fetch SEO metrics from provider and persist to database
@@ -587,7 +587,7 @@ export const SeoToolsPage = () => {
             <div className="flex items-center gap-2 flex-wrap">
               <span className="w-2 h-2 rounded-full bg-emerald-400" />
               <span>
-                Provider: <strong className="text-text-primary">{seoData?.provider || latestSnapshot?.provider || 'Moz API'}</strong>
+                Provider: <strong className="text-text-primary">{seoData?.provider || latestSnapshot?.provider || 'SEO Provider'}</strong>
               </span>
               <span>•</span>
               <span>
@@ -751,7 +751,7 @@ export const SeoToolsPage = () => {
                   </div>
                   <div className="flex items-baseline gap-2">
                     <span className="text-3xl font-extrabold text-text-primary font-mono">
-                      {spamScore !== null ? `${spamScore}%` : '0%'}
+                      {spamScore !== null ? `${spamScore}%` : 'N/A'}
                     </span>
                     <span
                       className={`text-xs font-semibold px-2 py-0.5 rounded-md ${

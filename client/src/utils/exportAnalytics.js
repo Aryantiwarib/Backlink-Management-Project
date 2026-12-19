@@ -38,8 +38,8 @@ export const downloadAnalyticsCsv = (reportData, filename) => {
 
     csv += formatRow('Total Backlinks', k.totalBacklinks);
     csv += formatRow('Referring Domains', k.referringDomains);
-    csv += formatRow('Moz Domain Authority (DA)', k.domainAuthority);
-    csv += formatRow('Moz Page Authority (PA)', k.pageAuthority);
+    csv += formatRow('Domain Authority / Rating', k.domainAuthority);
+    csv += formatRow('Page Authority', k.pageAuthority);
     csv += formatRow('New Backlinks (Period)', k.newBacklinks);
     csv += formatRow('Lost Backlinks (Period)', k.lostBacklinks);
     csv += formatRow('Active Campaigns', k.activeCampaigns);

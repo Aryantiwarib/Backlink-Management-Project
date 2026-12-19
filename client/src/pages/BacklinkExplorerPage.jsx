@@ -194,7 +194,7 @@ export const BacklinkExplorerPage = () => {
   // Live Moz Synchronization Handler
   const handleSyncMozData = async () => {
     if (!activeWebsite?._id && !activeWebsite?.id) {
-      addToast('Please select a website before syncing Moz data.', 'warning');
+      addToast('Please select a website before syncing SEO data.', 'warning');
       return;
     }
 
@@ -209,7 +209,7 @@ export const BacklinkExplorerPage = () => {
       const savedCount = res.backlinksSaved ?? res.storage?.backlinksSaved ?? 0;
 
       addToast(
-        res.message || `Successfully synchronized ${savedCount} backlink${savedCount === 1 ? '' : 's'} from Moz into database.`,
+        res.message || `Successfully synchronized ${savedCount} backlink${savedCount === 1 ? '' : 's'} into database.`,
         'success'
       );
 
@@ -220,8 +220,8 @@ export const BacklinkExplorerPage = () => {
         queryClient.invalidateQueries({ queryKey: ['dashboard', siteId] })
       ]);
     } catch (err) {
-      console.error('Failed to sync Moz data:', err);
-      addToast(err.message || 'Failed to sync backlink data from Moz API.', 'error');
+      console.error('Failed to sync SEO data:', err);
+      addToast(err.message || 'Failed to sync backlink data from SEO provider.', 'error');
     } finally {
       setSyncingMoz(false);
     }
@@ -312,10 +312,10 @@ export const BacklinkExplorerPage = () => {
             onClick={handleSyncMozData}
             disabled={syncingMoz || loading}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-semibold transition-all shadow-glow-brand disabled:opacity-50"
-            title="Fetch and persist live backlinks from Moz API"
+            title="Fetch and persist live backlinks from your active SEO provider"
           >
             <RefreshCw className={`w-3.5 h-3.5 stroke-[2.5] ${syncingMoz ? 'animate-spin' : ''}`} />
-            <span>{syncingMoz ? 'Syncing Moz...' : 'Sync Moz Data'}</span>
+            <span>{syncingMoz ? 'Syncing SEO...' : 'Sync SEO Data'}</span>
           </button>
         </div>
       </div>

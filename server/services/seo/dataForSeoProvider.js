@@ -4,6 +4,87 @@
  * Implements direct HTTP integration with the official DataForSEO Backlinks API v3.
  * Official Docs: https://docs.dataforseo.com/v3/backlinks/summary/live/
  */
+import { normalizeDomain, extractDomainFromUrl } from './mozProvider.js';
+
+const PLACEHOLDER_CREDENTIAL_PATTERNS = [
+  /^your_dataforseo_/i,
+  /^your_login/i,
+  /^your_email/i,
+  /^your_api_password/i,
+  /^your_password/i,
+  /^changeme$/i,
+  /^placeholder$/i
+];
+
+function isValidCredentialValue(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return !PLACEHOLDER_CREDENTIAL_PATTERNS.some((rx) => rx.test(trimmed));
+}
+
+function createProviderError(message, code, status = 500, extra = {}) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = status;
+  Object.assign(err, extra);
+  return err;
+}
+
+function mapDataForSeoStatusCode(statusCode, statusMessage, fallbackCode = 'PROVIDER_API_ERROR') {
+  const numeric = Number(statusCode);
+  const cleanMessage = String(statusMessage || '').trim();
+
+  if (numeric === 40100 || numeric === 40101) {
+    return createProviderError(
+      'DataForSEO authentication failed. Please verify DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD.',
+      'PROVIDER_AUTH_FAILED',
+      401,
+      { providerStatusCode: numeric }
+    );
+  }
+
+  if (numeric === 40202 || numeric === 40102) {
+    return createProviderError(
+      'DataForSEO rate limit exceeded. Please wait before sending another request.',
+      'PROVIDER_RATE_LIMIT',
+      429,
+      { providerStatusCode: numeric }
+    );
+  }
+
+  if (numeric === 40200 || numeric === 40201 || numeric === 40203 || numeric === 40204) {
+    return createProviderError(
+      cleanMessage || 'DataForSEO account has insufficient balance/credits to complete this request.',
+      'PROVIDER_INSUFFICIENT_FUNDS',
+      402,
+      { providerStatusCode: numeric }
+    );
+  }
+
+  if (numeric >= 40300 && numeric < 40400) {
+    return createProviderError(
+      `DataForSEO access denied (${numeric}): ${cleanMessage || 'Verify DataForSEO Backlinks API access.'}`,
+      'PROVIDER_FORBIDDEN',
+      403,
+      { providerStatusCode: numeric }
+    );
+  }
+
+  const httpStatus = numeric >= 50000 ? 502 : 400;
+  return createProviderError(
+    `DataForSEO error${numeric ? ` (${numeric})` : ''}: ${cleanMessage || 'Unrecognized error from provider'}`,
+    fallbackCode,
+    httpStatus,
+    { providerStatusCode: numeric || null }
+  );
+}
+
+function parseValidDateOrNull(rawDate) {
+  if (!rawDate) return null;
+  const parsed = new Date(rawDate);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
 
 export class DataForSeoProvider {
   constructor() {
@@ -14,12 +95,13 @@ export class DataForSeoProvider {
   }
 
   /**
-   * Check if credentials are configured in environment variables
+   * Check if non-placeholder credentials are configured in environment variables
    */
   isConfigured() {
-    const login = process.env.DATAFORSEO_LOGIN;
-    const password = process.env.DATAFORSEO_PASSWORD;
-    return !!(login && login.trim() && password && password.trim());
+    return (
+      isValidCredentialValue(process.env.DATAFORSEO_LOGIN) &&
+      isValidCredentialValue(process.env.DATAFORSEO_PASSWORD)
+    );
   }
 
   /**
@@ -27,6 +109,14 @@ export class DataForSeoProvider {
    */
   getStatus() {
     const configured = this.isConfigured();
+    const missingEnvVars = [];
+    if (!isValidCredentialValue(process.env.DATAFORSEO_LOGIN)) {
+      missingEnvVars.push('DATAFORSEO_LOGIN');
+    }
+    if (!isValidCredentialValue(process.env.DATAFORSEO_PASSWORD)) {
+      missingEnvVars.push('DATAFORSEO_PASSWORD');
+    }
+
     return {
       provider: this.name,
       id: this.id,
@@ -46,15 +136,17 @@ export class DataForSeoProvider {
         'dofollowBacklinks',
         'nofollowBacklinks',
         'brokenBacklinks',
+        'brokenPages',
         'spamScore',
         'crawledPages'
       ],
-      missingEnvVars: configured
-        ? []
-        : [
-            !process.env.DATAFORSEO_LOGIN ? 'DATAFORSEO_LOGIN' : null,
-            !process.env.DATAFORSEO_PASSWORD ? 'DATAFORSEO_PASSWORD' : null
-          ].filter(Boolean)
+      unsupportedMetrics: [
+        'pageAuthority',
+        'newBacklinks',
+        'lostBacklinks'
+      ],
+      missingEnvVars,
+      attribution: 'Data provided by DataForSEO Backlinks API v3'
     };
   }
 
@@ -62,40 +154,33 @@ export class DataForSeoProvider {
    * Generate Basic Auth header
    */
   getAuthHeader() {
-    const login = process.env.DATAFORSEO_LOGIN?.trim();
-    const password = process.env.DATAFORSEO_PASSWORD?.trim();
-    if (!login || !password) {
-      throw new Error(
-        'DataForSEO credentials missing. Please set DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD in server/.env.'
+    if (!this.isConfigured()) {
+      throw createProviderError(
+        'SEO Data Provider (DataForSEO) is not configured. Please set valid DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD environment variables.',
+        'PROVIDER_UNCONFIGURED',
+        503,
+        {
+          setup: {
+            provider: 'DataForSEO',
+            requiredEnvVars: ['DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD'],
+            signupUrl: 'https://app.dataforseo.com/register',
+            docsUrl: 'https://docs.dataforseo.com/v3/backlinks/summary/live/'
+          }
+        }
       );
     }
+    const login = process.env.DATAFORSEO_LOGIN.trim();
+    const password = process.env.DATAFORSEO_PASSWORD.trim();
     const token = Buffer.from(`${login}:${password}`).toString('base64');
     return `Basic ${token}`;
   }
 
   /**
-   * Fetch live backlink and domain summary from DataForSEO
-   * @param {string} domain - Normalized target domain (e.g. "example.com")
-   * @returns {Promise<Object>} Normalized SEO metrics
+   * Execute an authenticated POST request against DataForSEO v3 with 12s timeout and typed error handling
    */
-  async fetchBacklinkSummary(domain) {
-    if (!this.isConfigured()) {
-      const err = new Error(
-        'SEO Data Provider (DataForSEO) is not configured. Please add DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD to server/.env.'
-      );
-      err.code = 'PROVIDER_UNCONFIGURED';
-      err.status = 503;
-      throw err;
-    }
-
-    const endpoint = `${this.apiBase}/backlinks/summary/live`;
-    const payload = [
-      {
-        target: domain,
-        internal_list_limit: 10,
-        include_subdomains: true
-      }
-    ];
+  async postJson(path, payload, cleanDomain) {
+    const authHeader = this.getAuthHeader();
+    const endpoint = `${this.apiBase}${path}`;
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
@@ -105,98 +190,167 @@ export class DataForSeoProvider {
       response = await fetch(endpoint, {
         method: 'POST',
         headers: {
-          Authorization: this.getAuthHeader(),
+          Authorization: authHeader,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(payload),
         signal: controller.signal
       });
     } catch (fetchError) {
-      clearTimeout(timeoutId);
-      if (fetchError.name === 'AbortError') {
-        const timeoutError = new Error(
-          `DataForSEO request timed out after ${this.timeoutMs / 1000}s while querying ${domain}.`
+      if (fetchError?.name === 'AbortError') {
+        throw createProviderError(
+          `DataForSEO request timed out after ${this.timeoutMs / 1000}s while querying ${cleanDomain}.`,
+          'PROVIDER_TIMEOUT',
+          504
         );
-        timeoutError.code = 'PROVIDER_TIMEOUT';
-        timeoutError.status = 504;
-        throw timeoutError;
       }
-      const netError = new Error(`Network failure communicating with DataForSEO: ${fetchError.message}`);
-      netError.code = 'PROVIDER_NETWORK_ERROR';
-      netError.status = 502;
-      throw netError;
+      throw createProviderError(
+        `Network failure communicating with DataForSEO: ${fetchError?.message || 'Network error'}`,
+        'PROVIDER_NETWORK_ERROR',
+        502
+      );
     } finally {
       clearTimeout(timeoutId);
     }
 
-    // Handle HTTP-level errors
     if (!response.ok) {
+      const rawText = await response.text().catch(() => '');
+      let parsedBody = null;
+      try {
+        parsedBody = rawText ? JSON.parse(rawText) : null;
+      } catch (_) {
+        parsedBody = null;
+      }
+      const upstreamMessage =
+        parsedBody?.status_message ||
+        parsedBody?.tasks?.[0]?.status_message ||
+        parsedBody?.message ||
+        rawText ||
+        response.statusText;
+
       if (response.status === 401) {
-        const authErr = new Error(
-          'DataForSEO authentication failed. Please verify DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD in server/.env.'
+        throw createProviderError(
+          'DataForSEO authentication failed. Please verify DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD in server environment configuration.',
+          'PROVIDER_AUTH_FAILED',
+          401
         );
-        authErr.code = 'PROVIDER_AUTH_FAILED';
-        authErr.status = 401;
-        throw authErr;
       }
 
       if (response.status === 402) {
-        const paymentErr = new Error(
-          'DataForSEO account has insufficient balance/credits to complete this request.'
+        throw createProviderError(
+          'DataForSEO account has insufficient balance/credits to complete this request.',
+          'PROVIDER_INSUFFICIENT_FUNDS',
+          402
         );
-        paymentErr.code = 'PROVIDER_INSUFFICIENT_FUNDS';
-        paymentErr.status = 402;
-        throw paymentErr;
+      }
+
+      if (response.status === 403) {
+        throw createProviderError(
+          `DataForSEO access denied (HTTP 403): ${String(upstreamMessage || 'Forbidden').slice(0, 240)}. Check DataForSEO Backlinks API subscription or IP restrictions.`,
+          'PROVIDER_FORBIDDEN',
+          403
+        );
       }
 
       if (response.status === 429) {
-        const rateErr = new Error(
-          'DataForSEO rate limit exceeded. Please wait a moment before sending another request.'
+        throw createProviderError(
+          'DataForSEO rate limit exceeded. Please wait a moment before sending another request.',
+          'PROVIDER_RATE_LIMIT',
+          429
         );
-        rateErr.code = 'PROVIDER_RATE_LIMIT';
-        rateErr.status = 429;
-        throw rateErr;
       }
 
-      const rawText = await response.text().catch(() => '');
-      const genericErr = new Error(
-        `DataForSEO returned HTTP ${response.status}: ${rawText || response.statusText}`
+      throw createProviderError(
+        `DataForSEO returned HTTP ${response.status}: ${String(upstreamMessage || 'Upstream HTTP error').slice(0, 240)}`,
+        'PROVIDER_HTTP_ERROR',
+        response.status
       );
-      genericErr.code = 'PROVIDER_HTTP_ERROR';
-      genericErr.status = response.status;
-      throw genericErr;
     }
 
-    const data = await response.json();
-    return this.normalizeBacklinkSummaryResponse(domain, data);
+    try {
+      return await response.json();
+    } catch (_) {
+      throw createProviderError(
+        'DataForSEO returned an unreadable JSON response.',
+        'PROVIDER_INVALID_RESPONSE',
+        502
+      );
+    }
   }
 
   /**
-   * Normalize DataForSEO raw response into our canonical Linkora schema
+   * Validate DataForSEO envelope and return primary task object
    */
-  normalizeBacklinkSummaryResponse(domain, rawResponse) {
-    // DataForSEO API status check
-    if (rawResponse.status_code && rawResponse.status_code !== 20000) {
-      const err = new Error(
-        `DataForSEO error: ${rawResponse.status_message || 'Unrecognized error from provider'}`
+  extractValidatedTask(rawResponse) {
+    if (!rawResponse || typeof rawResponse !== 'object') {
+      throw createProviderError(
+        'DataForSEO returned an empty or invalid response envelope.',
+        'PROVIDER_INVALID_RESPONSE',
+        502
       );
-      err.code = 'PROVIDER_API_ERROR';
-      err.status = 400;
-      err.details = rawResponse;
-      throw err;
+    }
+
+    if (rawResponse.status_code && rawResponse.status_code !== 20000) {
+      throw mapDataForSeoStatusCode(
+        rawResponse.status_code,
+        rawResponse.status_message,
+        'PROVIDER_API_ERROR'
+      );
     }
 
     const task = rawResponse.tasks?.[0];
-    if (!task) {
-      throw new Error('DataForSEO returned an empty task payload.');
+    if (!task || typeof task !== 'object') {
+      throw createProviderError(
+        'DataForSEO returned an empty task payload.',
+        'PROVIDER_TASK_ERROR',
+        502
+      );
     }
 
     if (task.status_code && task.status_code !== 20000) {
-      const err = new Error(`DataForSEO task failed: ${task.status_message || 'Task error'}`);
-      err.code = 'PROVIDER_TASK_ERROR';
-      err.status = 400;
-      throw err;
+      throw mapDataForSeoStatusCode(
+        task.status_code,
+        task.status_message,
+        'PROVIDER_TASK_ERROR'
+      );
     }
+
+    return task;
+  }
+
+  /**
+   * Fetch live backlink and domain summary from DataForSEO
+   * @param {string} domain - Target domain or URL (e.g. "example.com")
+   * @returns {Promise<Object>} Normalized SEO metrics
+   */
+  async fetchBacklinkSummary(domain) {
+    const cleanDomain = normalizeDomain(domain);
+    if (!cleanDomain) {
+      throw createProviderError(
+        'A valid domain is required to fetch SEO metrics.',
+        'INVALID_DOMAIN',
+        400
+      );
+    }
+
+    const payload = [
+      {
+        target: cleanDomain,
+        internal_list_limit: 10,
+        include_subdomains: true
+      }
+    ];
+
+    const data = await this.postJson('/backlinks/summary/live', payload, cleanDomain);
+    return this.normalizeBacklinkSummaryResponse(cleanDomain, data);
+  }
+
+  /**
+   * Normalize DataForSEO raw summary response into our canonical Linkora schema
+   */
+  normalizeBacklinkSummaryResponse(domain, rawResponse) {
+    const cleanDomain = normalizeDomain(domain) || String(domain || '').trim().toLowerCase();
+    const task = this.extractValidatedTask(rawResponse);
 
     const result = task.result?.[0];
     const summary = result?.items?.[0] || {};
@@ -210,8 +364,10 @@ export class DataForSeoProvider {
     const metrics = {
       totalBacklinks: typeof summary.backlinks === 'number' ? summary.backlinks : null,
       referringDomains: typeof summary.referring_domains === 'number' ? summary.referring_domains : null,
-      domainRating: domainRating,
-      rawRank: rawRank,
+      domainRating,
+      domainAuthority: domainRating,
+      pageAuthority: null,
+      rawRank,
       referringMainDomains: typeof summary.referring_main_domains === 'number' ? summary.referring_main_domains : null,
       referringIps: typeof summary.referring_ips === 'number' ? summary.referring_ips : null,
       referringSubnets: typeof summary.referring_subnets === 'number' ? summary.referring_subnets : null,
@@ -219,9 +375,9 @@ export class DataForSeoProvider {
       nofollowBacklinks: typeof attributes.nofollow === 'number' ? attributes.nofollow : null,
       brokenBacklinks: typeof summary.broken_backlinks === 'number' ? summary.broken_backlinks : null,
       brokenPages: typeof summary.broken_pages === 'number' ? summary.broken_pages : null,
-      spamScore: typeof summary.backlinks_spam_score === 'number' ? summary.backlinks_spam_score : null,
+      spamScore: typeof summary.backlinks_spam_score === 'number' ? Math.round(summary.backlinks_spam_score) : null,
       crawledPages: typeof summary.crawled_pages === 'number' ? summary.crawled_pages : null,
-      newBacklinks: null, // Specific new/lost time-series requires historical API calls (Phase 5)
+      newBacklinks: null,
       lostBacklinks: null
     };
 
@@ -229,6 +385,8 @@ export class DataForSeoProvider {
       totalBacklinks: metrics.totalBacklinks !== null,
       referringDomains: metrics.referringDomains !== null,
       domainRating: metrics.domainRating !== null,
+      domainAuthority: metrics.domainAuthority !== null,
+      pageAuthority: false,
       rawRank: metrics.rawRank !== null,
       referringMainDomains: metrics.referringMainDomains !== null,
       referringIps: metrics.referringIps !== null,
@@ -245,12 +403,13 @@ export class DataForSeoProvider {
 
     return {
       success: true,
-      domain,
+      domain: cleanDomain,
       provider: this.name,
       providerId: this.id,
-      cost: task.cost || rawResponse.cost || null,
+      cost: task.cost ?? rawResponse.cost ?? null,
       data: metrics,
       availability,
+      attribution: 'Data provided by DataForSEO Backlinks API v3',
       fetchedAt: new Date().toISOString()
     };
   }
@@ -260,59 +419,109 @@ export class DataForSeoProvider {
    * POST https://api.dataforseo.com/v3/backlinks/backlinks/live
    */
   async fetchBacklinks(domain, { limit = 25 } = {}) {
-    if (!this.isConfigured()) {
-      return [];
+    const cleanDomain = normalizeDomain(domain);
+    if (!cleanDomain) {
+      throw createProviderError(
+        'A valid domain is required to fetch backlinks.',
+        'INVALID_DOMAIN',
+        400
+      );
     }
 
-    const endpoint = `${this.apiBase}/backlinks/backlinks/live`;
     const payload = [
       {
-        target: domain,
-        limit: Math.min(Math.max(1, limit), 50),
+        target: cleanDomain,
+        limit: Math.min(Math.max(1, Number(limit) || 25), 50),
         mode: 'as_is'
       }
     ];
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
+    const raw = await this.postJson('/backlinks/backlinks/live', payload, cleanDomain);
+    return this.normalizeBacklinksResponse(cleanDomain, raw);
+  }
 
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: this.getAuthHeader()
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal
-      });
-
-      if (!response.ok) return [];
-
-      const raw = await response.json();
-      const items = raw.tasks?.[0]?.result?.[0]?.items || [];
-
-      return items.map((item) => ({
-        sourceUrl: item.url_from || '',
-        targetUrl: item.url_to || `https://${domain}`,
-        anchorText: item.anchor || '',
-        linkType: item.dofollow ? 'dofollow' : 'nofollow',
-        sourceDomainAuthority: typeof item.rank === 'number' ? Math.round(item.rank / 10) : null,
-        sourcePageAuthority: typeof item.page_from_rank === 'number' ? Math.round(item.page_from_rank / 10) : null,
-        firstSeen: item.first_seen ? new Date(item.first_seen) : null,
-        lastSeen: item.last_seen ? new Date(item.last_seen) : null,
-        provider: this.id,
-        meta: {
-          isBroken: !!item.is_broken,
-          sourceTitle: item.page_from_title || ''
-        }
-      })).filter((b) => b.sourceUrl && b.targetUrl);
-    } catch (err) {
-      console.warn('[DataForSeoProvider] fetchBacklinks error:', err.message);
+  /**
+   * Normalize DataForSEO Backlinks API v3 row items into Linkora canonical backlink records
+   */
+  normalizeBacklinksResponse(domain, rawResponse) {
+    const cleanDomain = normalizeDomain(domain) || String(domain || '').trim().toLowerCase();
+    const task = this.extractValidatedTask(rawResponse);
+    const items = task.result?.[0]?.items;
+    if (!Array.isArray(items) || items.length === 0) {
       return [];
-    } finally {
-      clearTimeout(timeoutId);
     }
+
+    return items
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+
+        const rawSource = typeof item.url_from === 'string' ? item.url_from.trim() : '';
+        if (!rawSource) return null;
+
+        const sourceUrl =
+          rawSource.startsWith('http://') || rawSource.startsWith('https://')
+            ? rawSource
+            : `https://${rawSource}`;
+
+        const rawTarget =
+          typeof item.url_to === 'string' && item.url_to.trim()
+            ? item.url_to.trim()
+            : `https://${cleanDomain}`;
+        const targetUrl =
+          rawTarget.startsWith('http://') || rawTarget.startsWith('https://')
+            ? rawTarget
+            : `https://${rawTarget}`;
+
+        const sourceDomain = (
+          normalizeDomain(item.domain_from) ||
+          extractDomainFromUrl(sourceUrl)
+        ).toLowerCase();
+
+        const rawDomainRank =
+          typeof item.domain_from_rank === 'number'
+            ? item.domain_from_rank
+            : typeof item.rank === 'number'
+              ? item.rank
+              : null;
+
+        const sourceDomainAuthority =
+          rawDomainRank !== null ? Math.round(rawDomainRank / 10) : null;
+
+        const sourcePageAuthority =
+          typeof item.page_from_rank === 'number'
+            ? Math.round(item.page_from_rank / 10)
+            : null;
+
+        const linkType =
+          typeof item.dofollow === 'boolean'
+            ? item.dofollow
+              ? 'dofollow'
+              : 'nofollow'
+            : 'unknown';
+
+        return {
+          sourceUrl,
+          sourceDomain,
+          targetUrl,
+          anchorText: typeof item.anchor === 'string' ? item.anchor.trim() : '',
+          linkType,
+          sourceDomainAuthority,
+          sourcePageAuthority,
+          firstSeen: parseValidDateOrNull(item.first_seen),
+          lastSeen: parseValidDateOrNull(item.last_seen),
+          provider: this.id,
+          meta: {
+            isBroken: Boolean(item.is_broken),
+            sourceTitle: typeof item.page_from_title === 'string' ? item.page_from_title.trim() : '',
+            spamScore:
+              typeof item.backlink_spam_score === 'number'
+                ? Math.round(item.backlink_spam_score)
+                : null,
+            nofollow: typeof item.dofollow === 'boolean' ? !item.dofollow : null
+          }
+        };
+      })
+      .filter((b) => b && b.sourceUrl && b.targetUrl);
   }
 }
 

@@ -103,7 +103,7 @@ export const ExecutiveReportModal = ({ isOpen, onClose, reportData }) => {
                 <div className="text-xl font-black font-mono text-text-primary print:text-black mt-1">
                   {formatNumber(executiveSummary?.totalBacklinks)}
                 </div>
-                <div className="text-[10px] text-text-muted print:text-slate-400">Moz Global Index</div>
+                <div className="text-[10px] text-text-muted print:text-slate-400">External SEO Index</div>
               </div>
 
               <div className="bg-[#101318] print:bg-slate-100 p-4 rounded-xl border border-white/[0.06] print:border-slate-200">
@@ -118,7 +118,7 @@ export const ExecutiveReportModal = ({ isOpen, onClose, reportData }) => {
 
               <div className="bg-[#101318] print:bg-slate-100 p-4 rounded-xl border border-white/[0.06] print:border-slate-200">
                 <div className="text-[10px] uppercase font-bold text-text-muted print:text-slate-500">
-                  Moz Domain Authority
+                  Domain Authority / Rating
                 </div>
                 <div className="text-xl font-black font-mono text-emerald-400 print:text-emerald-700 mt-1">
                   {executiveSummary?.domainAuthority ?? 'N/A'}

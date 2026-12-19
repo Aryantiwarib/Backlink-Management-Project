@@ -145,7 +145,7 @@ export const BacklinkTable = ({
             No Backlinks Stored for {website?.domain || 'this website'}
           </h3>
           <p className="text-xs text-text-muted mt-1 leading-relaxed">
-            You haven't synced or imported any backlink records for this website yet. Fetch real metrics from the Moz API in SEO Tools to populate your database.
+            You haven't synced or imported any backlink records for this website yet. Fetch real metrics from your SEO provider in SEO Tools to populate your database.
           </p>
         </div>
         <button
@@ -153,7 +153,7 @@ export const BacklinkTable = ({
           className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-semibold transition-all shadow-glow-brand"
         >
           <Wrench className="w-3.5 h-3.5" />
-          <span>Go to SEO Tools & Sync Moz Data</span>
+          <span>Go to SEO Tools & Sync SEO Data</span>
         </button>
       </div>
     );
