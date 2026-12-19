@@ -283,10 +283,18 @@ export const LoginPage = () => {
           </Link>
         </p>
 
-        {/* Security badge */}
-        <div className="flex items-center justify-center gap-1.5 text-[11px] text-text-muted pt-2">
-          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-          <span>Google OAuth 2.0 & Passport.js Session-Secured</span>
+        {/* Security badge & Privacy Policy link */}
+        <div className="flex flex-col items-center justify-center gap-1.5 text-[11px] text-text-muted pt-2">
+          <div className="flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Google OAuth 2.0 & Passport.js Session-Secured</span>
+          </div>
+          <Link
+            to="/privacy-policy"
+            className="text-text-secondary hover:text-emerald-400 transition-colors underline-offset-2 hover:underline"
+          >
+            Privacy Policy
+          </Link>
         </div>
       </div>
     </div>
