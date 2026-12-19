@@ -68,8 +68,8 @@ export const DashboardProvider = ({ children }) => {
         { Metric: 'Last Updated', Value: dashboardData.lastUpdated || '' },
         { Metric: 'Total Backlinks', Value: metrics.totalBacklinks?.current ?? 'N/A' },
         { Metric: 'Referring Domains', Value: metrics.referringDomains?.current ?? 'N/A' },
-        { Metric: 'Moz Domain Authority (DA)', Value: metrics.domainAuthority?.current ?? 'N/A' },
-        { Metric: 'Moz Page Authority (PA)', Value: metrics.pageAuthority?.current ?? 'N/A' },
+        { Metric: 'Domain Authority / Rating', Value: metrics.domainAuthority?.current ?? 'N/A' },
+        { Metric: 'Page Authority', Value: metrics.pageAuthority?.current ?? 'N/A' },
         { Metric: 'Spam Score', Value: metrics.spamScore?.current !== null ? `${metrics.spamScore?.current}%` : 'N/A' },
         { Metric: 'Total Indexed Backlinks', Value: dashboardData.linkAttributes?.total || 0 },
         { Metric: 'Dofollow Ratio', Value: `${dashboardData.linkAttributes?.dofollowRatio || 0}%` }

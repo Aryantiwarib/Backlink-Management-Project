@@ -365,7 +365,7 @@ export const BacklinkAnalysisView = ({ websiteId, domain }) => {
                 Referring Page Domain Authority Distribution
               </h3>
               <p className="text-xs text-text-muted mt-0.5">
-                Distribution of source linking pages categorized by Moz DA tiers
+                Distribution of source linking pages categorized by Domain Authority / Rating tiers
               </p>
             </div>
             <Award className="w-4 h-4 text-text-muted" />

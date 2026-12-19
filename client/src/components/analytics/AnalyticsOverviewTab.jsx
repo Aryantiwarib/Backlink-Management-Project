@@ -22,7 +22,7 @@ const KPI_CONFIG = [
     icon: Link2,
     iconColor: 'text-emerald-400',
     bgColor: 'bg-emerald-500/10 border-emerald-500/20',
-    description: 'Moz Global Index external links'
+    description: 'External SEO Index links'
   },
   {
     key: 'referringDomains',
@@ -34,7 +34,7 @@ const KPI_CONFIG = [
   },
   {
     key: 'domainAuthority',
-    label: 'Moz Domain Authority',
+    label: 'Domain Authority / Rating',
     icon: Award,
     iconColor: 'text-emerald-400',
     bgColor: 'bg-emerald-500/10 border-emerald-500/20',
@@ -42,7 +42,7 @@ const KPI_CONFIG = [
   },
   {
     key: 'pageAuthority',
-    label: 'Moz Page Authority',
+    label: 'Page Authority',
     icon: Sparkles,
     iconColor: 'text-emerald-400',
     bgColor: 'bg-emerald-500/10 border-emerald-500/20',

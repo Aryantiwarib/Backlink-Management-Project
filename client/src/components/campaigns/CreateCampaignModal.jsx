@@ -500,7 +500,7 @@ export const CreateCampaignModal = ({ isOpen, onClose, onCreate }) => {
                     />
                     <div>
                       <span className="font-semibold text-text-primary block">Competitor Backlinks</span>
-                      <span className="text-[10px] text-text-muted">Moz competitor link analysis</span>
+                      <span className="text-[10px] text-text-muted">Competitor link analysis</span>
                     </div>
                   </label>
                 </div>

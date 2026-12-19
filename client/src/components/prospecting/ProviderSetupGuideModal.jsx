@@ -24,7 +24,7 @@ export const ProviderSetupGuideModal = ({ isOpen, onClose }) => {
 
         <div className="p-6 overflow-y-auto space-y-5 text-xs text-text-secondary leading-relaxed">
           <p>
-            LINKORA natively supports <strong>Competitor Backlink Discovery</strong> using your existing Moz API integration without any extra setup.
+            LINKORA natively supports <strong>Competitor Backlink Discovery</strong> using your active SEO provider (DataForSEO or Moz) without any extra setup.
           </p>
           <p>
             To additionally enable <strong>Keyword & Topic Web Search</strong>, you can configure either of the following official search API keys in your <code className="text-emerald-400 bg-white/[0.04] px-1.5 py-0.5 rounded font-mono">server/.env</code> file:

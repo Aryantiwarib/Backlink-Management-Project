@@ -33,7 +33,7 @@ export class BacklinkStorageService {
    * @param {string} params.provider - 'moz' or 'dataforseo'
    * @returns {Promise<Object>} { snapshot, isNew, updatedExisting }
    */
-  async saveSnapshot({ userId, websiteId, domain, seoData, provider = 'moz' }) {
+  async saveSnapshot({ userId, websiteId, domain, seoData, provider = 'dataforseo' }) {
     if (!userId || !websiteId || !domain || !seoData) {
       throw new Error('Missing required parameters to save SEO snapshot.');
     }
@@ -172,7 +172,7 @@ export class BacklinkStorageService {
    * @param {boolean} [params.allowInsert=true]
    * @returns {Promise<Object>} { totalProcessed, upsertedCount, insertedCount, updatedCount }
    */
-  async saveBacklinks({ userId, websiteId, backlinksList = [], provider = 'moz', allowInsert = true }) {
+  async saveBacklinks({ userId, websiteId, backlinksList = [], provider = 'dataforseo', allowInsert = true }) {
     if (!userId || !websiteId) {
       throw new Error('userId and websiteId are required to persist backlinks.');
     }
@@ -194,6 +194,12 @@ export class BacklinkStorageService {
         targetUrl: item.targetUrl
       };
 
+      const derivedStatus = item.meta?.isBroken
+        ? 'broken'
+        : item.status === 'broken' || item.status === 'lost'
+          ? item.status
+          : 'active';
+
       const update = {
         $set: {
           userId,
@@ -204,8 +210,8 @@ export class BacklinkStorageService {
           sourcePageAuthority: item.sourcePageAuthority ?? null,
           lastSeen: item.lastSeen || new Date(),
           fetchedAt: new Date(),
-          status: 'active',
-          provider: (item.provider || provider || 'moz').toLowerCase(),
+          status: derivedStatus,
+          provider: (item.provider || provider || 'dataforseo').toLowerCase(),
           meta: item.meta || {}
         },
         $setOnInsert: {
@@ -265,7 +271,7 @@ export class BacklinkStorageService {
    * - New backlinks reserve quota atomically upfront via reserveUpToQuota.
    * - Unused reservations (e.g. concurrent insert collision) or save errors are released cleanly.
    */
-  async persistBacklinksWithQuota({ userId, websiteId, backlinksList = [], provider = 'moz' }) {
+  async persistBacklinksWithQuota({ userId, websiteId, backlinksList = [], provider = 'dataforseo' }) {
     if (!userId || !websiteId) {
       throw new Error('userId and websiteId are required to persist backlinks.');
     }

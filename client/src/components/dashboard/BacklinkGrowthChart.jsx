@@ -155,7 +155,7 @@ export const BacklinkGrowthChart = () => {
                 Ref Domains: {formatNumber(chartHistory[0].referringDomains || 0)}
               </span>
               <span className="px-2.5 py-1 rounded-lg bg-black/40 border border-white/[0.06] text-purple-400">
-                Moz DA: {chartHistory[0].domainAuthority ?? 'N/A'}
+                DA / DR: {chartHistory[0].domainAuthority ?? 'N/A'}
               </span>
             </div>
           </div>
@@ -229,7 +229,7 @@ export const BacklinkGrowthChart = () => {
                   <Area
                     type="monotone"
                     dataKey="domainAuthority"
-                    name="Moz Domain Authority"
+                    name="Domain Authority / Rating"
                     stroke="#10B981"
                     strokeWidth={2}
                     fillOpacity={1}
@@ -238,7 +238,7 @@ export const BacklinkGrowthChart = () => {
                   <Line
                     type="monotone"
                     dataKey="pageAuthority"
-                    name="Moz Page Authority"
+                    name="Page Authority"
                     stroke="#3B82F6"
                     strokeWidth={2}
                     dot={{ r: 3, fill: '#3B82F6' }}
@@ -268,11 +268,11 @@ export const BacklinkGrowthChart = () => {
           <>
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
-              <span className="text-text-secondary font-medium">Moz Domain Authority (DA)</span>
+              <span className="text-text-secondary font-medium">Domain Authority / Rating (DA/DR)</span>
             </div>
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-blue-500" />
-              <span className="text-text-secondary font-medium">Moz Page Authority (PA)</span>
+              <span className="text-text-secondary font-medium">Page Authority (PA)</span>
             </div>
           </>
         )}

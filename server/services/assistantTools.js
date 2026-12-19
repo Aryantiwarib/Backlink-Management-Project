@@ -351,7 +351,7 @@ async function executeGetBacklinkSummary({ userId, websiteId }) {
         averageSourcePageAuthority: null
       },
       message:
-        'No backlink records or snapshots currently stored in MongoDB. Click "Sync Moz Data" on the Backlinks page to import live records.',
+        'No backlink records or snapshots currently stored in MongoDB. Click "Sync SEO Data" on the Backlinks page to import live records.',
       provenance: summary.provenance
     };
   }
@@ -678,7 +678,7 @@ async function executeGetSeoRecommendations({ userId, websiteId }) {
       priority: 'medium',
       area: 'Backlink Inventory',
       finding: 'No backlink records are currently indexed in MongoDB for this domain.',
-      action: 'Click "Sync Moz Data" on the Backlinks page to pull and store your live backlink profile.'
+      action: 'Click "Sync SEO Data" on the Backlinks page to pull and store your live backlink profile.'
     });
   }
 
