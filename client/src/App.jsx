@@ -36,6 +36,7 @@ import { CustomApiIntegrationsPage } from './pages/CustomApiIntegrationsPage';
 import { ComingSoonPage } from './pages/ComingSoonPage';
 import { LoginPage } from './pages/LoginPage';
 import { SignupPage } from './pages/SignupPage';
+import { PrivacyPolicyPage } from './pages/PrivacyPolicyPage';
 
 function App() {
   return (
@@ -47,9 +48,10 @@ function App() {
               <DashboardProvider>
                 <BrowserRouter>
                 <Routes>
-                  {/* Public Auth Routes */}
+                  {/* Public Auth & Legal Routes */}
                   <Route path="/login" element={<LoginPage />} />
                   <Route path="/signup" element={<SignupPage />} />
+                  <Route path="/privacy-policy" element={<PrivacyPolicyPage />} />
 
                   {/* Protected Workspace Routes */}
                   <Route element={<ProtectedRoute />}>

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Outlet } from 'react-router-dom';
+import { Link, Outlet } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { TopHeader } from './TopHeader';
 import { useDashboard } from '../context/DashboardContext';
@@ -66,8 +66,15 @@ export const MainLayout = () => {
             <span className="font-semibold text-text-secondary">LINKORA</span>
             <span>• SEO Automation & Backlink Intelligence</span>
           </div>
-          <div className="text-[11px] text-text-muted">
-            Prototype v1.0 • All data simulated for demonstration
+          <div className="flex items-center gap-3 text-[11px] text-text-muted">
+            <Link
+              to="/privacy-policy"
+              className="text-text-secondary hover:text-emerald-400 transition-colors underline-offset-2 hover:underline"
+            >
+              Privacy Policy
+            </Link>
+            <span>•</span>
+            <span>Prototype v1.0 • All data simulated for demonstration</span>
           </div>
         </footer>
       </div>
